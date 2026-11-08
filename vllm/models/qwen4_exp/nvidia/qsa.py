@@ -739,9 +739,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         outside this attention stage (GDN layers, hyper-connections, MoE
         with the full CAP batch through lk_moe) still runs once for the
         whole forward."""
-        metadata = get_forward_context().attn_metadata
-        list_wrapped = isinstance(metadata, list)
-        md0 = metadata[0] if list_wrapped else metadata
+        outer_metadata = get_forward_context().attn_metadata
+        # attn_metadata is a dict keyed by layer name; a super-chunk step
+        # stores a list of slices under each key.
+        layer_metadata = (
+            outer_metadata[self.layer_name]
+            if isinstance(outer_metadata, dict)
+            else outer_metadata
+        )
+        list_wrapped = isinstance(layer_metadata, list)
+        md0 = layer_metadata[0] if list_wrapped else layer_metadata
         if not isinstance(md0, dict):
             # Dummy/profile forwards without built metadata: the single
             # path's zero-and-return branch stays responsible.
@@ -758,10 +765,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 # The runner already cut the batch into slices and built one
                 # metadata per slice; walk those instead of cutting again.
                 offset = 0
-                for m in metadata:
+                for index, m in enumerate(layer_metadata):
                     n = m[self.layer_name].num_actual_tokens
                     lo, hi = offset, offset + n
-                    ctx.attn_metadata = m
+                    ctx.attn_metadata = (
+                        {
+                            name: (value[index] if isinstance(value, list) else value)
+                            for name, value in outer_metadata.items()
+                        }
+                        if isinstance(outer_metadata, dict)
+                        else m
+                    )
                     self._forward_attn(
                         positions[..., lo:hi],
                         hidden_states[lo:hi],

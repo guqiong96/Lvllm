@@ -29,6 +29,7 @@ from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
     override_forward_context,
+    slice_forward_context,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
@@ -1271,12 +1272,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ctx = get_forward_context()
         out = torch.empty_like(hidden_states)
         offset = 0
-        for m in metas:
+        for index, m in enumerate(metas):
             n = m.num_actual_tokens
             lo, hi = offset, offset + n
-            sub_attn = dict(ctx.attn_metadata)
-            sub_attn[self.prefix] = m
-            with override_forward_context(replace(ctx, attn_metadata=sub_attn)):
+            with override_forward_context(slice_forward_context(ctx, index)):
                 out[lo:hi] = self._forward_method(hidden_states[lo:hi])
             offset = hi
         return out

@@ -11,7 +11,11 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
-from vllm.forward_context import get_forward_context, override_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    override_forward_context,
+    slice_forward_context,
+)
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.abstract import (
     MambaBase,
@@ -466,12 +470,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             return
         ctx = get_forward_context()
         offset = 0
-        for m in metas:
+        for index, m in enumerate(metas):
             n = m.num_actual_tokens
             lo, hi = offset, offset + n
-            sub = dict(ctx.attn_metadata)
-            sub[self.prefix] = m
-            with override_forward_context(replace(ctx, attn_metadata=sub)):
+            with override_forward_context(slice_forward_context(ctx, index)):
                 self._short_conv(
                     inputs[lo:hi],
                     residual[lo:hi],

@@ -4,7 +4,7 @@
 import time
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -265,6 +265,23 @@ def create_forward_context(
         is_padding=is_padding,
         super_chunk_plan=super_chunk_plan,
     )
+
+
+def slice_forward_context(forward_context: ForwardContext, index: int) -> ForwardContext:
+    """The same context with every per-layer metadata list cut to slice ``index``.
+
+    A super-chunk forward stores one metadata per slice for *each* attention
+    layer. A component that runs slice by slice needs the whole dict at one
+    index (its own layer plus the caches it reads), which is what this builds.
+    """
+    metadata = forward_context.attn_metadata
+    if not isinstance(metadata, dict):
+        return forward_context
+    sliced = {
+        name: (value[index] if isinstance(value, list) else value)
+        for name, value in metadata.items()
+    }
+    return replace(forward_context, attn_metadata=sliced)
 
 
 @contextmanager
