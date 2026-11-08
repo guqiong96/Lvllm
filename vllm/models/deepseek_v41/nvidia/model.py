@@ -23,7 +23,10 @@ from vllm.forward_context import (
     get_forward_context,
     in_piecewise_cudagraph,
     is_forward_context_available,
+    override_forward_context,
+    slice_forward_context,
     super_chunk_slice_count,
+    super_chunk_slice_width,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -1098,17 +1101,58 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             attn_metadata = get_forward_context().attn_metadata
             if isinstance(attn_metadata, list):
                 attn_metadata = attn_metadata[dbo_current_ubatch_id()]
-            if super_chunk_slice_count(attn_metadata) is not None:
-                # This hash runs on the flattened batch before the decoder
-                # layers and needs the whole batch's SWA metadata (request
-                # rows, slot mapping, block table). Splitting it per slice is
-                # not implemented, and silently using slice 0 would hash the
-                # wrong rows.
-                raise NotImplementedError(
-                    "engram n-gram hashing over a super-chunk batch: pass the "
-                    "slice-local inputs or disable the super-chunk plan"
-                )
-            if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
+            count = super_chunk_slice_count(attn_metadata)
+            if count is not None:
+                # The hash is per token: each plan slice is hashed with its own
+                # SWA metadata (request rows, slot mapping, block table) and the
+                # pieces are concatenated back into token order. Request rows
+                # advance slice by slice because a slice never straddles a
+                # request.
+                if lookback_token_ids is None and not self.engram_hash.use_slot_cache:
+                    raise NotImplementedError(
+                        "engram needs `lookback_token_ids` from the model "
+                        "runner (the DBO/ubatch wrapper drops model kwargs)"
+                    )
+                ctx = get_forward_context()
+                hash_parts = []
+                token_off = 0
+                req_off = 0
+                for index in range(count):
+                    width = super_chunk_slice_width(attn_metadata, index)
+                    token_sl = slice(token_off, token_off + width)
+                    with override_forward_context(slice_forward_context(ctx, index)):
+                        swa = typing.cast(
+                            "DeepseekSparseSWAMetadata",
+                            get_forward_context().attn_metadata[self.engram_swa_prefix],
+                        )
+                        image_mask_slice = image_sentinel_mask(input_ids[token_sl])
+                        num_slice_reqs = swa.num_decodes + swa.num_prefills
+                        if lookback_token_ids is None:
+                            lookback_slice = input_ids.new_full(
+                                (num_slice_reqs, self.engram_hash.lookback_depth),
+                                -1,
+                            )
+                        else:
+                            lookback_slice = lookback_token_ids[
+                                req_off : req_off + num_slice_reqs
+                            ]
+                        hash_parts.append(
+                            self.engram_hash(
+                                input_ids[token_sl],
+                                positions[..., token_sl],
+                                swa.query_start_loc,
+                                image_mask_slice,
+                                lookback_slice,
+                                image_sentinel_mask(lookback_slice),
+                                swa.slot_mapping,
+                                swa.block_table,
+                            )
+                        )
+                    token_off += width
+                    req_off += num_slice_reqs
+                engram_hashes = torch.cat(hash_parts, dim=0)
+                engram_mask = ~image_sentinel_mask(input_ids)
+            elif isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
                 assert self.engram_swa_prefix is not None
                 swa_metadata = typing.cast(
                     "DeepseekSparseSWAMetadata", attn_metadata[self.engram_swa_prefix]

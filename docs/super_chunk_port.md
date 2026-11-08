@@ -33,22 +33,40 @@ plus the model-side plan loops (see the scope table at the bottom).
 - `routed_experts.py` — `cfg.max_batch_size = max(inner, SUB_M)` so lk_moe sees
   the whole SUB_M batch.
 
-## Next (mechanical, in this order)
+## Done (this port)
 
-1. **Plan plumbing**: `model_runner.execute_model` builds the plan once per
-   prefill step from `input_batch.num_scheduled_tokens` (cut_align from the
-   layer's backend ratio) and exposes it through the forward context.
-2. **Per-slice attention metadata**: `AttentionGroup.build_metadata` returns one
-   metadata per slice when a plan is active (narrow the
-   `CommonAttentionMetadata`: `query_start_loc` shifted, `seq_lens =
-   context + consumed`, `slot_mapping` sliced).
-3. **Attention loop**: `MLA.forward` (and the QSA path) iterates the slices,
-   calls the backend per slice on `q[lo:hi]`, writes `out[lo:hi]`.
-4. **Model-side loops** (the 492/191 lines on the sglang side): FLA
-   (`QwenGatedDeltaNetAttention`), QSA indexer, hyperconnection — each walks the
-   same plan; MoE stays full-width.
-5. **Capability gate** in one place, so an unsupported batch silently takes the
-   plain forward.
+- Plan: built once per prefill step in `model_runner` from
+  `input_batch.num_scheduled_tokens`; `inner` is `--max-num-batched-tokens`, cut
+  alignment is the model's compression ratio. Exposed on `ForwardContext`
+  (`super_chunk_plan`).
+- Metadata: `AttentionGroup.build_metadata` returns one metadata per slice;
+  `narrow_common_attn_metadata` cuts every per-row and per-token field
+  (`seq_lens = context + query consumed up to the slice end`) and drops the
+  layout caches. Each slice keeps its own rows of the kernel block table.
+- Attention: `MLACommonImpl.forward_impl` and `unified_attention_with_output`
+  walk the slices and write back `output[lo:hi]`; the KV-cache writes walk the
+  same slices (`unified_kv_cache_update`, `unified_mla_kv_cache_update`).
+- Recurrent / model-level components walk the slices under
+  `slice_forward_context(ctx, index)`: Qwen GDN, PLE short conv, QSA indexer and
+  attention, GLM KDA, the MLA wrapper's sparse indexer, and DeepSeek-V4.1
+  attention + `forward_kv`. DeepSeek-V4.1 engram hashing runs per slice too
+  (token-order concatenation, request rows advanced slice by slice).
+- Failure rule: a mismatch either raises naturally or raises with numbers; no
+  warning-and-degrade branch and no `try/except`.
+
+## Verified
+
+`/tmp/opencode/check_super_chunk_plan.py` (CPU): bounds cover the batch, every
+slice ≤ inner, `slot_mapping` contiguous, `seq_lens` advances per slice,
+`req_idx`/block table map back to the original rows, packing mismatch raises,
+and `slice_forward_context` cuts every layer's list to the same index while
+leaving single-valued layers untouched.
+
+## Next
+
+- Hardware battery, one item per boot (quality → prefill sizes → decode →
+  VRAM → profiler last); three boots so far each surfaced one first-execution
+  bug, all fixed but not yet re-run.
 
 ## Scope on the sglang side (27 commits, +8,599/−1,535, 58 files)
 
