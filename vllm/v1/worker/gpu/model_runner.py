@@ -248,10 +248,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # grid. Read it from the model config, not from a constant.
         from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 
-        # No model here has ratios that this helper cannot read: a model
-        # without the attribute returns None and means "no compression".
-        _ratios = get_compress_ratios(self.model_config.hf_text_config) or [1]
-        self.super_chunk_cut_align = max(1, max(int(r or 1) for r in _ratios))
+        # Cut alignment (SGLang: the primary backend's compression ratio). Two
+        # sources, same grid: the per-layer ratios of the DeepSeek-V4 family and
+        # the QSA indexer's ratio (Qwen3.8 reads it as
+        # ``config.indexer_compress_ratio``). No attribute means no compression.
+        text_config = self.model_config.hf_text_config
+        ratios = [
+            int(r or 1) for r in (get_compress_ratios(text_config) or [])
+        ]
+        indexer_ratio = int(getattr(text_config, "indexer_compress_ratio", 1) or 1)
+        self.super_chunk_cut_align = max(1, indexer_ratio, *ratios)
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 

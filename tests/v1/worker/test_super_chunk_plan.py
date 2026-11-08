@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Super-chunk cut arithmetic and slice narrowing (CPU only).
+
+Mirrors the reference bounds tests in SGLang's
+``test/srt/test_super_chunk_bounds.py``: cuts are the union of the inner grid
+and every request boundary, a request longer than the remaining budget is
+split across children (no child straddles two requests), and a cut inside a
+request snaps down to the backend's compression grid measured from that
+request's own start.
+"""
+
+import numpy as np
+import torch
+
+from vllm.forward_context import (
+    ForwardContext,
+    slice_forward_context,
+    super_chunk_slice_count,
+    super_chunk_slice_width,
+)
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    compute_token_bounds,
+    narrow_common_attn_metadata,
+    plan_from_num_scheduled_tokens,
+)
+
+
+def _assert_cover(bounds, total, inner):
+    assert bounds
+    assert bounds[0][0] == 0
+    assert bounds[-1][1] == total
+    for (lo0, hi0), (lo1, hi1) in zip(bounds, bounds[1:]):
+        assert hi0 == lo1
+        assert lo0 < hi0
+        assert hi1 - lo1 <= inner
+
+
+def _straddles(bounds, seq_lens):
+    ends = np.cumsum(seq_lens)
+    starts = np.concatenate([[0], ends[:-1]])
+    for lo, hi in bounds:
+        inside = [i for i in range(len(seq_lens))
+                  if starts[i] < hi and ends[i] > lo]
+        if len(inside) != 1:
+            return (lo, hi)
+    return None
+
+
+def test_two_requests_split_without_straddling():
+    seq_lens = [33010, 5000]
+    bounds = compute_token_bounds(38010, 1024, seq_lens)
+    _assert_cover(bounds, 38010, 1024)
+    assert _straddles(bounds, seq_lens) is None
+    # the grid cut keeps working inside the long request, and the boundary is
+    # a cut of its own
+    assert (32768, 33010) in bounds
+    assert (33010, 33792) in bounds
+    assert (37888, 38010) in bounds
+
+
+def test_small_packed_batch_boundary_splits_the_window():
+    assert compute_token_bounds(1030, 1024, [900, 130]) == (
+        (0, 900), (900, 1024), (1024, 1030)
+    )
+
+
+def test_single_request_keeps_the_plain_grid():
+    bounds = compute_token_bounds(33010, 1024, [33010])
+    assert [hi - lo for lo, hi in bounds[:32]] == [1024] * 32
+    assert bounds[32] == (32768, 33010)
+
+
+def test_boundary_on_grid_multiple_has_no_empty_slice():
+    bounds = compute_token_bounds(7048, 1024, [2048, 5000])
+    _assert_cover(bounds, 7048, 1024)
+    assert bounds.count((2048, 3072)) == 1
+
+
+def test_cut_inside_a_request_snaps_to_its_own_ratio_grid():
+    bounds = compute_token_bounds(3002, 1024, [1002, 2000], cut_align=4)
+    _assert_cover(bounds, 3002, 1024)
+    starts = [0, 1002]
+    for lo, _ in bounds:
+        if lo in (0, 1002, 3002):
+            continue
+        owner = 0 if lo < 1002 else 1
+        assert (lo - starts[owner]) % 4 == 0, (lo, starts[owner])
+
+
+def test_packing_that_does_not_add_up_raises():
+    try:
+        compute_token_bounds(100, 64, [40])
+    except ValueError as exc:
+        assert "does not add up" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def _cm(qlen, ctx, block_width=4):
+    qlen = np.asarray(qlen)
+    ctx = np.asarray(ctx)
+    n = int(qlen.sum())
+    qsl = np.concatenate([[0], np.cumsum(qlen)])
+    seq = ctx + qlen
+    return CommonAttentionMetadata(
+        query_start_loc=torch.tensor(qsl),
+        query_start_loc_cpu=torch.tensor(qsl),
+        seq_lens=torch.tensor(seq),
+        num_reqs=len(qlen),
+        num_actual_tokens=n,
+        max_query_len=int(qlen.max()),
+        max_seq_len=int(seq.max()),
+        block_table_tensor=torch.arange(len(qlen) * block_width).reshape(
+            len(qlen), block_width
+        ),
+        slot_mapping=torch.arange(n),
+        positions=torch.arange(n),
+        seq_lens_cpu_upper_bound=torch.tensor(seq),
+        is_prefilling=torch.ones(len(qlen), dtype=torch.bool),
+        req_idx=np.arange(len(qlen)),
+        rswa_prefix_lens=torch.tensor(qlen),
+    )
+
+
+def test_slices_tile_each_request_and_chain_its_prefix():
+    qlen = [900, 130]
+    prefixes = [64, 0]
+    cm = _cm(qlen, prefixes)
+    plan = plan_from_num_scheduled_tokens(qlen, 1024)
+    windows = {0: [], 1: []}
+    for lo, hi in plan:
+        m = narrow_common_attn_metadata(cm, lo, hi)
+        assert m.positions.tolist() == list(range(lo, hi))
+        assert m.slot_mapping.tolist() == list(range(lo, hi))
+        assert m.seq_lens_cpu_upper_bound.tolist() == m.seq_lens.tolist()
+        for row, req in enumerate(m.req_idx.tolist()):
+            before = int(m.seq_lens[row]) - (
+                m.query_start_loc_cpu[row + 1].item()
+                - m.query_start_loc_cpu[row].item()
+            )
+            windows[req].append((before, int(m.seq_lens[row])))
+    for req, (prefix, length) in enumerate(zip(prefixes, qlen)):
+        wins = sorted(windows[req])
+        assert wins[0][0] == prefix
+        assert wins[-1][1] == prefix + length
+        for (_, end), (start, _) in zip(wins, wins[1:]):
+            assert end == start
+
+
+def test_slice_forward_context_cuts_every_layer():
+    class Md:
+        def __init__(self, n):
+            self.num_actual_tokens = n
+
+    meta = {
+        "a": [Md(600), Md(424), Md(876)],
+        "b": [Md(600), Md(424), Md(876)],
+        "single": Md(1900),
+    }
+    ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata=meta,
+        slot_mapping={"a": torch.arange(1900), "single": torch.arange(1900)},
+    )
+    assert super_chunk_slice_count(ctx.attn_metadata) == 3
+    assert [super_chunk_slice_width(ctx.attn_metadata, i)
+            for i in range(3)] == [600, 424, 876]
+    for index, (lo, hi) in enumerate(((0, 600), (600, 1024), (1024, 1900))):
+        one = slice_forward_context(ctx, index)
+        assert one.attn_metadata["a"] is meta["a"][index]
+        assert one.attn_metadata["single"] is meta["single"]
+        assert one.slot_mapping["a"].tolist() == list(range(lo, hi))
+
+
+def test_layer_disagreement_raises():
+    class Md:
+        def __init__(self, n):
+            self.num_actual_tokens = n
+
+    ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={"a": [Md(3), Md(4)], "b": [Md(3), Md(5)]},
+        slot_mapping={},
+    )
+    try:
+        slice_forward_context(ctx, 0)
+    except ValueError as exc:
+        assert "disagrees across layers" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
