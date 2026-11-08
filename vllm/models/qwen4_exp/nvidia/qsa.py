@@ -741,18 +741,21 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         whole forward."""
         outer_metadata = get_forward_context().attn_metadata
         # attn_metadata is a dict keyed by layer name; a super-chunk step
-        # stores a list of slices under each key.
+        # stores a list of slices under each key, and each element is this
+        # layer's metadata object.
         layer_metadata = (
-            outer_metadata[self.layer_name]
+            outer_metadata.get(self.layer_name)
             if isinstance(outer_metadata, dict)
             else outer_metadata
         )
-        list_wrapped = isinstance(layer_metadata, list)
-        md0 = layer_metadata[0] if list_wrapped else layer_metadata
-        if not isinstance(md0, dict):
+        if layer_metadata is None:
             # Dummy/profile forwards without built metadata: the single
             # path's zero-and-return branch stays responsible.
             return self._forward_attn(positions, hidden_states)
+        list_wrapped = isinstance(layer_metadata, list)
+        # Only the self-slicing branch below uses md0; it wants the whole
+        # per-prefix dict, not this layer's object.
+        md0 = outer_metadata
         raw_prefix = self.indexer.raw_key_cache.prefix
         comp_prefix = self.indexer.compressed_key_cache.prefix
         attn_output = hidden_states.new_empty(
@@ -766,7 +769,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 # metadata per slice; walk those instead of cutting again.
                 offset = 0
                 for index, m in enumerate(layer_metadata):
-                    n = m[self.layer_name].num_actual_tokens
+                    n = m.num_actual_tokens
                     lo, hi = offset, offset + n
                     ctx.attn_metadata = (
                         {
