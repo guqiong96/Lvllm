@@ -367,7 +367,7 @@ def _super_chunk_child_metadata(
 # One-shot super-chunk dump: the first few sliced passes of the first wide
 # prefill print every per-slice quantity the sparse path derives, so a single
 # boot shows where slices diverge instead of one field per run.
-_SC_DUMP_LEFT = 40
+_SC_DUMP_LEFT = 200
 
 
 def _sc_dump(tag: str, token_offset: int, num_tokens: int, **fields) -> None:
