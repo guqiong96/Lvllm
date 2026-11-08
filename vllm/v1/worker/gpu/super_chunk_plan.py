@@ -42,11 +42,6 @@ class SuperChunkPlan:
     inner: int
     num_tokens: int
     bounds: tuple[tuple[int, int], ...]
-    # Request-index range [first, last) of each slice. Cuts land on request
-    # boundaries, so every request belongs to exactly one slice and the ranges
-    # are contiguous and in order.
-    req_bounds: tuple[tuple[int, int], ...] = ()
-    num_reqs: int = 0
 
     @property
     def active(self) -> bool:
@@ -139,34 +134,7 @@ def plan_from_num_scheduled_tokens(
     num_tokens = int(sum(int(x) for x in num_scheduled_tokens))
     bounds = compute_token_bounds(num_tokens, inner, num_scheduled_tokens, cut_align)
 
-    lengths = [int(x) for x in num_scheduled_tokens]
-    starts: list[int] = []
-    cursor = 0
-    for length in lengths:
-        starts.append(cursor)
-        cursor += length
-    req_bounds: list[tuple[int, int]] = []
-    for lo, hi in bounds:
-        first = next(
-            (
-                i
-                for i, start in enumerate(starts)
-                if lengths[i] > 0 and start + lengths[i] > lo
-            ),
-            len(lengths),
-        )
-        last = first
-        while last < len(lengths) and starts[last] < hi:
-            last += 1
-        req_bounds.append((first, last))
-
-    return SuperChunkPlan(
-        inner=inner,
-        num_tokens=num_tokens,
-        bounds=bounds,
-        req_bounds=tuple(req_bounds),
-        num_reqs=sum(1 for length in lengths if length > 0),
-    )
+    return SuperChunkPlan(inner=inner, num_tokens=num_tokens, bounds=bounds)
 
 
 def narrow_common_attn_metadata(cm, lo: int, hi: int):

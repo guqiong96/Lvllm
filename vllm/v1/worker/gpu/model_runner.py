@@ -2217,39 +2217,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 super_chunk_plan=super_chunk_plan,
             ):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
-                def call_model(inputs):
-                    if ubatch_state is not None:
-                        assert self.ubatch_runner is not None
-                        return self.ubatch_runner.run(
-                            self.model, inputs, ubatch_state
-                        )
-                    if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                        # Run the PIECEWISE graph (compiled PW cudagraph or
-                        # breakable cudagraph, chosen inside run_pw_graph).
-                        assert self.cudagraph_manager is not None
-                        return self.cudagraph_manager.run_pw_graph(
-                            self.model, inputs
-                        )
-                    # Eager (NONE): call the raw model directly.
-                    return self.model(**inputs)
-
-                if super_chunk_plan is not None:
-                    # Whole-model forward per inner slice: dense activations
-                    # (projections, MLP, residual stream) never materialise at
-                    # the full SUB_M width. lk_moe still sees the whole window.
-                    from vllm.v1.worker.gpu.super_chunk_model import (
-                        model_slicing_enabled,
-                        run_super_chunk_model,
+                if ubatch_state is not None:
+                    assert self.ubatch_runner is not None
+                    model_output = self.ubatch_runner.run(
+                        self.model, model_inputs, ubatch_state
                     )
-
-                    if model_slicing_enabled():
-                        model_output = run_super_chunk_model(
-                            call_model, model_inputs, super_chunk_plan
-                        )
-                    else:
-                        model_output = call_model(model_inputs)
+                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
+                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
+                    # PIECEWISE after the cudagraph manager exists.
+                    assert self.cudagraph_manager is not None
+                    model_output = self.cudagraph_manager.run_pw_graph(
+                        self.model, model_inputs
+                    )
                 else:
-                    model_output = call_model(model_inputs)
+                    # Eager (NONE): call the raw model directly.
+                    model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
 
