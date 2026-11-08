@@ -143,19 +143,15 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
-        # Sub-chunk discipline: one scheduled step never forwards more than
-        # max_num_batched_tokens (the chunked-prefill size). The super-chunk
-        # number (LK_GPU_PREFILL_SUB_M) sizes the MoE tier's plan and arena,
-        # not the per-step forward: vLLM has no in-model attention wrapper
-        # that would slice a larger forward into sub-chunks, so admitting
-        # SUB_M tokens per step would run every non-MoE layer at that width
-        # and blow the activation budget (measured: 64K prefill OOM in FLA,
-        # MTP 32K OOM at the torch cap).
         # Super-chunk: the scheduler admits up to SUB_M tokens per step
-        # (SGLang parity). Every component except the lk_moe MoE loops over
-        # max_num_batched_tokens-sized (inner) sub-chunks inside that step;
-        # lk_moe alone sees the full SUB_M batch, so its H2D staging happens
-        # once per layer.
+        # (SGLang parity) while chunked prefill keeps `inner` =
+        # max_num_batched_tokens. Attention, the recurrent layers, and the
+        # model-level indexers walk that step in inner-sized slices (the plan
+        # in vllm/v1/worker/gpu/super_chunk_plan.py); lk_moe alone consumes
+        # the whole SUB_M batch, so its H2D staging still happens once per
+        # layer. Dense projections and the residual stream stay SUB_M-wide —
+        # that is the remaining difference from SGLang's whole-forward
+        # slicing (see docs/super_chunk_port.md).
         self.super_chunk_inner = self.scheduler_config.max_num_batched_tokens
         self.super_chunk_size = get_super_chunk_size()
         if self.super_chunk_size > self.super_chunk_inner:

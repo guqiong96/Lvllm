@@ -68,6 +68,24 @@ leaving single-valued layers untouched.
   VRAM → profiler last); three boots so far each surfaced one first-execution
   bug, all fixed but not yet re-run.
 
+## Differences from the sglang checklist
+
+Checked against `memory/state/lsglang.md` item 6, `memory/topics/prefill.md`
+("搬给 lvllm 的最小路径"), and the lsglang-x ledger's super-chunk notes.
+
+| sglang rule | here | note |
+|---|---|---|
+| admit a SUB_M window only when it is larger than the chunk size | same (`super_chunk_size > inner`) | |
+| cut at sequence boundaries, never split a request | same, plus the QSA-ratio snap | empty slice / bad packing raise |
+| one attention wrapper around the raw backend for every model | per-component loops reading a metadata list | only the four production models are covered; any other model with SUB_M set fails loudly |
+| every child takes its own TP reduction (`defer_all_reduce` passthrough) | not applicable: slices start after the projections, which still reduce once at SUB_M width | consequence: dense activations stay SUB_M-wide |
+| MoE once per layer (lk_moe sees the whole window) | same (`cfg.max_batch_size = max(inner, SUB_M)`) | |
+| dsa_indexer owns its row budget, no model-side loop | explicit per-slice indexer calls | equivalent, one more place to keep in sync |
+| `_SLICEABLE_KWARGS` (incl. topk indices) sliced per child | indexer runs per slice, so its top-k rows are written per slice | equivalent |
+| MTP / decode tail sees the same state (state on `draft_runner.attn_backend`) | the plan exists only on prefill steps; decode and draft-extend are untouched | no equivalent bug surface |
+| fused boundaries (mHC post) must sit inside the inner loop | hyperconnection plumbing already blocks at `max_num_batched_tokens`; dense projections do not | same class of risk at very long prompts |
+| 32K TTFT ≤ 16.2 s and the quality gate | not measured yet | no boot has completed the battery |
+
 ## Scope on the sglang side (27 commits, +8,599/−1,535, 58 files)
 
 | area | files | examples |
