@@ -34,7 +34,10 @@ class ModelSpecificAttnMetadata:
         return {}
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self,
+        attn_metadata_builder: Any,
+        num_reqs: int,
+        req_idx: Any | None = None,
     ) -> dict[str, Any]:
         return {}
 

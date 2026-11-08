@@ -571,8 +571,13 @@ def build_attn_metadata(
         for attn_group in attn_groups[i]:
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
             reuse_key = None
-            if attn_metadata_builder.supports_update_block_table and isinstance(
-                attn_group.kv_cache_spec, MambaSpec
+            if (
+                attn_metadata_builder.supports_update_block_table
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                # The reuse path patches one metadata object in place; a
+                # super-chunk step needs one per slice, built from the narrowed
+                # metadata, so it always builds.
+                and not (plan is not None and plan.active)
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
             if reuse_key in cached_metadata:
@@ -596,6 +601,13 @@ def build_attn_metadata(
                     common_attn_metadata,
                     ubatch_idx,
                     plan=plan,
+                    extra_kwargs_fn=(
+                        lambda req_idx: model_specific_attn_metadata.get_extra_attn_kwargs(
+                            attn_metadata_builder, len(req_idx), req_idx
+                        )
+                    )
+                    if model_specific_attn_metadata is not None
+                    else None,
                     **attn_metadata_extra_kwargs,
                 )
             if reuse_key is not None and reuse_key not in cached_metadata:

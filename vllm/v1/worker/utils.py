@@ -344,6 +344,7 @@ class AttentionGroup:
         ubatch_idx: int = 0,
         common_prefix_len: int = 0,
         plan: Any | None = None,
+        extra_kwargs_fn: Any | None = None,
         **kwargs,
     ) -> Any:
         """Build per-layer metadata.
@@ -370,13 +371,18 @@ class AttentionGroup:
                 )
                 # Each slice keeps its own rows of the shared kernel block
                 # table buffer: metadata for all slices is live at once.
+                slice_kwargs = dict(kwargs)
+                if extra_kwargs_fn is not None:
+                    # Per-request buffers (accepted tokens, replay starts) are
+                    # gathered with the slice's own rows, never the first N.
+                    slice_kwargs.update(extra_kwargs_fn(narrowed.req_idx))
                 metas.append(
                     self.get_metadata_builder(ubatch_idx).build(
                         common_prefix_len,
                         self._with_kernel_block_table(
                             narrowed, ubatch_idx, row_offset=row_offset
                         ),
-                        **kwargs,
+                        **slice_kwargs,
                     )
                 )
                 row_offset += narrowed.num_reqs

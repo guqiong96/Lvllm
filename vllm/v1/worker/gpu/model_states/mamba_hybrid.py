@@ -54,7 +54,10 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
         return {"is_prefilling": self.is_prefilling[:num_reqs]}
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self,
+        attn_metadata_builder: Any,
+        num_reqs: int,
+        req_idx: Any | None = None,
     ) -> dict[str, Any]:
         if not isinstance(
             attn_metadata_builder,
@@ -66,13 +69,16 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             ),
         ):
             return {}
+        # A super-chunk slice is a subset of the batch's rows: take exactly
+        # its requests, not the first num_reqs of the full-batch buffers.
+        def rows(t):
+            if t is None:
+                return None
+            return t[:num_reqs] if req_idx is None else t[req_idx]
+
         return {
-            "num_accepted_tokens": None
-            if self.num_accepted_tokens is None
-            else self.num_accepted_tokens[:num_reqs],
-            "num_decode_draft_tokens_cpu": None
-            if self.num_decode_draft_tokens_cpu is None
-            else self.num_decode_draft_tokens_cpu[:num_reqs],
+            "num_accepted_tokens": rows(self.num_accepted_tokens),
+            "num_decode_draft_tokens_cpu": rows(self.num_decode_draft_tokens_cpu),
         }
 
 

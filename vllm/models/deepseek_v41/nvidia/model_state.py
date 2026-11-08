@@ -163,10 +163,18 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
         self.replay_start = replay_start
 
     def get_extra_attn_kwargs(
-        self, attn_metadata_builder: Any, num_reqs: int
+        self,
+        attn_metadata_builder: Any,
+        num_reqs: int,
+        req_idx: Any | None = None,
     ) -> dict[str, Any]:
         if isinstance(attn_metadata_builder, DeepseekSparseSWAMetadataBuilder):
-            return {"replay_start": self.replay_start[:num_reqs]}
+            rows = (
+                self.replay_start[:num_reqs]
+                if req_idx is None
+                else self.replay_start[req_idx]
+            )
+            return {"replay_start": rows}
         return {}
 
 

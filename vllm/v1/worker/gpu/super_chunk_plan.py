@@ -90,10 +90,12 @@ def compute_token_bounds(
             cuts.add(cum)
             seq_cum.append(cum)
         if cum != num_tokens:
-            # The packing does not add up (padding, or a caller that only knows
-            # part of it): keep the grid-only plan, the gate in the caller is
-            # responsible for disabling the wrapper in that case.
-            seq_cum = []
+            # The per-request lengths must tile the batch: the caller builds
+            # them from the same packing it hands to the model.
+            raise ValueError(
+                f"super-chunk packing does not add up: per-request lengths sum "
+                f"to {cum}, batch has {num_tokens} tokens"
+            )
 
     ordered = sorted(cuts)
     if cut_align > 1 and seq_cum:

@@ -754,21 +754,38 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         ctx = get_forward_context()
         outer = ctx.attn_metadata
         try:
-            for lo, hi in _super_chunk_bounds(num_tokens, self._super_chunk_inner):
-                child = _super_chunk_child_metadata(
-                    md0,
-                    layer_name=self.layer_name,
-                    raw_prefix=raw_prefix,
-                    comp_prefix=comp_prefix,
-                    lo=lo,
-                    hi=hi,
-                )
-                ctx.attn_metadata = [child] if list_wrapped else child
-                self._forward_attn(
-                    positions[..., lo:hi],
-                    hidden_states[lo:hi],
-                    attn_out=attn_output[lo:hi],
-                )
+            if list_wrapped:
+                # The runner already cut the batch into slices and built one
+                # metadata per slice; walk those instead of cutting again.
+                offset = 0
+                for m in metadata:
+                    n = m[self.layer_name].num_actual_tokens
+                    lo, hi = offset, offset + n
+                    ctx.attn_metadata = m
+                    self._forward_attn(
+                        positions[..., lo:hi],
+                        hidden_states[lo:hi],
+                        attn_out=attn_output[lo:hi],
+                    )
+                    offset = hi
+            else:
+                for lo, hi in _super_chunk_bounds(
+                    num_tokens, self._super_chunk_inner
+                ):
+                    child = _super_chunk_child_metadata(
+                        md0,
+                        layer_name=self.layer_name,
+                        raw_prefix=raw_prefix,
+                        comp_prefix=comp_prefix,
+                        lo=lo,
+                        hi=hi,
+                    )
+                    ctx.attn_metadata = child
+                    self._forward_attn(
+                        positions[..., lo:hi],
+                        hidden_states[lo:hi],
+                        attn_out=attn_output[lo:hi],
+                    )
         finally:
             ctx.attn_metadata = outer
         return attn_output

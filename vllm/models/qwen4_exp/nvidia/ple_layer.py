@@ -11,7 +11,7 @@ from transformers import Qwen4ExpTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.abstract import (
     MambaBase,
@@ -447,6 +447,38 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_weights=conv_weights.to(dtype=inputs.dtype),
         )
 
+    def _run_short_conv(
+        self,
+        inputs: torch.Tensor,
+        residual: torch.Tensor,
+        outer_residual: torch.Tensor | None,
+    ) -> None:
+        """Advance the short-conv state slice by slice when a plan is active.
+
+        The kernel reads its batch metadata from the forward context, so each
+        slice runs under a context carrying only that slice's metadata; the
+        slices are ordered, which is what makes the recurrent state correct.
+        """
+        raw = get_forward_context().attn_metadata
+        metas = raw.get(self.prefix) if isinstance(raw, dict) else None
+        if not isinstance(metas, list):
+            self._short_conv(inputs, residual, outer_residual)
+            return
+        ctx = get_forward_context()
+        offset = 0
+        for m in metas:
+            n = m.num_actual_tokens
+            lo, hi = offset, offset + n
+            sub = dict(ctx.attn_metadata)
+            sub[self.prefix] = m
+            with override_forward_context(replace(ctx, attn_metadata=sub)):
+                self._short_conv(
+                    inputs[lo:hi],
+                    residual[lo:hi],
+                    outer_residual[lo:hi] if outer_residual is not None else None,
+                )
+            offset = hi
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -518,11 +550,11 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
             # Metadata may omit padding tokens or all tokens during profiling.
             conv_output = torch.zeros_like(conv_input)
-            self._short_conv(conv_input, conv_output, outer_residual=None)
+            self._run_short_conv(conv_input, conv_output, outer_residual=None)
             gated_output.add_(sp_shard(conv_output))
             gated_output.add_(hidden_states)
         else:
-            self._short_conv(conv_input, gated_output, hidden_states)
+            self._run_short_conv(conv_input, gated_output, hidden_states)
         return gated_output
 
 
