@@ -16,9 +16,16 @@ plus the model-side plan loops (see the scope table at the bottom).
    a sequence is snapped down to a multiple of the consuming backend's
    compression ratio measured from that sequence's start (QSA). Implemented in
    `vllm/v1/worker/gpu/super_chunk_plan.py::compute_token_bounds`.
-4. **Capability gate**: no plan (single slice), cuda-graph capture, spec-decode
-   draft-extend, TBO/DP-attention padding, or a batch whose packing cannot be
-   trusted (child would straddle a request) ⇒ fall back to the plain forward.
+4. **Capability gate** (copied from the sglang wrapper, kept, but never
+   silent): a batch that is not a plain extend — cuda-graph capture,
+   spec-decode draft-extend, TBO, DP-attention padding, a slice that would
+   straddle a request, or a packing that does not add up — takes the plain
+   single-metadata forward **after logging the exact reason**. Invariant
+   violations log an error naming the planning bug; they are not a supported
+   mode. No `try/except`: every refusal path states its reason.
+   In the production configs (`FULL_DECODE_ONLY`, DP=1, no TBO, no spec in
+   prefill) none of these gates can fire, so a prefill wider than `inner`
+   always takes the split path.
 
 ## Done
 

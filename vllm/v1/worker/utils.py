@@ -364,8 +364,18 @@ class AttentionGroup:
                     common_attn_metadata, lo, hi
                 )
                 if narrowed is None:
-                    # A slice that covers no request row: keep the plain path
-                    # for the whole batch rather than guessing.
+                    # Invariant violation: compute_token_bounds never emits an
+                    # empty slice, so this means the packing changed between
+                    # planning and metadata build. Say so instead of quietly
+                    # running a different path.
+                    logger.warning(
+                        "super-chunk: slice [%d,%d) covers no request row "
+                        "(plan bytes=%d, batch tokens=%d); using the single "
+                        "metadata. This is a planning bug, not a supported "
+                        "fallback.",
+                        lo, hi, plan.num_tokens,
+                        common_attn_metadata.num_actual_tokens,
+                    )
                     metas = None
                     break
                 metas.append(

@@ -248,10 +248,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # grid. Read it from the model config, not from a constant.
         from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 
-        try:
-            _ratios = get_compress_ratios(self.model_config.hf_text_config) or [1]
-        except Exception:
-            _ratios = [1]
+        # No model here has ratios that this helper cannot read: a model
+        # without the attribute returns None and means "no compression".
+        _ratios = get_compress_ratios(self.model_config.hf_text_config) or [1]
         self.super_chunk_cut_align = max(1, max(int(r or 1) for r in _ratios))
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
