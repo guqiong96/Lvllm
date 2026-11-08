@@ -68,6 +68,23 @@ leaving single-valued layers untouched.
   VRAM → profiler last); three boots so far each surfaced one first-execution
   bug, all fixed but not yet re-run.
 
+## Whole-model slicing (uniform, model-agnostic)
+
+`vllm/v1/worker/gpu/super_chunk_model.py` runs the model forward once per plan
+slice: it cuts every argument whose leading dimension is the token or request
+axis (`input_ids`, `positions`, `inputs_embeds`, `IntermediateTensors`, the
+per-request lookback windows), passes the rest through, runs each slice under
+`slice_forward_context(ctx, index)`, and concatenates the outputs (tensor,
+tuple, or `IntermediateTensors`) back into token order. Nothing in it knows a
+model name, so every model gets the same treatment; the per-component loops
+from the earlier steps then see a plain batch inside a slice and stay inert.
+
+`LK_SUPER_CHUNK_MODEL_SLICE=0` turns this off and keeps the component-wise
+behaviour (model forward once at the window width, attention/recurrent layers
+walking the plan). The trade-off is explicit: whole-model slicing keeps dense
+activations at inner width but gives up lk_moe's once-per-layer staging; the
+component-wise path does the opposite.
+
 ## Differences from the sglang checklist
 
 Checked against `memory/state/lsglang.md` item 6, `memory/topics/prefill.md`
@@ -78,8 +95,8 @@ Checked against `memory/state/lsglang.md` item 6, `memory/topics/prefill.md`
 | admit a SUB_M window only when it is larger than the chunk size | same (`super_chunk_size > inner`) | |
 | cut at sequence boundaries, never split a request | same, plus the QSA-ratio snap | empty slice / bad packing raise |
 | one attention wrapper around the raw backend for every model | per-component loops reading a metadata list | only the four production models are covered; any other model with SUB_M set fails loudly |
-| every child takes its own TP reduction (`defer_all_reduce` passthrough) | not applicable: slices start after the projections, which still reduce once at SUB_M width | consequence: dense activations stay SUB_M-wide |
-| MoE once per layer (lk_moe sees the whole window) | same (`cfg.max_batch_size = max(inner, SUB_M)`) | |
+| every child takes its own TP reduction (`defer_all_reduce` passthrough) | with `LK_SUPER_CHUNK_MODEL_SLICE=1` (default) the whole model runs per slice, so each slice's row-parallel layers reduce on their own; with `=0` only the plan-aware components slice and the projections reduce once at full width | the default trades lk_moe's once-per-layer staging for inner-width dense activations |
+| MoE once per layer (lk_moe sees the whole window) | buffers are sized for the window (`cfg.max_batch_size = max(inner, SUB_M)`); with whole-model slicing it is *called* once per slice, with per-component slicing it stages the window once | the switch selects which of the two the design should keep |
 | dsa_indexer owns its row budget, no model-side loop | explicit per-slice indexer calls | equivalent, one more place to keep in sync |
 | `_SLICEABLE_KWARGS` (incl. topk indices) sliced per child | the top-k buffer is written for the batch it is given, starting at row 0, so the indexer and the attention it feeds run **interleaved** inside the same slice (a whole-layer per-slice loop in the MLA wrapper) | same requirement, enforced by order |
 | MTP / decode tail sees the same state (state on `draft_runner.attn_backend`) | the plan exists only on prefill steps; decode and draft-extend are untouched | no equivalent bug surface |
