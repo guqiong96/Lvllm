@@ -132,3 +132,58 @@ def plan_from_num_scheduled_tokens(
     num_tokens = int(sum(int(x) for x in num_scheduled_tokens))
     bounds = compute_token_bounds(num_tokens, inner, num_scheduled_tokens, cut_align)
     return SuperChunkPlan(inner=inner, num_tokens=num_tokens, bounds=bounds)
+
+
+def narrow_common_attn_metadata(cm, lo: int, hi: int):
+    """Return the CommonAttentionMetadata view of tokens [lo, hi) of ``cm``.
+
+    Requests are cut at their own boundaries: a slice never straddles two
+    requests (the plan guarantees it), so each request contributes exactly one
+    contiguous piece. ``seq_lens`` becomes ``context + query consumed up to the
+    end of this piece``, which is what lets slice c+1 attend to the KV slice c
+    wrote.
+    """
+    import torch
+
+    from vllm.v1.attention.backend import CommonAttentionMetadata as CM
+
+    qsl = cm.query_start_loc_cpu.tolist()
+    starts, ends = qsl[:-1], qsl[1:]
+    reqs = [r for r in range(len(starts)) if ends[r] > lo and starts[r] < hi]
+
+    new_qsl = [0]
+    new_seq_lens: list[int] = []
+    slot_pieces = []
+    for r in reqs:
+        s, e = starts[r], ends[r]
+        piece_lo = max(lo, s)
+        piece_hi = min(hi, e)
+        tokens = piece_hi - piece_lo
+        if tokens <= 0:
+            continue
+        new_qsl.append(new_qsl[-1] + tokens)
+        total_q = e - s
+        consumed = piece_hi - s
+        new_seq_lens.append(int(cm.seq_lens[r]) - (total_q - consumed))
+        slot_pieces.append(cm.slot_mapping[piece_lo:piece_hi])
+
+    if len(new_qsl) == 1:
+        return None
+
+    device = cm.query_start_loc.device
+    qsl_t = torch.tensor(new_qsl, dtype=cm.query_start_loc_cpu.dtype,
+                         device=cm.query_start_loc_cpu.device)
+    seq_t = torch.tensor(new_seq_lens, dtype=cm.seq_lens.dtype,
+                         device=cm.seq_lens.device)
+    return CM(
+        query_start_loc=qsl_t.to(device),
+        query_start_loc_cpu=qsl_t,
+        seq_lens=seq_t,
+        num_reqs=len(new_seq_lens),
+        num_actual_tokens=new_qsl[-1],
+        max_query_len=max(new_qsl[i + 1] - new_qsl[i] for i in range(len(new_seq_lens))),
+        max_seq_len=max(new_seq_lens),
+        block_table_tensor=cm.block_table_tensor,
+        slot_mapping=torch.cat(slot_pieces) if slot_pieces else cm.slot_mapping[:0],
+        causal=cm.causal,
+    )

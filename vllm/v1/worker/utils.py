@@ -343,8 +343,40 @@ class AttentionGroup:
         common_attn_metadata: CommonAttentionMetadata,
         ubatch_idx: int = 0,
         common_prefix_len: int = 0,
+        plan: Any | None = None,
         **kwargs,
     ) -> Any:
+        """Build per-layer metadata.
+
+        With a super-chunk plan the batch is wider than `inner`
+        (--max-num-batched-tokens), so one metadata per plan slice is returned
+        and the attention forward walks them in order; without a plan the
+        caller gets the single metadata it always got.
+        """
+        if plan is not None and getattr(plan, "active", False):
+            from vllm.v1.worker.gpu.super_chunk_plan import (
+                narrow_common_attn_metadata,
+            )
+
+            metas = []
+            for lo, hi in plan:
+                narrowed = narrow_common_attn_metadata(
+                    common_attn_metadata, lo, hi
+                )
+                if narrowed is None:
+                    # A slice that covers no request row: keep the plain path
+                    # for the whole batch rather than guessing.
+                    metas = None
+                    break
+                metas.append(
+                    self.get_metadata_builder(ubatch_idx).build(
+                        common_prefix_len,
+                        self._with_kernel_block_table(narrowed, ubatch_idx),
+                        **kwargs,
+                    )
+                )
+            if metas is not None:
+                return metas
         return self.get_metadata_builder(ubatch_idx).build(
             common_prefix_len,
             self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
