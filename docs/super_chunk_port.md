@@ -81,7 +81,7 @@ Checked against `memory/state/lsglang.md` item 6, `memory/topics/prefill.md`
 | every child takes its own TP reduction (`defer_all_reduce` passthrough) | not applicable: slices start after the projections, which still reduce once at SUB_M width | consequence: dense activations stay SUB_M-wide |
 | MoE once per layer (lk_moe sees the whole window) | same (`cfg.max_batch_size = max(inner, SUB_M)`) | |
 | dsa_indexer owns its row budget, no model-side loop | explicit per-slice indexer calls | equivalent, one more place to keep in sync |
-| `_SLICEABLE_KWARGS` (incl. topk indices) sliced per child | indexer runs per slice, so its top-k rows are written per slice | equivalent |
+| `_SLICEABLE_KWARGS` (incl. topk indices) sliced per child | the top-k buffer is written for the batch it is given, starting at row 0, so the indexer and the attention it feeds run **interleaved** inside the same slice (a whole-layer per-slice loop in the MLA wrapper) | same requirement, enforced by order |
 | MTP / decode tail sees the same state (state on `draft_runner.attn_backend`) | the plan exists only on prefill steps; decode and draft-extend are untouched | no equivalent bug surface |
 | fused boundaries (mHC post) must sit inside the inner loop | hyperconnection plumbing already blocks at `max_num_batched_tokens`; dense projections do not | same class of risk at very long prompts |
 | 32K TTFT ≤ 16.2 s and the quality gate | not measured yet | no boot has completed the battery |

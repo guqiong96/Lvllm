@@ -175,41 +175,37 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             )
         self.prefix = prefix
 
-    def _run_indexer(
-        self,
-        hidden_states: torch.Tensor,
-        q_c: torch.Tensor | None,
-        positions: torch.Tensor,
-    ) -> None:
-        """Score the indexer once per super-chunk slice.
-
-        The indexer writes the top-k rows the MLA attention reads, so it has to
-        see the same slices, in the same order, under the same metadata.
-        """
-        ctx = get_forward_context()
-        count = super_chunk_slice_count(ctx.attn_metadata)
-        if count is None:
-            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
-            return
-        offset = 0
-        for index in range(count):
-            width = super_chunk_slice_width(ctx.attn_metadata, index)
-            lo, hi = offset, offset + width
-            with override_forward_context(slice_forward_context(ctx, index)):
-                self.indexer(
-                    hidden_states[lo:hi],
-                    q_c[lo:hi] if q_c is not None else None,
-                    positions[..., lo:hi],
-                    self.indexer_rope_emb,
-                )
-            offset = hi
-
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # Super-chunk: run the whole layer (projections, indexer, attention)
+        # once per slice. The indexer must be interleaved with the attention it
+        # feeds: it writes the top-k rows (buffer rows start at 0 for the batch
+        # it is given), so scoring every slice up front would leave slice 0
+        # reading the last slice's rows. Recursing under the sliced context
+        # makes the count check below see a plain step.
+        ctx = get_forward_context()
+        count = super_chunk_slice_count(ctx.attn_metadata)
+        if count is not None:
+            out = hidden_states.new_empty(hidden_states.shape)
+            offset = 0
+            for index in range(count):
+                width = super_chunk_slice_width(ctx.attn_metadata, index)
+                lo, hi = offset, offset + width
+                with override_forward_context(slice_forward_context(ctx, index)):
+                    out[lo:hi] = self.forward(
+                        positions[..., lo:hi],
+                        hidden_states[lo:hi],
+                        llama_4_scaling[lo:hi]
+                        if llama_4_scaling is not None
+                        else None,
+                    )
+                offset = hi
+            return out
+
         q_c = None
         kv_lora = None
 
@@ -274,7 +270,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             )
 
         if self.indexer and self.is_sparse and not self.skip_topk:
-            self._run_indexer(hidden_states, q_c, positions)
+            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
         if self.is_sparse:
             self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
 

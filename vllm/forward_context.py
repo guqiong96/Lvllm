@@ -299,15 +299,45 @@ def slice_forward_context(forward_context: ForwardContext, index: int) -> Forwar
     A super-chunk forward stores one metadata per slice for *each* attention
     layer. A component that runs slice by slice needs the whole dict at one
     index (its own layer plus the caches it reads), which is what this builds.
+    Token-axis context state (slot mappings, the padding mask) is cut to the
+    same rows, so a component that writes the KV cache from the context writes
+    its own slice and not the first N rows of the batch.
     """
     metadata = forward_context.attn_metadata
     if not isinstance(metadata, dict):
         return forward_context
+    widths = None
+    for value in metadata.values():
+        if isinstance(value, list):
+            widths = [m.num_actual_tokens for m in value]
+            break
     sliced = {
         name: (value[index] if isinstance(value, list) else value)
         for name, value in metadata.items()
     }
-    return replace(forward_context, attn_metadata=sliced)
+    if widths is None:
+        return replace(forward_context, attn_metadata=sliced)
+    lo = sum(widths[:index])
+    hi = lo + widths[index]
+    slot_mapping = forward_context.slot_mapping
+    if isinstance(slot_mapping, dict):
+        slot_mapping = {
+            name: (
+                value[lo:hi]
+                if isinstance(value, torch.Tensor) and value.shape[0] >= hi
+                else value
+            )
+            for name, value in slot_mapping.items()
+        }
+    is_padding = forward_context.is_padding
+    if isinstance(is_padding, torch.Tensor) and is_padding.shape[0] >= hi:
+        is_padding = is_padding[lo:hi]
+    return replace(
+        forward_context,
+        attn_metadata=sliced,
+        slot_mapping=slot_mapping,
+        is_padding=is_padding,
+    )
 
 
 @contextmanager
