@@ -23,6 +23,7 @@ from vllm.forward_context import (
     get_forward_context,
     in_piecewise_cudagraph,
     is_forward_context_available,
+    super_chunk_slice_count,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -1097,6 +1098,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             attn_metadata = get_forward_context().attn_metadata
             if isinstance(attn_metadata, list):
                 attn_metadata = attn_metadata[dbo_current_ubatch_id()]
+            if super_chunk_slice_count(attn_metadata) is not None:
+                # This hash runs on the flattened batch before the decoder
+                # layers and needs the whole batch's SWA metadata (request
+                # rows, slot mapping, block table). Splitting it per slice is
+                # not implemented, and silently using slice 0 would hash the
+                # wrong rows.
+                raise NotImplementedError(
+                    "engram n-gram hashing over a super-chunk batch: pass the "
+                    "slice-local inputs or disable the super-chunk plan"
+                )
             if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
                 assert self.engram_swa_prefix is not None
                 swa_metadata = typing.cast(
