@@ -68,6 +68,26 @@ leaving single-valued layers untouched.
   VRAM → profiler last); three boots so far each surfaced one first-execution
   bug, all fixed but not yet re-run.
 
+## Consumer audit (four production models)
+
+Every place that reads `forward_context.attn_metadata` on a prefill step, and
+where it sits relative to the plan:
+
+| model | reader | status |
+|---|---|---|
+| Qwen3.8 | generic `Attention` (full-attention layers) | sliced in `unified_attention_with_output` / `unified_kv_cache_update` |
+| Qwen3.8 | `QwenGatedDeltaNetAttention` (linear layers) | own per-slice loop |
+| Qwen3.8 | PLE short conv | own per-slice loop |
+| Qwen3.8 | QSA attention (incl. its indexer and `qsa_indexer` ops) | own per-slice loop; indexer runs inside its slice |
+| Qwen3.6 | generic `Attention` + `QwenGatedDeltaNetAttention` | as above |
+| DeepSeek-V4.1 | `attention.forward` / `forward_kv` (MLA impl, compressor, indexer) | own per-slice loop; compressor/indexer are inside it |
+| DeepSeek-V4.1 | engram n-gram hash (before the decoder layers) | per-slice hash, request rows advanced by slice |
+| GLM-5.3 | KDA linear layers | own per-slice loop |
+| GLM-5.3 | MLA wrapper (`mla.py`): projections + sparse indexer + MLA | whole module per slice, so the indexer and the attention it feeds stay in the same slice |
+
+Not token-axis: `hy_v3` uses `HpcRopeNorm` (not one of these models); the
+ROCm-only readers (`rocm_*`) are out of scope on these cards.
+
 ## Differences from the sglang checklist
 
 Checked against `memory/state/lsglang.md` item 6, `memory/topics/prefill.md`
