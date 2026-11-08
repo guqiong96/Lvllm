@@ -168,7 +168,13 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
         slot_pieces.append(cm.slot_mapping[piece_lo:piece_hi])
 
     if len(new_qsl) == 1:
-        return None
+        # compute_token_bounds never emits an empty slice, so reaching this
+        # point means the batch packing changed between planning and build.
+        # That is a design mismatch: let it fail here, not three kernels later.
+        raise ValueError(
+            f"super-chunk slice [{lo},{hi}) covers no request row of a "
+            f"{cm.num_actual_tokens}-token batch"
+        )
 
     device = cm.query_start_loc.device
     qsl_t = torch.tensor(new_qsl, dtype=cm.query_start_loc_cpu.dtype,

@@ -353,40 +353,26 @@ class AttentionGroup:
         and the attention forward walks them in order; without a plan the
         caller gets the single metadata it always got.
         """
-        if plan is not None and getattr(plan, "active", False):
+        if plan is not None and plan.active:
             from vllm.v1.worker.gpu.super_chunk_plan import (
                 narrow_common_attn_metadata,
             )
 
-            metas = []
-            for lo, hi in plan:
-                narrowed = narrow_common_attn_metadata(
-                    common_attn_metadata, lo, hi
+            # A plan that is active means the step is a plain extend wider than
+            # inner: build one metadata per slice, unconditionally. Anything
+            # that does not fit that shape raises here (narrowing) or later
+            # (kernel), which is the contract.
+            return [
+                self.get_metadata_builder(ubatch_idx).build(
+                    common_prefix_len,
+                    self._with_kernel_block_table(
+                        narrow_common_attn_metadata(common_attn_metadata, lo, hi),
+                        ubatch_idx,
+                    ),
+                    **kwargs,
                 )
-                if narrowed is None:
-                    # Invariant violation: compute_token_bounds never emits an
-                    # empty slice, so this means the packing changed between
-                    # planning and metadata build. Say so instead of quietly
-                    # running a different path.
-                    logger.warning(
-                        "super-chunk: slice [%d,%d) covers no request row "
-                        "(plan bytes=%d, batch tokens=%d); using the single "
-                        "metadata. This is a planning bug, not a supported "
-                        "fallback.",
-                        lo, hi, plan.num_tokens,
-                        common_attn_metadata.num_actual_tokens,
-                    )
-                    metas = None
-                    break
-                metas.append(
-                    self.get_metadata_builder(ubatch_idx).build(
-                        common_prefix_len,
-                        self._with_kernel_block_table(narrowed, ubatch_idx),
-                        **kwargs,
-                    )
-                )
-            if metas is not None:
-                return metas
+                for lo, hi in plan
+            ]
         return self.get_metadata_builder(ubatch_idx).build(
             common_prefix_len,
             self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
