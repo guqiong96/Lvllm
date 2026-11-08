@@ -27,14 +27,17 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
 )
 
 
-def _assert_cover(bounds, total, inner):
+def _assert_cover(bounds, total, inner, cut_align=1):
     assert bounds
     assert bounds[0][0] == 0
     assert bounds[-1][1] == total
+    # Snapping a cut down to its ratio grid may widen the previous slice by up
+    # to cut_align - 1 rows (the reference documents the same bound).
+    limit = inner + (cut_align - 1 if cut_align > 1 else 0)
     for (lo0, hi0), (lo1, hi1) in zip(bounds, bounds[1:]):
         assert hi0 == lo1
         assert lo0 < hi0
-        assert hi1 - lo1 <= inner
+        assert hi1 - lo1 <= limit
 
 
 def _straddles(bounds, seq_lens):
@@ -80,7 +83,7 @@ def test_boundary_on_grid_multiple_has_no_empty_slice():
 
 def test_cut_inside_a_request_snaps_to_its_own_ratio_grid():
     bounds = compute_token_bounds(3002, 1024, [1002, 2000], cut_align=4)
-    _assert_cover(bounds, 3002, 1024)
+    _assert_cover(bounds, 3002, 1024, cut_align=4)
     starts = [0, 1002]
     for lo, _ in bounds:
         if lo in (0, 1002, 3002):

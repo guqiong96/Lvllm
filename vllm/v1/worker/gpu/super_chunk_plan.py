@@ -119,16 +119,17 @@ def compute_token_bounds(
         ordered = sorted(set(snapped))
 
     bounds: list[tuple[int, int]] = []
+    # Snapping a cut down to its ratio grid can widen the slice before it by up
+    # to cut_align - 1 rows (the reference documents the same bound: "a child
+    # grows by at most cut_align - 1 rows"). Anything beyond that means the
+    # packing or the ratio does not fit the plan.
+    limit = inner + (cut_align - 1 if cut_align > 1 else 0)
     for lo, hi in zip(ordered, ordered[1:]):
         if hi > lo:
-            if hi - lo > inner:
-                # A slice wider than the inner budget would run a component at
-                # more than the shape it was sized for. Snapping only moves
-                # cuts left, so reaching this means the packing or the ratio
-                # does not fit the plan.
+            if hi - lo > limit:
                 raise ValueError(
                     f"super-chunk slice [{lo},{hi}) is {hi - lo} tokens wide, "
-                    f"inner={inner}"
+                    f"limit={limit} (inner={inner}, cut_align={cut_align})"
                 )
             bounds.append((lo, hi))
     return tuple(bounds)
