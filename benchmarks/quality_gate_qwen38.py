@@ -141,7 +141,11 @@ def sanity() -> str:
                 }
             ],
             "temperature": 0.0,
-            "max_tokens": 16,
+            # The chat template spends the first tokens on formatting/newlines
+            # ("\n\nParis" is 3 tokens after that); 16 truncated to empty with
+            # finish_reason=length, which is a budget bug in the check, not an
+            # answer.
+            "max_tokens": 32,
         },
     )
     return (d["choices"][0]["message"]["content"] or "").strip()
