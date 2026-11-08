@@ -555,49 +555,67 @@ def measure_kv_cache_bytes(
     init_free_memory: int,
     free_memory: int,
     committed_bytes: int,
-    requested_memory: int,
+    static_fraction: float,
     transient_peak_bytes: int = 0,
-    margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
-    margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
+    non_torch_reserve_bytes: int = KV_CACHE_NON_TORCH_RESERVE_BYTES,
 ) -> int:
-    """Bytes the KV cache may occupy given the memory measured after warmup.
+    """Bytes the KV cache may occupy, split the same way SGLang does.
 
-    Everything resident except the committed KV prefix is needed by the engine;
-    the cache gets the rest of the budget, capped by the device headroom (free
-    memory plus the committed prefix) less a margin of
-    `max(margin_floor_bytes, margin_fraction * transient_peak_bytes)`. The
-    measured transient_peak_bytes are then kept free in full. The margin
-    guards physical memory, so it never reduces an explicit budget that already
-    leaves that much free.
+    One knob, one sentence: ``static_fraction`` of the memory that was free at
+    startup is the static budget (weights + KV), the rest is the runtime
+    reserve (activations, non-torch allocations, fragmentation)::
+
+        static_budget = static_fraction * init_free
+        kv_budget     = static_budget - non_kv          # weights and permanent
+        slack         = init_free - static_budget       # promised to runtime
+        need          = transient_peak + non_torch_reserve
+        kv            = min(kv_budget, headroom - need)
+
+    Startup-free memory is the base, not device total, so a GPU shared with
+    another process cannot be over-requested. The measured transient peak is
+    the hard lower bound on the reserve (SGLang uses the fraction alone and
+    hopes): when the measurement does not fit, the KV cache shrinks to keep it
+    and the numbers are logged, never silently traded for a reserve that the
+    model needs.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
-    # The transient peak is already kept free in full below, so scaling the
-    # margin by it charges the same bytes twice (0.75x margin + 1.0x reserve).
-    # That double charge kills large-activation models (super-chunk prefill:
-    # 32K-row forwards) where the peak is several GiB. Keep the fragmentation
-    # floor only.
-    margin = int(margin_floor_bytes)
-    available = min(requested_memory - non_kv_used, headroom - margin)
-    available -= transient_peak_bytes
+    static_budget = int(static_fraction * init_free_memory)
+    kv_budget = static_budget - non_kv_used
+    slack = init_free_memory - static_budget
+    need = transient_peak_bytes + non_torch_reserve_bytes
+    if need > slack:
+        logger.warning(
+            "[kv-diag] runtime need %s GiB (peak %s + non-torch %s) exceeds "
+            "the %.0f%% runtime reserve %s GiB: the KV cache shrinks by %s GiB "
+            "to keep it. Lower the prefill chunk or raise "
+            "gpu_memory_utilization.",
+            format_gib(need),
+            format_gib(transient_peak_bytes),
+            format_gib(non_torch_reserve_bytes),
+            static_fraction * 100,
+            format_gib(slack),
+            format_gib(need - slack),
+        )
+    available = min(kv_budget, headroom - need)
+    available = max(available, 0)
     logger.info(
-        "[kv-diag] init_free=%s free=%s committed=%s requested=%s "
-        "non_kv_used=%s headroom=%s margin=%s (floor=%s frac=%s) "
-        "term1=%s term2=%s available=%s GiB",
+        "[kv-diag] init_free=%s non_kv=%s static=%.2f*%s=%s slack=%s "
+        "need=%s (peak=%s non_torch=%s) kv_budget=%s headroom=%s available=%s GiB",
         format_gib(init_free_memory),
-        format_gib(free_memory),
-        format_gib(committed_bytes),
-        format_gib(requested_memory),
         format_gib(non_kv_used),
+        static_fraction,
+        format_gib(init_free_memory),
+        format_gib(static_budget),
+        format_gib(slack),
+        format_gib(need),
+        format_gib(transient_peak_bytes),
+        format_gib(non_torch_reserve_bytes),
+        format_gib(kv_budget),
         format_gib(headroom),
-        format_gib(margin),
-        format_gib(margin_floor_bytes),
-        margin_fraction,
-        format_gib(requested_memory - non_kv_used),
-        format_gib(headroom - margin),
-        format_gib(max(available, 0)),
+        format_gib(available),
     )
-    return max(available, 0)
+    return available
 
 
 def measure_kv_cache_blocks(
@@ -606,7 +624,6 @@ def measure_kv_cache_blocks(
     device: torch.device,
     *,
     init_free_memory: int,
-    requested_memory: int,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
 
@@ -625,7 +642,7 @@ def measure_kv_cache_blocks(
         init_free_memory=init_free_memory,
         free_memory=free_memory,
         committed_bytes=kv_cache.physical_bytes,
-        requested_memory=requested_memory,
+        static_fraction=vllm_config.cache_config.resolved_gpu_memory_utilization,
         transient_peak_bytes=transient_peak,
     )
     kv_cache_bytes = reserve_mm_ipc_gpu_memory(
@@ -647,13 +664,14 @@ def measure_kv_cache_blocks(
     logger.info(
         "Memory after warmup: %s GiB free, %s GiB committed to the KV cache, "
         "%s GiB kept for transient activations; %d KV cache blocks (%s GiB) "
-        "fit within the requested %s GiB. Torch may reserve up to %s GiB.",
+        "fit the static budget (%.0f%% of startup-free memory). "
+        "Torch may reserve up to %s GiB.",
         format_gib(free_memory),
         format_gib(kv_cache.physical_bytes),
         format_gib(transient_peak),
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),
-        format_gib(requested_memory),
+        vllm_config.cache_config.resolved_gpu_memory_utilization * 100,
         format_gib(torch_memory_limit),
     )
     return num_blocks

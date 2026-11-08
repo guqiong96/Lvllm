@@ -119,65 +119,63 @@ def test_views_stay_valid_across_commits(vmm, layout):
 def test_measure_kv_cache_bytes():
     gib = 1 << 30
     # 10 GiB were free at startup; 3 GiB of non-KV memory is now resident and
-    # 1 GiB is committed to the KV cache, leaving 6 GiB free. Budget is 9 GiB.
+    # 1 GiB is committed to the KV cache, leaving 6 GiB free.
     common = dict(
         init_free_memory=10 * gib,
         free_memory=6 * gib,
         committed_bytes=1 * gib,
-        margin_floor_bytes=0,
-        margin_fraction=0.0,
     )
-    # Budget-bound: 9 - 3 = 6 GiB for the KV cache.
-    assert measure_kv_cache_bytes(requested_memory=9 * gib, **common) == 6 * gib
-    # Headroom-bound: at most what is free plus what is already committed.
-    assert measure_kv_cache_bytes(requested_memory=20 * gib, **common) == 7 * gib
-    # The measured transient peak is kept free in full, on either bound.
+    # 90% static budget = 9 GiB, of which 3 GiB is weights/permanent: 6 GiB KV.
     assert (
         measure_kv_cache_bytes(
-            requested_memory=20 * gib, transient_peak_bytes=gib, **common
+            static_fraction=0.9, non_torch_reserve_bytes=0, **common
         )
         == 6 * gib
     )
+    # A transient peak inside the runtime reserve changes nothing.
     assert (
         measure_kv_cache_bytes(
-            requested_memory=9 * gib, transient_peak_bytes=gib, **common
-        )
-        == 5 * gib
-    )
-    # The margin is a share of that peak with a floor, taken off the headroom
-    # (floor or fraction, whichever is larger), never off an explicit budget
-    # that already leaves it free.
-    assert (
-        measure_kv_cache_bytes(
-            requested_memory=20 * gib,
+            static_fraction=0.9,
             transient_peak_bytes=gib,
-            **{**common, "margin_floor_bytes": gib},
-        )
-        == 5 * gib
-    )
-    assert (
-        measure_kv_cache_bytes(
-            requested_memory=20 * gib,
-            transient_peak_bytes=2 * gib,
-            **{**common, "margin_fraction": 0.5},
-        )
-        == 4 * gib
-    )
-    assert (
-        measure_kv_cache_bytes(
-            requested_memory=9 * gib, **{**common, "margin_floor_bytes": gib}
+            non_torch_reserve_bytes=0,
+            **common,
         )
         == 6 * gib
     )
-    # A small explicit budget (0.5 GiB) survives a floor larger than itself.
+    # A peak beyond the reserve shrinks the cache by the excess (headroom
+    # bound), never silently starving the reserve.
     assert (
         measure_kv_cache_bytes(
-            requested_memory=3 * gib + gib // 2, **{**common, "margin_floor_bytes": gib}
+            static_fraction=0.9,
+            transient_peak_bytes=2 * gib,
+            non_torch_reserve_bytes=0,
+            **common,
         )
-        == gib // 2
+        == 5 * gib
     )
-    # The result never goes negative.
-    assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
+    # The non-torch reserve counts as need too.
+    assert (
+        measure_kv_cache_bytes(
+            static_fraction=0.9,
+            non_torch_reserve_bytes=2 * gib,
+            **common,
+        )
+        == 5 * gib
+    )
+    # A tighter fraction leaves less for the cache: 50% of 10 = 5, minus 3.
+    assert (
+        measure_kv_cache_bytes(
+            static_fraction=0.5, non_torch_reserve_bytes=0, **common
+        )
+        == 2 * gib
+    )
+    # Never negative.
+    assert (
+        measure_kv_cache_bytes(
+            static_fraction=0.2, non_torch_reserve_bytes=0, **common
+        )
+        == 0
+    )
 
 
 def test_measured_sizing_caps_torch_memory(monkeypatch):
@@ -212,6 +210,7 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         kv_transfer_config=None,
+        cache_config=SimpleNamespace(resolved_gpu_memory_utilization=0.9),
     )
 
     num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
@@ -219,7 +218,6 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
         vllm_config,  # type: ignore[arg-type]
         torch.device("cpu"),
         init_free_memory=10 * gib,
-        requested_memory=10 * gib,
     )
 
     assert num_blocks == 4
@@ -269,6 +267,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
         model_config=SimpleNamespace(multimodal_config=None),
         parallel_config=SimpleNamespace(),
         kv_transfer_config=None,
+        cache_config=SimpleNamespace(resolved_gpu_memory_utilization=0.9),
     )
     measure = functools.partial(
         extensible_kv_cache.measure_kv_cache_blocks,
@@ -276,14 +275,14 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
         vllm_config,  # type: ignore[arg-type]
         torch.device("cuda", 0),
         init_free_memory=110 * gib,
-        requested_memory=96 * gib,
     )
 
     num_blocks = measure()
 
-    # headroom 101 GiB, margin 0.75 * 7, non-KV use 110 - 100 - 1 = 9 GiB:
-    # min(96 - 9, 101 - 5.25) - 7 = 80 GiB.
-    assert num_blocks == 80
+    # 90% of 110 GiB startup-free = 99 GiB static, non-KV use 110 - 100 - 1 =
+    # 9 GiB: 99 - 9 = 90 GiB. The runtime need (peak 7 + non-torch 1 = 8 GiB)
+    # fits the 11 GiB the fraction leaves, so it does not shrink the cache.
+    assert num_blocks == 90
 
     # The raw figure would have sized it to nothing.
     monkeypatch.setattr(

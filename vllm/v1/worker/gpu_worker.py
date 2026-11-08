@@ -1351,7 +1351,6 @@ class Worker(WorkerBase):
                     self.vllm_config,
                     self.device,
                     init_free_memory=self.init_snapshot.free_memory,
-                    requested_memory=int(self.requested_memory),
                 )
             )
 
