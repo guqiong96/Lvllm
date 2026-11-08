@@ -358,26 +358,47 @@ class AttentionGroup:
             from vllm.v1.worker.gpu.super_chunk_plan import (
                 narrow_common_attn_metadata,
             )
+            from vllm.v1.worker.gpu.super_chunk_view import (
+                has_builder_view,
+                slice_request_rows,
+                view_metadata,
+            )
 
-            # A plan that is active means the step is a plain extend wider than
-            # inner: build one metadata per slice, unconditionally. Anything
-            # that does not fit that shape raises here (narrowing) or later
-            # (kernel), which is the contract.
+            builder = self.get_metadata_builder(ubatch_idx)
+            if has_builder_view(type(builder)):
+                # Views are the whole step: build the batch once and cut it.
+                parent = builder.build(
+                    common_prefix_len,
+                    self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
+                    **kwargs,
+                )
+                qsl_cpu = common_attn_metadata.query_start_loc_cpu
+                is_prefilling = common_attn_metadata.is_prefilling
+                views = []
+                for lo, hi in plan:
+                    rows = slice_request_rows(qsl_cpu, lo, hi)
+                    row_prefilling = (
+                        [bool(is_prefilling[r].item()) for r in rows]
+                        if is_prefilling is not None
+                        else None
+                    )
+                    views.append(
+                        view_metadata(parent, lo, hi, rows, row_prefilling)
+                    )
+                return views
+            # Not migrated to views yet: this group's builder has no registered
+            # child view, so each slice is built from its narrowed metadata.
             metas = []
             row_offset = 0
             for lo, hi in plan:
                 narrowed = narrow_common_attn_metadata(
                     common_attn_metadata, lo, hi
                 )
-                # Each slice keeps its own rows of the shared kernel block
-                # table buffer: metadata for all slices is live at once.
                 slice_kwargs = dict(kwargs)
                 if extra_kwargs_fn is not None:
-                    # Per-request buffers (accepted tokens, replay starts) are
-                    # gathered with the slice's own rows, never the first N.
                     slice_kwargs.update(extra_kwargs_fn(narrowed.req_idx))
                 metas.append(
-                    self.get_metadata_builder(ubatch_idx).build(
+                    builder.build(
                         common_prefix_len,
                         self._with_kernel_block_table(
                             narrowed, ubatch_idx, row_offset=row_offset
