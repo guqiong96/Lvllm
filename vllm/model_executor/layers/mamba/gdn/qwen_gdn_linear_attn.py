@@ -25,7 +25,11 @@ from vllm.config import (
 from vllm.distributed import (
     divide,
 )
-from vllm.forward_context import ForwardContext, get_forward_context
+from vllm.forward_context import (
+    ForwardContext,
+    get_forward_context,
+    override_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -1240,7 +1244,42 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        raw = get_forward_context().attn_metadata
+        metas = raw.get(self.prefix) if isinstance(raw, dict) else None
+        if isinstance(metas, list):
+            return self._forward_super_chunk(hidden_states, metas)
         return self._forward_method(hidden_states)
+
+    def _forward_super_chunk(
+        self,
+        hidden_states: torch.Tensor,
+        metas: list,
+    ) -> torch.Tensor:
+        """Run the layer once per super-chunk slice.
+
+        The kernels read their batch metadata from the forward context, so each
+        slice is executed under a context that carries only that slice's
+        metadata. Slices run in order, so the recurrent state written by slice
+        c is the state slice c+1 starts from.
+        """
+        total = sum(m.num_actual_tokens for m in metas)
+        if hidden_states.shape[0] != total:
+            raise ValueError(
+                f"super-chunk GDN got {hidden_states.shape[0]} rows but the "
+                f"plan covers {total} tokens over {len(metas)} slices"
+            )
+        ctx = get_forward_context()
+        out = torch.empty_like(hidden_states)
+        offset = 0
+        for m in metas:
+            n = m.num_actual_tokens
+            lo, hi = offset, offset + n
+            sub_attn = dict(ctx.attn_metadata)
+            sub_attn[self.prefix] = m
+            with override_forward_context(replace(ctx, attn_metadata=sub_attn)):
+                out[lo:hi] = self._forward_method(hidden_states[lo:hi])
+            offset = hi
+        return out
 
     def _output_projection(
         self,

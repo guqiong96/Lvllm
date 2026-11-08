@@ -362,17 +362,25 @@ class AttentionGroup:
             # inner: build one metadata per slice, unconditionally. Anything
             # that does not fit that shape raises here (narrowing) or later
             # (kernel), which is the contract.
-            return [
-                self.get_metadata_builder(ubatch_idx).build(
-                    common_prefix_len,
-                    self._with_kernel_block_table(
-                        narrow_common_attn_metadata(common_attn_metadata, lo, hi),
-                        ubatch_idx,
-                    ),
-                    **kwargs,
+            metas = []
+            row_offset = 0
+            for lo, hi in plan:
+                narrowed = narrow_common_attn_metadata(
+                    common_attn_metadata, lo, hi
                 )
-                for lo, hi in plan
-            ]
+                # Each slice keeps its own rows of the shared kernel block
+                # table buffer: metadata for all slices is live at once.
+                metas.append(
+                    self.get_metadata_builder(ubatch_idx).build(
+                        common_prefix_len,
+                        self._with_kernel_block_table(
+                            narrowed, ubatch_idx, row_offset=row_offset
+                        ),
+                        **kwargs,
+                    )
+                )
+                row_offset += narrowed.num_reqs
+            return metas
         return self.get_metadata_builder(ubatch_idx).build(
             common_prefix_len,
             self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
@@ -394,26 +402,31 @@ class AttentionGroup:
         )
 
     def _with_kernel_block_table(
-        self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        ubatch_idx: int = 0,
+        row_offset: int = 0,
     ) -> CommonAttentionMetadata:
         if self.kernel_block_size is None:
             return common_attn_metadata
         return replace(
             common_attn_metadata,
             block_table_tensor=self.map_to_kernel_block_table(
-                common_attn_metadata.block_table_tensor, ubatch_idx
+                common_attn_metadata.block_table_tensor, ubatch_idx, row_offset
             ),
         )
 
     def map_to_kernel_block_table(
-        self, block_table: torch.Tensor, ubatch_idx: int = 0
+        self, block_table: torch.Tensor, ubatch_idx: int = 0, row_offset: int = 0
     ) -> torch.Tensor:
         if self.kernel_block_size is None:
             return block_table
         assert self.kernel_block_table is not None
         blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
         rows, cols = block_table.shape
-        out = self.kernel_block_table[ubatch_idx, :rows, : cols * blocks_per_kv_block]
+        out = self.kernel_block_table[
+            ubatch_idx, row_offset : row_offset + rows, : cols * blocks_per_kv_block
+        ]
         torch.add(
             self.kernel_block_offsets,
             block_table.unsqueeze(-1),

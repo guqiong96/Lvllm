@@ -756,6 +756,26 @@ def get_attention_context(
     return attn_metadata, attn_layer, kv_cache, layer_slot_mapping
 
 
+def _super_chunk_token_bounds(attn_metadata: Any, name: str) -> list[tuple[int, int]]:
+    """Token bounds of each slice of a batch, in order.
+
+    A plain step is one slice covering the whole batch; a super-chunk step is
+    one slice per metadata. Callers that touch per-token tensors iterate this
+    so the split is visible in one place.
+    """
+    if attn_metadata is None:
+        return []
+    if not isinstance(attn_metadata, list):
+        return [(0, attn_metadata.num_actual_tokens)]
+    bounds = []
+    offset = 0
+    for m in attn_metadata:
+        n = m.num_actual_tokens
+        bounds.append((offset, offset + n))
+        offset += n
+    return bounds
+
+
 def unified_kv_cache_update(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -765,18 +785,21 @@ def unified_kv_cache_update(
     the data dependency between them to ensure torch.compile preserves ordering.
     """
     layer_name = _resolve_layer_name(layer_name)
-    _, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(layer_name)
+    attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
+        layer_name
+    )
     if layer_slot_mapping is not None:
         assert hasattr(attn_layer.impl, "do_kv_cache_update"), (
             f"{attn_layer.impl.__class__.__name__} does not support kv cache update"
         )
-        attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            attn_layer,
-            key,
-            value,
-            kv_cache,
-            layer_slot_mapping,
-        )
+        for lo, hi in _super_chunk_token_bounds(attn_metadata, "kv_update"):
+            attn_layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                attn_layer,
+                key[lo:hi],
+                value[lo:hi],
+                kv_cache,
+                layer_slot_mapping[lo:hi],
+            )
 
     return key.new_empty(0)
 
@@ -815,6 +838,33 @@ def unified_attention_with_output(
     del kv_cache_dummy_dep
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
+
+    if isinstance(attn_metadata, list):
+        total = sum(m.num_actual_tokens for m in attn_metadata)
+        if query.shape[0] != total:
+            raise ValueError(
+                f"super-chunk attention got {query.shape[0]} query rows but "
+                f"the plan covers {total} tokens over {len(attn_metadata)} slices"
+            )
+        offset = 0
+        for m in attn_metadata:
+            n = m.num_actual_tokens
+            lo, hi = offset, offset + n
+            self.impl.forward(
+                self,
+                query[lo:hi],
+                key[lo:hi] if key is not None else None,
+                value[lo:hi] if value is not None else None,
+                kv_cache,
+                m,
+                output=output[lo:hi],
+                output_scale=output_scale[lo:hi] if output_scale is not None else None,
+                output_block_scale=output_block_scale[lo:hi]
+                if output_block_scale is not None
+                else None,
+            )
+            offset = hi
+        return
 
     self.impl.forward(
         self,

@@ -343,7 +343,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
         aligned_state_indices = getattr(self, "mamba_aligned_state_indices", None)
         if aligned_state_indices is not None:
-            block_table_tensor = aligned_state_indices[: m.num_reqs]
+            # Row i is request req_idx[i] of the runner's table; a
+            # super-chunk slice is a subset, so take its rows.
+            block_table_tensor = (
+                aligned_state_indices[m.req_idx]
+                if m.req_idx is not None
+                else aligned_state_indices[: m.num_reqs]
+            )
         else:
             block_table_tensor = mamba_get_block_table_tensor(
                 m.block_table_tensor,

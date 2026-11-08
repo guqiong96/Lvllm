@@ -141,11 +141,11 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
     requests (the plan guarantees it), so each request contributes exactly one
     contiguous piece. ``seq_lens`` becomes ``context + query consumed up to the
     end of this piece``, which is what lets slice c+1 attend to the KV slice c
-    wrote.
+    wrote. Every per-row and per-token field is narrowed with it, so a backend
+    builder sees a consistent batch and never a mix of widths.
     """
+    import numpy as np
     import torch
-
-    from vllm.v1.attention.backend import CommonAttentionMetadata as CM
 
     qsl = cm.query_start_loc_cpu.tolist()
     starts, ends = qsl[:-1], qsl[1:]
@@ -153,7 +153,7 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
 
     new_qsl = [0]
     new_seq_lens: list[int] = []
-    slot_pieces = []
+    token_pieces: list[slice] = []
     for r in reqs:
         s, e = starts[r], ends[r]
         piece_lo = max(lo, s)
@@ -165,31 +165,72 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
         total_q = e - s
         consumed = piece_hi - s
         new_seq_lens.append(int(cm.seq_lens[r]) - (total_q - consumed))
-        slot_pieces.append(cm.slot_mapping[piece_lo:piece_hi])
+        token_pieces.append(slice(piece_lo, piece_hi))
 
     if len(new_qsl) == 1:
         # compute_token_bounds never emits an empty slice, so reaching this
         # point means the batch packing changed between planning and build.
-        # That is a design mismatch: let it fail here, not three kernels later.
         raise ValueError(
             f"super-chunk slice [{lo},{hi}) covers no request row of a "
             f"{cm.num_actual_tokens}-token batch"
         )
 
     device = cm.query_start_loc.device
-    qsl_t = torch.tensor(new_qsl, dtype=cm.query_start_loc_cpu.dtype,
-                         device=cm.query_start_loc_cpu.device)
-    seq_t = torch.tensor(new_seq_lens, dtype=cm.seq_lens.dtype,
-                         device=cm.seq_lens.device)
-    return CM(
+    qsl_t = torch.tensor(
+        new_qsl, dtype=cm.query_start_loc_cpu.dtype,
+        device=cm.query_start_loc_cpu.device,
+    )
+    seq_t = torch.tensor(new_seq_lens, dtype=cm.seq_lens.dtype, device=cm.seq_lens.device)
+    req_idx = np.asarray(reqs, dtype=np.int64)
+
+    def per_row(t):
+        if t is None:
+            return None
+        return t[req_idx]
+
+    def per_token(t):
+        if t is None:
+            return None
+        if t.shape[0] == cm.num_actual_tokens:
+            return torch.cat([t[p] for p in token_pieces])
+        raise ValueError(
+            f"super-chunk: field with shape {tuple(t.shape)} is neither "
+            f"per-token ({cm.num_actual_tokens}) nor handled"
+        )
+
+    mm = None
+    if cm.mm_req_doc_ranges is not None:
+        mm = {i: cm.mm_req_doc_ranges[r] for i, r in enumerate(reqs)
+              if r in cm.mm_req_doc_ranges}
+
+    return cm.replace(
         query_start_loc=qsl_t.to(device),
         query_start_loc_cpu=qsl_t,
         seq_lens=seq_t,
         num_reqs=len(new_seq_lens),
         num_actual_tokens=new_qsl[-1],
-        max_query_len=max(new_qsl[i + 1] - new_qsl[i] for i in range(len(new_seq_lens))),
+        max_query_len=max(
+            new_qsl[i + 1] - new_qsl[i] for i in range(len(new_seq_lens))
+        ),
         max_seq_len=max(new_seq_lens),
-        block_table_tensor=cm.block_table_tensor,
-        slot_mapping=torch.cat(slot_pieces) if slot_pieces else cm.slot_mapping[:0],
-        causal=cm.causal,
+        block_table_tensor=per_row(cm.block_table_tensor),
+        slot_mapping=per_token(cm.slot_mapping),
+        positions=per_token(cm.positions),
+        is_prefilling=per_row(cm.is_prefilling),
+        seq_lens_cpu_upper_bound=per_row(cm.seq_lens_cpu_upper_bound),
+        dcp_local_seq_lens=per_token(cm.dcp_local_seq_lens)
+        if cm.dcp_local_seq_lens is not None
+        and cm.dcp_local_seq_lens.shape[0] == cm.num_actual_tokens
+        else per_row(cm.dcp_local_seq_lens),
+        dcp_local_seq_lens_cpu_upper_bound=per_row(
+            cm.dcp_local_seq_lens_cpu_upper_bound
+        ),
+        req_idx=req_idx,
+        rswa_prefix_lens=per_row(cm.rswa_prefix_lens),
+        mm_req_doc_ranges=mm,
+        logits_indices_padded=None,
+        num_logits_indices=None,
+        max_logits_per_req=None,
+        _num_computed_tokens_cache=None,
+        _token_to_req_indices_cache=None,
     )

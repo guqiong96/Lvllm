@@ -375,7 +375,11 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
         #   block_table_tensor = torch.gather(block_table, 1, indices)
         if self.vllm_config.cache_config.mamba_cache_mode == "align":
             if self.mamba_aligned_state_indices is not None:
-                block_table_tensor = self.mamba_aligned_state_indices[: m.num_reqs]
+                block_table_tensor = (
+                    self.mamba_aligned_state_indices[m.req_idx]
+                    if m.req_idx is not None
+                    else self.mamba_aligned_state_indices[: m.num_reqs]
+                )
             else:
                 assert not self.vllm_config.use_v2_model_runner, (
                     "Aligned Mamba state indices must be precomputed"
