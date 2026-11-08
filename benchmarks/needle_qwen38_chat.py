@@ -94,6 +94,10 @@ def chat(
             ],
             "temperature": temperature,
             "max_tokens": max_tokens,
+            # Retrieval, not reasoning: thinking mode spends the token budget
+            # on reasoning_content and leaves content empty (out=len==max_tokens),
+            # which reads as a miss.
+            "chat_template_kwargs": {"enable_thinking": False},
         }
     ).encode()
     req = urllib.request.Request(
