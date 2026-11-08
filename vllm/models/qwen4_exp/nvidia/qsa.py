@@ -591,6 +591,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     @eager_break_during_capture
     def _run_qsa(
         self,
+        token_offset: int,
         projected_qk: torch.Tensor,
         positions: torch.Tensor,
         query: torch.Tensor | None,
@@ -644,7 +645,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
-            self.topk_indices_buffer[:num_tokens],
+            self.topk_indices_buffer[token_offset : token_offset + num_tokens],
             attn=self,
             qkv=qkv,
             slot_mapping=main_metadata.slot_mapping,
@@ -685,13 +686,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 positions, hidden_states, num_tokens
             )
         else:
-            attn_output = self._forward_attn(positions, hidden_states)
+            attn_output = self._forward_attn(0, positions, hidden_states)
         flat_output = attn_output.view(num_tokens, -1)
         output, _ = self.o_proj(flat_output)
         return output
 
     def _forward_attn(
         self,
+        token_offset: int,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         attn_out: torch.Tensor | None = None,
@@ -716,6 +718,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if attn_out is None:
             attn_out = qkv.new_empty(rows, self.num_heads, self.head_dim)
         self._run_qsa(
+            token_offset,
             projected_qk,
             positions,
             query,
@@ -751,7 +754,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if layer_metadata is None:
             # Dummy/profile forwards without built metadata: the single
             # path's zero-and-return branch stays responsible.
-            return self._forward_attn(positions, hidden_states)
+            return self._forward_attn(0, positions, hidden_states)
         list_wrapped = isinstance(layer_metadata, list)
         # Only the self-slicing branch below uses md0; it wants the whole
         # per-prefix dict, not this layer's object.
@@ -780,6 +783,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         else m
                     )
                     self._forward_attn(
+                        lo,
                         positions[..., lo:hi],
                         hidden_states[lo:hi],
                         attn_out=attn_output[lo:hi],
@@ -799,6 +803,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     )
                     ctx.attn_metadata = child
                     self._forward_attn(
+                        lo,
                         positions[..., lo:hi],
                         hidden_states[lo:hi],
                         attn_out=attn_output[lo:hi],
