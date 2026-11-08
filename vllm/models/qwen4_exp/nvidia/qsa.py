@@ -18,6 +18,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
@@ -59,6 +60,9 @@ from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .qsa_indexer import QSAIndexer
+
+
+logger = init_logger(__name__)
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -360,6 +364,33 @@ def _super_chunk_child_metadata(
     return child
 
 
+# One-shot super-chunk dump: the first few sliced passes of the first wide
+# prefill print every per-slice quantity the sparse path derives, so a single
+# boot shows where slices diverge instead of one field per run.
+_SC_DUMP_LEFT = 16
+
+
+def _sc_dump(tag: str, token_offset: int, num_tokens: int, **fields) -> None:
+    global _SC_DUMP_LEFT
+    if _SC_DUMP_LEFT <= 0:
+        return
+    _SC_DUMP_LEFT -= 1
+
+    def show(v):
+        if v is None:
+            return None
+        if hasattr(v, "tolist"):
+            v = v.tolist()
+        if isinstance(v, list) and v and isinstance(v[0], list):
+            return f"[{len(v)}x{len(v[0])}] head={v[0][:8]}"
+        if isinstance(v, list):
+            return v[:8] if len(v) <= 8 else f"{v[:4]}..{v[-2:]} (n={len(v)})"
+        return v
+
+    parts = [f"{k}={show(v)}" for k, v in fields.items()]
+    logger.warning("[sc-dump] %s lo=%d n=%d %s", tag, token_offset, num_tokens, " ".join(parts))
+
+
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA indexer branch."""
 
@@ -639,6 +670,30 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         indexer_metadata = cast(
             QSAIndexerMetadata,
             metadata[self.indexer.raw_key_cache.prefix],
+        )
+        _raw_md = indexer_metadata
+        _comp_md = cast(
+            QSAIndexerMetadata, metadata[self.indexer.compressed_key_cache.prefix]
+        )
+        _sc_dump(
+            "qsa",
+            token_offset,
+            num_tokens,
+            main_seq_lens=main_metadata.seq_lens,
+            main_qsl=main_metadata.query_start_loc,
+            main_slot=main_metadata.slot_mapping,
+            pos=(positions[0].item(), positions[-1].item()),
+            raw_seq_lens=_raw_md.seq_lens,
+            raw_qsl=_raw_md.query_start_loc,
+            logical=(_raw_md.logical_positions[0].item(),
+                     _raw_md.logical_positions[-1].item()),
+            tok2req=(_raw_md.token_to_req[0].item(),
+                     _raw_md.token_to_req[-1].item()),
+            visible0=_raw_md.visible_blocks[0],
+            comp_logical=(_comp_md.logical_positions[0].item(),
+                          _comp_md.logical_positions[-1].item()),
+            topk_rows=(token_offset, token_offset + num_tokens),
+            topk0=self.topk_indices_buffer[token_offset],
         )
         selected, main_outputs = self.indexer(
             projected_qk,
