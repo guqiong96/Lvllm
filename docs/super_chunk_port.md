@@ -68,6 +68,26 @@ leaving single-valued layers untouched.
   VRAM → profiler last); three boots so far each surfaced one first-execution
   bug, all fixed but not yet re-run.
 
+## What the first successful boot must show
+
+The static checks cannot prove the compiled path executes the loops; the first
+boot has to confirm, in this order:
+
+1. a prefill wider than `inner` logs the plan (slice count = ceil(width/inner),
+   every slice <= inner, cuts on request boundaries);
+2. slice metadata agrees across layers (`slice_forward_context` raises if not);
+3. each slice's `seq_lens` ends at its own last token and the next slice starts
+   one token later (KV hand-off);
+4. `lk_moe` is called once per layer with the whole window (component-wise
+   design), not once per slice;
+5. quality gate passes, then 32K/64K prefill tok/s and peak VRAM, then decode,
+   then the profiler last.
+
+If a component's loop turns out to be baked at trace time (model code inside a
+compiled region reads the plan as a Python value), the symptom is a full-width
+attention call with list-valued metadata, i.e. an immediate attribute error —
+not a silent wrong result.
+
 ## Consumer audit (four production models)
 
 Every place that reads `forward_context.attn_metadata` on a prefill step, and
