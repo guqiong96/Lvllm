@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # 0731_dspark_tp2_3090 — lvllm mirror of launch/sglang_serve_0731_dspark_tp2_3090.sh (lsglang 1.7.3).
 #
-# Same LK_* budget and the same flag order as the sglang script; the
-# serve flags are vLLM spellings of the same knobs
+# LK_* and the serve budgets are copied verbatim from the sglang
+# script; the flags below are vLLM spellings of the same knobs
 # (memory/shared/launch.md §2):
 #   --max-num-seqs            <- --max-running-requests
 #   --max-num-batched-tokens  <- --chunked-prefill-size
 #   --gpu-memory-utilization  <- --mem-fraction-static
 #   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-# --max-model-len has no sglang counterpart: vLLM caps context by
-# the KV it can allocate, so it is spelled here explicitly.
+# --max-model-len is the one flag with no sglang counterpart:
+# vLLM caps context by the KV it can allocate.
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_0731_dspark_tp2_3090.log
