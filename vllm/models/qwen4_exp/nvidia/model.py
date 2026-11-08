@@ -10,6 +10,7 @@ from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
+from vllm.utils.lk_moe_env import get_super_chunk_size
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
@@ -456,8 +457,16 @@ class Qwen4ExpModel(nn.Module):
         # the MTP proposer shares it with the draft.
         self.topk_indices_buffer: torch.Tensor | None
         if self._qsa_layer_ids:
-            self.topk_indices_buffer = torch.empty(
+            # One row per token of the *forward*, not of the inner slice: the
+            # runner hands each slice its own global row range
+            # (topk_indices_buffer[lo:hi]), exactly as SGLang's wrapper slices
+            # topk_indices per child.
+            forward_tokens = max(
                 vllm_config.scheduler_config.max_num_batched_tokens,
+                get_super_chunk_size(),
+            )
+            self.topk_indices_buffer = torch.empty(
+                forward_tokens,
                 get_qsa_topk_buffer_width(config),
                 dtype=torch.int32,
             )

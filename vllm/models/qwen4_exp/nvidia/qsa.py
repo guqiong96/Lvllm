@@ -548,12 +548,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # MTP skip_topk steps reuse rows frozen from step 0; the valid count
         # is a row column, so compaction/reuse keep it paired with the content.
         self.topk_indices_buffer = topk_indices_buffer
-        # Inner bound of the super-chunk loop: the forward may carry up to
-        # LK_GPU_PREFILL_SUB_M tokens, but every row-indexed buffer here is
-        # sized by max_num_batched_tokens because _forward_attn_super_chunk
-        # serialises such a step into sub-chunk passes of that width
-        # (SGLang's super_chunk wrapper with inner_size =
-        # chunked_prefill_size, same doctrine).
+        # Inner bound of the super-chunk loop. Row-indexed buffers that the
+        # loop slices (the top-k buffer) are sized by the forward width
+        # max(inner, LK_GPU_PREFILL_SUB_M) and indexed by the slice's global
+        # rows, matching SGLang's per-child kwargs.
         self._super_chunk_inner = vllm_config.scheduler_config.max_num_batched_tokens
 
         static_context = vllm_config.compilation_config.static_forward_context
