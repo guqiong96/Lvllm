@@ -366,6 +366,26 @@ class AttentionGroup:
             )
 
             builder = self.get_metadata_builder(ubatch_idx)
+            if isinstance(self.kv_cache_spec, MambaSpec):
+                # Mamba prefill checkpoints are defined per step: the state is
+                # exported at a block boundary that lies at least one block in
+                # from the step start and strictly inside the chunk. Sliding a
+                # 1024-token window over a 1600-token block never satisfies
+                # that, so this group slices on its own grid: whole blocks,
+                # two per slice (W > block is what makes the checkpoint valid).
+                from vllm.v1.worker.gpu.super_chunk_plan import (
+                    compute_token_bounds,
+                )
+
+                lengths = common_attn_metadata.query_start_loc_cpu.diff().tolist()
+                mamba_bounds = compute_token_bounds(
+                    common_attn_metadata.num_actual_tokens,
+                    2 * self.kv_cache_spec.block_size,
+                    lengths,
+                )
+            else:
+                mamba_bounds = plan
+
             if has_builder_view(type(builder)):
                 # Views are the whole step: build the batch once and cut it.
                 parent = builder.build(
@@ -376,7 +396,7 @@ class AttentionGroup:
                 qsl_cpu = common_attn_metadata.query_start_loc_cpu
                 is_prefilling = common_attn_metadata.is_prefilling
                 views = []
-                for lo, hi in plan:
+                for lo, hi in mamba_bounds:
                     rows = slice_request_rows(qsl_cpu, lo, hi)
                     row_prefilling = (
                         [bool(is_prefilling[r].item()) for r in rows]
@@ -391,7 +411,7 @@ class AttentionGroup:
             # child view, so each slice is built from its narrowed metadata.
             metas = []
             row_offset = 0
-            for lo, hi in plan:
+            for lo, hi in mamba_bounds:
                 narrowed = narrow_common_attn_metadata(
                     common_attn_metadata, lo, hi
                 )

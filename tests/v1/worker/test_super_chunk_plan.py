@@ -171,7 +171,7 @@ def test_slice_forward_context_cuts_every_layer():
     assert [super_chunk_slice_width(ctx.attn_metadata, i)
             for i in range(3)] == [600, 424, 876]
     for index, (lo, hi) in enumerate(((0, 600), (600, 1024), (1024, 1900))):
-        one = slice_forward_context(ctx, index)
+        one = slice_forward_context(ctx, index, ["a"])
         assert one.attn_metadata["a"] is meta["a"][index]
         assert one.attn_metadata["single"] is meta["single"]
         assert one.slot_mapping["a"].tolist() == list(range(lo, hi))
@@ -188,8 +188,8 @@ def test_layer_disagreement_raises():
         slot_mapping={},
     )
     try:
-        slice_forward_context(ctx, 0)
+        slice_forward_context(ctx, 0, ["a", "b"])
     except ValueError as exc:
-        assert "disagrees across layers" in str(exc)
+        assert "disagrees across" in str(exc)
     else:
         raise AssertionError("expected ValueError")

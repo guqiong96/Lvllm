@@ -15,8 +15,6 @@ from vllm.forward_context import (
     get_forward_context,
     override_forward_context,
     slice_forward_context,
-    super_chunk_slice_count,
-    super_chunk_slice_width,
 )
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -478,15 +476,20 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         positions: torch.Tensor,
     ) -> torch.Tensor:
         ctx = get_forward_context()
-        count = super_chunk_slice_count(ctx.attn_metadata)
+        own = (
+            ctx.attn_metadata.get(self.prefix)
+            if isinstance(ctx.attn_metadata, dict)
+            else None
+        )
+        count = len(own) if isinstance(own, list) else None
         if count is None:
             return self._forward_single(hidden_states, positions)
         out = hidden_states.new_empty(hidden_states.shape)
         offset = 0
         for index in range(count):
-            width = super_chunk_slice_width(ctx.attn_metadata, index)
+            width = own[index].num_actual_tokens
             lo, hi = offset, offset + width
-            with override_forward_context(slice_forward_context(ctx, index)):
+            with override_forward_context(slice_forward_context(ctx, index, [self.prefix])):
                 out[lo:hi] = self._forward_single(
                     hidden_states[lo:hi], positions[..., lo:hi]
                 )

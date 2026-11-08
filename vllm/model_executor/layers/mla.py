@@ -10,8 +10,6 @@ from vllm.forward_context import (
     get_forward_context,
     override_forward_context,
     slice_forward_context,
-    super_chunk_slice_count,
-    super_chunk_slice_width,
 )
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.attention import MLAAttention
@@ -188,14 +186,17 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # reading the last slice's rows. Recursing under the sliced context
         # makes the count check below see a plain step.
         ctx = get_forward_context()
-        count = super_chunk_slice_count(ctx.attn_metadata)
+        own = ctx.attn_metadata.get(self.mla_attn.layer_name)
+        count = len(own) if isinstance(own, list) else None
         if count is not None:
             out = hidden_states.new_empty(hidden_states.shape)
             offset = 0
             for index in range(count):
-                width = super_chunk_slice_width(ctx.attn_metadata, index)
+                width = own[index].num_actual_tokens
                 lo, hi = offset, offset + width
-                with override_forward_context(slice_forward_context(ctx, index)):
+                with override_forward_context(
+                    slice_forward_context(ctx, index, [self.mla_attn.layer_name])
+                ):
                     out[lo:hi] = self.forward(
                         positions[..., lo:hi],
                         hidden_states[lo:hi],

@@ -1238,20 +1238,27 @@ def is_mamba_prefill_checkpoint_valid(
     hash_block_size: int,
     mamba_block_size: int,
     checkpoint_alignment: int | None,
+    step_start: int | None = None,
 ) -> bool:
-    """Whether a backend can export the checkpoint in this query."""
+    """Whether a backend can export the checkpoint in this query.
+
+    ``step_start`` is the prefill step's own query start when ``query_start``
+    is a super-chunk slice: the hash alignment and "one hash block in" rules
+    belong to the step, while the checkpoint must still fall inside the slice.
+    """
     if checkpoint_alignment is None:
         return False
     assert checkpoint_alignment > 0
 
+    aligned_start = query_start if step_start is None else step_start
     initial_state_col = (query_start - 1) // mamba_block_size
     checkpoint_col = cdiv(query_end, mamba_block_size) - 2
     return (
-        query_start % hash_block_size == 0
+        aligned_start % hash_block_size == 0
         and checkpoint_col > initial_state_col
-        and query_start + hash_block_size <= checkpoint_position
+        and aligned_start + hash_block_size <= checkpoint_position
         and query_start < checkpoint_position < query_end
-        and (checkpoint_position - query_start) % checkpoint_alignment == 0
+        and (checkpoint_position - aligned_start) % checkpoint_alignment == 0
     )
 
 

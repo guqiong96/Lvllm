@@ -260,6 +260,12 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
             f"per-token ({cm.num_actual_tokens}) nor handled"
         )
 
+    parent_starts = None
+    if cm.parent_query_starts is not None:
+        parent_starts = [cm.parent_query_starts[r] for r in reqs]
+    else:
+        parent_starts = [starts[r] for r in reqs]
+
     mm = None
     if cm.mm_req_doc_ranges is not None:
         mm = {i: cm.mm_req_doc_ranges[r] for i, r in enumerate(reqs)
@@ -293,6 +299,7 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
             cm.dcp_local_seq_lens_cpu_upper_bound
         ),
         req_idx=req_idx,
+        parent_query_starts=parent_starts,
         rswa_prefix_lens=per_row(cm.rswa_prefix_lens),
         mm_req_doc_ranges=mm,
         logits_indices_padded=None,

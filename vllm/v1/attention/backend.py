@@ -454,6 +454,15 @@ class CommonAttentionMetadata:
     decode rows (assumes every draft was accepted). Not safe for kernels
     that need exact per-row context lengths on decode rows."""
 
+    parent_query_starts: list[int] | None = None
+    """Absolute token position where each row's *step* (not slice) query starts.
+
+    A super-chunk slice starts mid-query; bookkeeping that is defined per
+    prefill step (Mamba state checkpoints, replay windows) must still be
+    evaluated against the step's own start, which this carries. Offsets handed
+    to kernels stay slice-local.
+    """
+
     req_idx: np.ndarray | None = None
     """(batch_size,) index of each row's request in the runner's request
     table. Rows of one request are adjacent, so equal neighbours are PCP

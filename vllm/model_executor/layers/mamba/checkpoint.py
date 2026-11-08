@@ -27,6 +27,7 @@ def compute_mamba_prefill_checkpoints(
     drop_eagle_block: bool,
     cache_hit_alignment_tokens: int,
     num_hash_lookahead_tokens: int = 0,
+    parent_query_starts: list[int] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Per-row internal prefill checkpoint offsets and cache block columns.
 
@@ -42,7 +43,7 @@ def compute_mamba_prefill_checkpoints(
     """
     offsets: list[int] = []
     cols: list[int] = []
-    for seq_len, query_len in zip(seq_lens, query_lens):
+    for index, (seq_len, query_len) in enumerate(zip(seq_lens, query_lens)):
         query_start = seq_len - query_len
         position = get_mamba_prefill_checkpoint_position(
             seq_len,
@@ -50,8 +51,17 @@ def compute_mamba_prefill_checkpoints(
             drop_eagle_block=drop_eagle_block,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        # A slice starts mid-query; the checkpoint rules are defined on the
+        # step's query start (hash alignment, at least one hash block in, the
+        # checkpoint strictly inside the step).
+        step_start = (
+            parent_query_starts[index]
+            if parent_query_starts is not None
+            else query_start
+        )
         valid = is_mamba_prefill_checkpoint_valid(
             query_start=query_start,
+            step_start=step_start,
             query_end=seq_len,
             checkpoint_position=position,
             hash_block_size=hash_block_size,
@@ -133,6 +143,11 @@ class MambaPrefillCheckpointBuilder:
         checkpoint_offsets, checkpoint_cols = compute_mamba_prefill_checkpoints(
             [seq_lens[row] for row in request_rows],
             query_lens,
+            parent_query_starts=(
+                [m.parent_query_starts[row] for row in request_rows]
+                if m.parent_query_starts is not None
+                else None
+            ),
             hash_block_size=hash_block_size,
             mamba_block_size=block_size,
             checkpoint_alignment=self.kv_cache_spec.prefill_checkpoint_alignment,

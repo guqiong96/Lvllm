@@ -287,6 +287,32 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         return output
 
 
+# One-shot compare dump: the exact tensors the sparse attention consumes.
+_DUMP_LEFT = 60
+
+
+def _attn_dump(tag, md, parent_md, topk, token_to_req, token_offset):
+    global _DUMP_LEFT
+    if _DUMP_LEFT <= 0 or token_offset != 0 or md.num_actual_tokens < 512:
+        return
+    _DUMP_LEFT -= 1
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "[qsa-dump] %s child n=%d block0=%s slot=%s ttb=%s topk0=%s | "
+        "parent n=%d block0=%s slot=%s",
+        tag,
+        md.num_actual_tokens,
+        md.block_table[0, :6].tolist(),
+        md.slot_mapping[:6].tolist(),
+        token_to_req[:6].tolist(),
+        topk[:2, :8].tolist(),
+        parent_md.num_actual_tokens if parent_md is not None else -1,
+        parent_md.block_table[0, :6].tolist() if parent_md is not None else [],
+        parent_md.slot_mapping[:6].tolist() if parent_md is not None else [],
+    )
+
+
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA indexer branch."""
 
@@ -562,7 +588,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         main_metadata: Qwen4ExpQSAMetadata,
         indexer_metadata: QSAIndexerMetadata,
         topk_indices: torch.Tensor,
+        token_offset: int = 0,
+        parent_metadata: Qwen4ExpQSAMetadata | None = None,
     ) -> None:
+        _attn_dump(
+            self.layer_name,
+            main_metadata,
+            parent_metadata,
+            topk_indices,
+            indexer_metadata.token_to_req,
+            token_offset,
+        )
         self.impl.forward(
             self,
             query,
@@ -739,7 +775,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         for index, child in enumerate(children):
             width = child.num_actual_tokens
             lo, hi = offset, offset + width
-            with override_forward_context(slice_forward_context(ctx, index)):
+            with override_forward_context(
+                slice_forward_context(
+                    ctx,
+                    index,
+                    [
+                        self.layer_name,
+                        self.indexer.raw_key_cache.prefix,
+                        self.indexer.compressed_key_cache.prefix,
+                    ],
+                )
+            ):
                 child_indexer = get_forward_context().attn_metadata[
                     self.indexer.raw_key_cache.prefix
                 ]
@@ -750,6 +796,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     child,
                     child_indexer,
                     self.topk_indices_buffer[lo:hi],
+                    token_offset=lo,
+                    parent_metadata=ctx.super_chunk_parent[self.layer_name],
                 )
             offset = hi
         return attn_output

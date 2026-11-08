@@ -1275,7 +1275,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         for index, m in enumerate(metas):
             n = m.num_actual_tokens
             lo, hi = offset, offset + n
-            with override_forward_context(slice_forward_context(ctx, index)):
+            with override_forward_context(slice_forward_context(ctx, index, [self.prefix])):
                 out[lo:hi] = self._forward_method(hidden_states[lo:hi])
             offset = hi
         return out

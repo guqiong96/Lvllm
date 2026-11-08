@@ -300,38 +300,55 @@ def super_chunk_slice_count(attn_metadata) -> int | None:
     return None
 
 
-def slice_forward_context(forward_context: ForwardContext, index: int) -> ForwardContext:
-    """The same context with every per-layer metadata list cut to slice ``index``.
+def slice_forward_context(
+    forward_context: ForwardContext,
+    index: int,
+    layers: list[str] | None = None,
+) -> ForwardContext:
+    """The same context with the selected layers' metadata cut to ``index``.
 
-    A super-chunk forward stores one metadata per slice for *each* attention
-    layer. A component that runs slice by slice needs the whole dict at one
-    index (its own layer plus the caches it reads), which is what this builds.
-    Token-axis context state (slot mappings, the padding mask) is cut to the
-    same rows, so a component that writes the KV cache from the context writes
-    its own slice and not the first N rows of the batch.
+    Super-chunk steps keep one metadata list per layer, but layers do not all
+    slice on the same grid: attention uses the inner window while Mamba layers
+    use whole blocks (their prefill checkpoints need that). ``layers`` names
+    the entries to cut; the others are left alone. Widths are checked among
+    the selected layers only, and token-axis context state (slot mappings, the
+    padding mask) is cut to the same rows.
     """
     metadata = forward_context.attn_metadata
     if not isinstance(metadata, dict):
         return forward_context
-    # One plan cuts every layer, so every layer's list must agree on the slice
-    # count and on each slice's width. A disagreement means metadata was built
-    # twice from different packings; fail here, not in a kernel.
-    widths = None
-    for name, value in metadata.items():
+    if not layers:
+        raise ValueError(
+            "slice_forward_context needs the layers that define this "
+            "component's slice grid"
+        )
+    pattern = None
+    for name in layers:
+        value = metadata.get(name)
         if not isinstance(value, list):
             continue
         current = [m.num_actual_tokens for m in value]
-        if widths is None:
-            widths = current
-        elif current != widths:
+        if pattern is None:
+            pattern = current
+        elif current != pattern:
             raise ValueError(
-                "super-chunk metadata disagrees across layers: "
-                f"{name} has widths {current}, earlier layers have {widths}"
+                "super-chunk metadata disagrees across the named layers: "
+                f"{name} has widths {current}, earlier ones have {pattern}"
             )
-    sliced = {
-        name: (value[index] if isinstance(value, list) else value)
+    if pattern is None:
+        return forward_context
+    # Every layer on the same grid is cut with the same index; layers on
+    # another grid (whole Mamba blocks) belong to another component's loop.
+    selected = [
+        name
         for name, value in metadata.items()
-    }
+        if isinstance(value, list)
+        and [m.num_actual_tokens for m in value] == pattern
+    ]
+    sliced = dict(metadata)
+    for name in selected:
+        sliced[name] = metadata[name][index]
+    widths = pattern
     if widths is None:
         return replace(forward_context, attn_metadata=sliced)
     lo = sum(widths[:index])
@@ -357,7 +374,32 @@ def slice_forward_context(forward_context: ForwardContext, index: int) -> Forwar
     )
 
 
-@contextmanager
+def super_chunk_slice_width(attn_metadata, index: int) -> int:
+    """Token width of slice ``index`` (metadata must be a super-chunk step)."""
+    if not isinstance(attn_metadata, dict):
+        raise ValueError("super-chunk slice width asked of a non-dict metadata")
+    for value in attn_metadata.values():
+        if isinstance(value, list):
+            return value[index].num_actual_tokens
+    raise ValueError("super-chunk slice width asked of a plain step")
+
+
+def super_chunk_slice_count(attn_metadata) -> int | None:
+    """Number of slices in this forward, or None when it is a plain step.
+
+    A super-chunk step stores a list of per-slice metadata under every layer
+    key; a plain step stores one object. Components that own a whole layer
+    (model-level attention, recurrent layers) use this to decide whether to
+    walk the batch slice by slice.
+    """
+    if not isinstance(attn_metadata, dict):
+        return None
+    for value in attn_metadata.values():
+        if isinstance(value, list):
+            return len(value)
+    return None
+
+
 def override_forward_context(forward_context: ForwardContext | None):
     """A context manager that overrides the current forward context.
     This is used to override the forward context for a specific

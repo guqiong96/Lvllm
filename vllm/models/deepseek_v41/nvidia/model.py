@@ -25,8 +25,6 @@ from vllm.forward_context import (
     is_forward_context_available,
     override_forward_context,
     slice_forward_context,
-    super_chunk_slice_count,
-    super_chunk_slice_width,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -1101,7 +1099,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             attn_metadata = get_forward_context().attn_metadata
             if isinstance(attn_metadata, list):
                 attn_metadata = attn_metadata[dbo_current_ubatch_id()]
-            count = super_chunk_slice_count(attn_metadata)
+            own = (
+                attn_metadata.get(self.engram_swa_prefix)
+                if isinstance(attn_metadata, dict)
+                else None
+            )
+            count = len(own) if isinstance(own, list) else None
             if count is not None:
                 # The hash is per token: each plan slice is hashed with its own
                 # SWA metadata (request rows, slot mapping, block table) and the
@@ -1118,7 +1121,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 token_off = 0
                 req_off = 0
                 for index in range(count):
-                    width = super_chunk_slice_width(attn_metadata, index)
+                    width = own[index].num_actual_tokens
                     token_sl = slice(token_off, token_off + width)
                     with override_forward_context(slice_forward_context(ctx, index)):
                         swa = typing.cast(
