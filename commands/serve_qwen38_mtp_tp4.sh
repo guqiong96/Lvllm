@@ -8,8 +8,9 @@
 #   --max-num-batched-tokens  <- --chunked-prefill-size
 #   --gpu-memory-utilization  <- --mem-fraction-static
 #   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-# --max-model-len is the one flag with no sglang counterpart:
-# vLLM caps context by the KV it can allocate.
+# --max-model-len -1 asks vLLM to fit the context to the KV cache it can
+# allocate (the same limit SGLang's pool capacity imposes); SGLang has no
+# flag for it because it never declares a context longer than the pool.
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_mtp_tp4.log
@@ -47,7 +48,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
   --tensor-parallel-size 4 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 168064 \
+  --max-model-len -1 \
   --gpu-memory-utilization 0.80 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

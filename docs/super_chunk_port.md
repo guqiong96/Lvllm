@@ -108,6 +108,20 @@ where it sits relative to the plan:
 Not token-axis: `hy_v3` uses `HpcRopeNorm` (not one of these models); the
 ROCm-only readers (`rocm_*`) are out of scope on these cards.
 
+## Script parameters (aligned with the launch scripts)
+
+All 20 `commands/serve_*.sh` now carry the same knobs as their
+`sglang/launch/sglang_serve_*.sh` counterpart: the same `LK_*` values, the same
+TP size, `--max-num-seqs`, `--max-num-batched-tokens` and
+`--gpu-memory-utilization`. The only vLLM-side flag is `--max-model-len -1`,
+which asks vLLM to fit the context to the KV cache it can actually allocate —
+SGLang has no equivalent because its pool capacity is already that limit.
+
+Known ordering caveat for the first boot: with the extensible KV cache, the
+auto-fit runs against the pre-warmup memory estimate and the final block count
+is settled after warmup. If the settled blocks cannot hold the fitted
+`max_model_len`, this is the ordering, not the pool.
+
 ## Differences from the sglang checklist
 
 Checked against `memory/state/lsglang.md` item 6, `memory/topics/prefill.md`
