@@ -374,6 +374,8 @@ def _sc_dump(tag: str, token_offset: int, num_tokens: int, **fields) -> None:
     global _SC_DUMP_LEFT
     if _SC_DUMP_LEFT <= 0:
         return
+    if not fields.get("raw_prefills", 1):
+        return
     _SC_DUMP_LEFT -= 1
 
     def show(v):
@@ -681,19 +683,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             num_tokens,
             main_max_query_len=main_metadata.max_query_len,
             main_block0=main_metadata.block_table[0],
+            raw_prefills=_raw_md.num_prefills,
             raw_k_work=(_raw_md.k_work_metadata.shape[0],
-                        _raw_md.k_work_metadata[0]),
+                        _raw_md.k_work_metadata[:1]),
             main_slot=main_metadata.slot_mapping,
             pos=(positions[0].item(), positions[-1].item()),
             raw_seq_lens=_raw_md.seq_lens,
             raw_qsl=_raw_md.query_start_loc,
-            logical=(_raw_md.logical_positions[0].item(),
-                     _raw_md.logical_positions[-1].item()),
-            tok2req=(_raw_md.token_to_req[0].item(),
-                     _raw_md.token_to_req[-1].item()),
-            visible0=_raw_md.visible_blocks[0],
-            comp_logical=(_comp_md.logical_positions[0].item(),
-                          _comp_md.logical_positions[-1].item()),
+            logical=(_raw_md.logical_positions[:1], _raw_md.logical_positions[-1:]),
+            tok2req=(_raw_md.token_to_req[:1], _raw_md.token_to_req[-1:]),
+            visible0=_raw_md.visible_blocks[:1],
+            comp_logical=(_comp_md.logical_positions[:1],
+                          _comp_md.logical_positions[-1:]),
             topk_rows=(token_offset, token_offset + num_tokens),
             topk0=self.topk_indices_buffer[token_offset],
         )
