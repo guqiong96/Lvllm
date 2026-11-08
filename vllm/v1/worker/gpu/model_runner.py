@@ -2058,6 +2058,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._super_chunk_plan = self._build_super_chunk_plan(
             input_batch, dummy_run
         )
+        if self._super_chunk_plan is not None and batch_desc.num_ubatches > 1:
+            # Two-batch overlap splits the step along another axis and builds
+            # metadata per ubatch; the two schemes are not combined.
+            raise NotImplementedError(
+                "super-chunk prefill and two-batch overlap are not supported "
+                "in the same step"
+            )
 
         attn_metadata = None
         slot_mappings_by_layer = None
