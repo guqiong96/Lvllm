@@ -137,6 +137,24 @@ def plan_from_num_scheduled_tokens(
     return SuperChunkPlan(inner=inner, num_tokens=num_tokens, bounds=bounds)
 
 
+def _narrow_dcp_seq_lens(cm, per_token):
+    """DCP local sequence lengths, or a loud refusal.
+
+    On the decode side this tensor is per-row and would have to be trimmed by
+    the tokens a slice has not reached yet, exactly like ``seq_lens``. That path
+    is not written, and DCP is not used by the production configs, so a slice
+    that meets it refuses instead of passing a full-request context length.
+    """
+    value = cm.dcp_local_seq_lens
+    if value is None:
+        return None
+    if value.shape[0] == cm.num_actual_tokens:
+        return per_token(value)
+    raise NotImplementedError(
+        "super-chunk with row-axis dcp_local_seq_lens is not implemented"
+    )
+
+
 def narrow_common_attn_metadata(cm, lo: int, hi: int):
     """Return the CommonAttentionMetadata view of tokens [lo, hi) of ``cm``.
 
@@ -156,6 +174,8 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
 
     new_qsl = [0]
     new_seq_lens: list[int] = []
+    new_seq_upper: list[int] = []
+    has_upper = cm.seq_lens_cpu_upper_bound is not None
     token_pieces: list[slice] = []
     for r in reqs:
         s, e = starts[r], ends[r]
@@ -168,6 +188,14 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
         total_q = e - s
         consumed = piece_hi - s
         new_seq_lens.append(int(cm.seq_lens[r]) - (total_q - consumed))
+        if has_upper:
+            # The bound describes the same row as seq_lens, so it is trimmed by
+            # the same unreached tokens; leaving it at the full request length
+            # would tell builders (e.g. GDN's no-prior-state test) that this
+            # slice already has a context it does not have.
+            new_seq_upper.append(
+                int(cm.seq_lens_cpu_upper_bound[r]) - (total_q - consumed)
+            )
         token_pieces.append(slice(piece_lo, piece_hi))
 
     if len(new_qsl) == 1:
@@ -220,11 +248,16 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
         slot_mapping=per_token(cm.slot_mapping),
         positions=per_token(cm.positions),
         is_prefilling=per_row(cm.is_prefilling),
-        seq_lens_cpu_upper_bound=per_row(cm.seq_lens_cpu_upper_bound),
-        dcp_local_seq_lens=per_token(cm.dcp_local_seq_lens)
-        if cm.dcp_local_seq_lens is not None
-        and cm.dcp_local_seq_lens.shape[0] == cm.num_actual_tokens
-        else per_row(cm.dcp_local_seq_lens),
+        seq_lens_cpu_upper_bound=(
+            torch.tensor(
+                new_seq_upper,
+                dtype=cm.seq_lens_cpu_upper_bound.dtype,
+                device=cm.seq_lens_cpu_upper_bound.device,
+            )
+            if has_upper
+            else None
+        ),
+        dcp_local_seq_lens=_narrow_dcp_seq_lens(cm, per_token),
         dcp_local_seq_lens_cpu_upper_bound=per_row(
             cm.dcp_local_seq_lens_cpu_upper_bound
         ),

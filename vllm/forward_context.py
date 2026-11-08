@@ -306,11 +306,21 @@ def slice_forward_context(forward_context: ForwardContext, index: int) -> Forwar
     metadata = forward_context.attn_metadata
     if not isinstance(metadata, dict):
         return forward_context
+    # One plan cuts every layer, so every layer's list must agree on the slice
+    # count and on each slice's width. A disagreement means metadata was built
+    # twice from different packings; fail here, not in a kernel.
     widths = None
-    for value in metadata.values():
-        if isinstance(value, list):
-            widths = [m.num_actual_tokens for m in value]
-            break
+    for name, value in metadata.items():
+        if not isinstance(value, list):
+            continue
+        current = [m.num_actual_tokens for m in value]
+        if widths is None:
+            widths = current
+        elif current != widths:
+            raise ValueError(
+                "super-chunk metadata disagrees across layers: "
+                f"{name} has widths {current}, earlier layers have {widths}"
+            )
     sliced = {
         name: (value[index] if isinstance(value, list) else value)
         for name, value in metadata.items()
