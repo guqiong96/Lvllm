@@ -175,6 +175,7 @@ class DefaultModelState(ModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+        super_chunk_plan: Any | None = None,
     ) -> dict[str, Any]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
@@ -243,5 +244,6 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            plan=super_chunk_plan,
         )
         return attn_metadata

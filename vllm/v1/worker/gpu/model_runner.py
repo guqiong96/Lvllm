@@ -1686,6 +1686,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
         return input_batch
 
+    def _build_super_chunk_plan(self, input_batch: InputBatch, dummy_run: bool):
+        """Plan the token axis of this step, or None when it is one slice.
+
+        The plan exists exactly when this is a real extend batch wider than
+        `inner`; anything else is a plain step. It is not a capability probe:
+        a batch that looks like a wide prefill but cannot be planned raises.
+        """
+        if dummy_run or not input_batch.has_prefill:
+            return None
+        if self.super_chunk_inner <= 0:
+            return None
+        if input_batch.num_tokens <= self.super_chunk_inner:
+            return None
+
+        from vllm.v1.worker.gpu.super_chunk_plan import (
+            plan_from_num_scheduled_tokens,
+        )
+
+        return plan_from_num_scheduled_tokens(
+            input_batch.num_scheduled_tokens,
+            self.super_chunk_inner,
+            self.super_chunk_cut_align,
+        )
+
     def prepare_attn(
         self, input_batch: InputBatch
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
@@ -2026,6 +2050,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs_padded=input_batch.num_reqs_after_padding,
             )
 
+        # Super-chunk plan for this step: the scheduler admitted at most
+        # LK_GPU_PREFILL_SUB_M tokens while every component but the lk_moe MoE
+        # walks `inner` (--max-num-batched-tokens) slices. Built before the
+        # attention metadata so the per-slice narrowing sees it, and reused by
+        # the forward context below.
+        self._super_chunk_plan = self._build_super_chunk_plan(
+            input_batch, dummy_run
+        )
+
         attn_metadata = None
         slot_mappings_by_layer = None
         ubatch_state: UBatchState | None = None
@@ -2067,6 +2100,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # from the zeroed dummy block tables instead of retaining state
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                super_chunk_plan=self._super_chunk_plan,
             )
 
         input_ids = input_batch.input_ids
@@ -2164,24 +2198,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_active_loras=batch_desc.num_active_loras,
             )
 
-            super_chunk_plan = None
-            if (
-                input_batch.has_prefill
-                and not dummy_run
-                and not torch.cuda.is_current_stream_capturing()
-                and input_batch.num_tokens > self.super_chunk_inner > 0
-            ):
-                from vllm.v1.worker.gpu.super_chunk_plan import (
-                    plan_from_num_scheduled_tokens,
-                )
-
-                super_chunk_plan = plan_from_num_scheduled_tokens(
-                    input_batch.num_scheduled_tokens,
-                    self.super_chunk_inner,
-                    self.super_chunk_cut_align,
-                )
-                if not super_chunk_plan.active:
-                    super_chunk_plan = None
+            super_chunk_plan = self._super_chunk_plan
 
             with lk_prefill_frozen_chunk() if (
                 input_batch.has_prefill or dummy_run

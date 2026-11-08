@@ -249,6 +249,7 @@ class ModelState(ABC):
         kv_cache_config: KVCacheConfig,
         for_capture: bool = False,
         ubatch_idx: int = 0,
+        super_chunk_plan: Any | None = None,
     ) -> dict[str, Any]:
         raise NotImplementedError
 

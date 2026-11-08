@@ -892,16 +892,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             layer_slot_mapping = slot_mapping.get(self.layer_name)
             if self.kv_sharing_target_layer_name is None:
-                self.prepare_kv_cache_update(attn_metadata)
-                self.update_kv_cache(
-                    kv_c_normed,
-                    k_pe,
-                    self_kv_cache,
-                    layer_slot_mapping,
-                    attn_metadata,
-                    self.kv_cache_dtype,
-                    self._k_scale,
-                )
+                for lo, hi, m in _super_chunk_slices(attn_metadata):
+                    self.prepare_kv_cache_update(m)
+                    self.update_kv_cache(
+                        kv_c_normed[lo:hi],
+                        k_pe[lo:hi],
+                        self_kv_cache,
+                        layer_slot_mapping[lo:hi],
+                        m,
+                        self.kv_cache_dtype,
+                        self._k_scale,
+                    )
             if self.hisparse_cache is not None:
                 self.hisparse_cache.finish_kv_update()
             output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
@@ -955,6 +956,42 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         q_dcp_replicated: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
+
+        if isinstance(attn_metadata, list):
+            # Super-chunk: one metadata per slice, run in order so slice c+1
+            # attends to the KV slice c wrote. The batch is already the full
+            # admitted width; there is no single-call path to fall back to.
+            total = sum(m.num_actual_tokens for m in attn_metadata)
+            if q.shape[0] != total:
+                raise ValueError(
+                    f"super-chunk MLA got q of {q.shape[0]} rows but the plan "
+                    f"covers {total} tokens over {len(attn_metadata)} slices"
+                )
+            offset = 0
+            for m in attn_metadata:
+                n = m.num_actual_tokens
+                sl = slice(offset, offset + n)
+                self.forward_impl(
+                    q[sl],
+                    k_c_normed[sl],
+                    k_pe[sl],
+                    kv_cache,
+                    m,
+                    output[sl],
+                    output_scale=output_scale[sl] if output_scale is not None else None,
+                    output_block_scale=output_block_scale[sl]
+                    if output_block_scale is not None
+                    else None,
+                    quant_group_size=quant_group_size,
+                    quant_scale_ue8m0=quant_scale_ue8m0,
+                    quant_col_major=quant_col_major,
+                    quant_tma_aligned=quant_tma_aligned,
+                    q_dcp_replicated=q_dcp_replicated[sl]
+                    if q_dcp_replicated is not None
+                    else None,
+                )
+                offset += n
+            return output[:total]
 
         quant_key = _detect_output_quant_key(
             output, output_scale, output_block_scale, self.num_heads * self.v_head_dim
@@ -1505,6 +1542,26 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
 
 
+def _super_chunk_slices(attn_metadata):
+    """Walk the token axis of a batch as (lo, hi, metadata) slices.
+
+    A plain step has one metadata object covering the whole batch; a
+    super-chunk step has one per slice. Both cases are the same iteration so
+    callers that touch per-token tensors (slot mappings, KV writes) stay
+    correct without a second code path.
+    """
+    if attn_metadata is None:
+        return
+    if not isinstance(attn_metadata, list):
+        yield 0, attn_metadata.num_actual_tokens, attn_metadata
+        return
+    offset = 0
+    for m in attn_metadata:
+        n = m.num_actual_tokens
+        yield offset, offset + n, m
+        offset += n
+
+
 def unified_mla_kv_cache_update(
     kv_c_normed: torch.Tensor,
     k_pe: torch.Tensor,
@@ -1519,17 +1576,18 @@ def unified_mla_kv_cache_update(
     attn_metadata, attn_layer, kv_cache, layer_slot_mapping = get_attention_context(
         layer_name
     )
-    attn_layer.prepare_kv_cache_update(attn_metadata)
-    if layer_slot_mapping is not None:
-        attn_layer.update_kv_cache(
-            kv_c_normed,
-            k_pe,
-            kv_cache,
-            layer_slot_mapping,
-            attn_metadata,
-            kv_cache_dtype,
-            k_scale,
-        )
+    for lo, hi, m in _super_chunk_slices(attn_metadata):
+        attn_layer.prepare_kv_cache_update(m)
+        if layer_slot_mapping is not None:
+            attn_layer.update_kv_cache(
+                kv_c_normed[lo:hi],
+                k_pe[lo:hi],
+                kv_cache,
+                layer_slot_mapping[lo:hi],
+                m,
+                kv_cache_dtype,
+                k_scale,
+            )
 
     return torch.empty(0, device=kv_c_normed.device, dtype=kv_c_normed.dtype)
 
