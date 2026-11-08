@@ -2182,6 +2182,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
+            if self._super_chunk_plan is not None:
+                # A full graph replays one captured shape and cannot walk the
+                # plan's slices; wide prefills are not supposed to reach here.
+                raise NotImplementedError(
+                    "super-chunk prefill cannot run inside a FULL cudagraph"
+                )
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
