@@ -99,7 +99,6 @@ def compute_token_bounds(
 
     ordered = sorted(cuts)
     if cut_align > 1 and seq_cum:
-        starts = [0] + seq_cum[:-1] if len(seq_cum) > 1 else [0]
         snapped = sorted(cuts)
         for i, cut in enumerate(ordered):
             if cut <= 0 or cut >= num_tokens:
@@ -122,6 +121,15 @@ def compute_token_bounds(
     bounds: list[tuple[int, int]] = []
     for lo, hi in zip(ordered, ordered[1:]):
         if hi > lo:
+            if hi - lo > inner:
+                # A slice wider than the inner budget would run a component at
+                # more than the shape it was sized for. Snapping only moves
+                # cuts left, so reaching this means the packing or the ratio
+                # does not fit the plan.
+                raise ValueError(
+                    f"super-chunk slice [{lo},{hi}) is {hi - lo} tokens wide, "
+                    f"inner={inner}"
+                )
             bounds.append((lo, hi))
     return tuple(bounds)
 

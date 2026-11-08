@@ -1704,11 +1704,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             plan_from_num_scheduled_tokens,
         )
 
-        return plan_from_num_scheduled_tokens(
+        plan = plan_from_num_scheduled_tokens(
             input_batch.num_scheduled_tokens,
             self.super_chunk_inner,
             self.super_chunk_cut_align,
         )
+        if not plan.active:
+            # A batch wider than inner must have at least two slices; one slice
+            # here would run every component at the full admitted width while
+            # the caller still asked for the super-chunk.
+            raise ValueError(
+                f"super-chunk plan for {plan.num_tokens} tokens with "
+                f"inner={self.super_chunk_inner} produced a single slice"
+            )
+        return plan
 
     def prepare_attn(
         self, input_batch: InputBatch
