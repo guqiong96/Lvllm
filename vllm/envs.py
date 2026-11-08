@@ -2211,21 +2211,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # logging of workspace resize operations.
     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),
     # Whether to enable NUMA for MOE.
+    # lk_moe_env.migrate_lk_env_vars() renames LVLLM_* to the unified LK_*
+    # names at import, so these accessors must read the LK_* name first
+    # (legacy fallback kept for scripts that predate the rename).
     "LVLLM_MOE_NUMA_ENABLED":
-    lambda: bool(int(os.getenv("LVLLM_MOE_NUMA_ENABLED", "0"))),
-    "LVLLM_ENABLE_MOE_LAYERWISE_LOAD": lambda: bool(int(os.getenv("LVLLM_ENABLE_MOE_LAYERWISE_LOAD", "0"))),
+    lambda: bool(int(os.getenv("LK_MOE_HYBRID_ENABLED",
+                               os.getenv("LVLLM_MOE_NUMA_ENABLED", "0")))),
+    "LVLLM_ENABLE_MOE_LAYERWISE_LOAD": lambda: bool(int(os.getenv(
+        "LK_MOE_LAYERWISE_LOAD", os.getenv("LVLLM_ENABLE_MOE_LAYERWISE_LOAD", "0")))),
     # Whether to enable NUMA interleaving for multiprocessing.
     "LVLLM_ENABLE_NUMA_INTERLEAVE": lambda: bool(
-        int(os.getenv("LVLLM_ENABLE_NUMA_INTERLEAVE", "1"))
+        int(os.getenv("LK_NUMA_INTERLEAVE",
+                      os.getenv("LVLLM_ENABLE_NUMA_INTERLEAVE", "1")))
     ),
-    "LVLLM_GPU_RESIDENT_MOE_LAYERS": lambda: os.environ.get("LVLLM_GPU_RESIDENT_MOE_LAYERS", None),
+    "LVLLM_GPU_RESIDENT_MOE_LAYERS": lambda: os.environ.get(
+        "LK_GPU_RESIDENT_MOE_LAYERS",
+        os.environ.get("LVLLM_GPU_RESIDENT_MOE_LAYERS", None)),
     # Whether to enable GPU expert computation.
-    "LVLLM_GPU_PREFILL_MIN_BATCH_SIZE": lambda: int(
-        os.getenv("LVLLM_GPU_PREFILL_MIN_BATCH_SIZE", "0")
+    "LVLLM_GPU_PREFILL_MIN_BATCH_SIZE": lambda: int(os.getenv(
+        "LK_GPU_PREFILL_MIN_TOKENS",
+        os.getenv("LVLLM_GPU_PREFILL_MIN_BATCH_SIZE", "0"))
     ),
     # Prefetch window size for GPU expert computation.
-    "LVLLM_GPU_PREFETCH_WINDOW": lambda: int(
-        os.getenv("LVLLM_GPU_PREFETCH_WINDOW", "3")
+    "LVLLM_GPU_PREFETCH_WINDOW": lambda: int(os.getenv(
+        "LK_GPU_PREFETCH_WINDOW", os.getenv("LVLLM_GPU_PREFETCH_WINDOW", "1"))
     ),
     # Disables parallel execution of shared_experts via separate cuda stream
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(

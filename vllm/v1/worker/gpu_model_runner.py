@@ -530,6 +530,12 @@ class GPUModelRunner(
         self.dcp_world_size = self.parallel_config.decode_context_parallel_size
         self.dcp_rank = 0 if self.dcp_world_size <= 1 else get_dcp_group().rank_in_group
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
+        # A super-chunk forward carries up to LK_GPU_PREFILL_SUB_M tokens in
+        # one step, so every max_num_tokens-sized buffer must cover it; the
+        # components themselves loop at max_num_batched_tokens inside.
+        from vllm.utils.lk_moe_env import get_super_chunk_size
+
+        self.max_num_tokens = max(self.max_num_tokens, get_super_chunk_size())
         self.max_num_reqs = scheduler_config.max_num_seqs
 
         # Broadcast PP output for external_launcher (torchrun)
@@ -2340,7 +2346,7 @@ class GPUModelRunner(
         if self.lora_config:
             assert (
                 np.sum(num_sampled_tokens)
-                <= self.vllm_config.scheduler_config.max_num_batched_tokens
+                <= self.max_num_tokens
             )
             self.set_active_loras(
                 self.input_batch, num_scheduled_tokens, num_sampled_tokens

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Callable, Iterable
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
@@ -39,13 +40,51 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# lk_moe GPU-prefill diagnostics (same switch SGLang uses).
+_LK_PP_DEBUG = os.environ.get("LK_PP_DEBUG", "") not in ("", "0")
+
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.envs import is_lk_moe_feature_enabled, is_lk_moe_cpu_layer, is_lk_moe_gpu_resident_layer, is_lk_moe_gpu_prefill_layer, get_gpu_prefetch_window, get_gpu_prefill_min_batch_size, is_lk_moe_use_gpu_prefill, is_in_profile_run
+from vllm.utils.lk_moe_env import (
+    fill_lk_moe_config,
+    get_model_type_from_layer_name,
+    get_gpu_prefill_engine,
+    get_super_chunk_size,
+    get_verify_resident,
+    is_gpu_prefill_sm120_w4a4_enabled,
+    is_lk_moe_gpu_resident_layer,
+    is_lk_pool_decode_enabled,
+    is_lk_pool_det_split_enabled,
+    is_lk_pool_enabled,
+    is_lk_pool_layer,
+    lk_pool_split_probe_enabled,
+)
 if is_lk_moe_feature_enabled():
     import  lk_moe  
+    import triton
+    from lk_moe._hybrid_gemv_kernel import (
+        gather_rows, slot_table_fill, moe_gateup, reduce_gate, moe_down,
+        reduce_down)
     logger.info("lk_moe module is available, lk::MOE implementation will be used")
 else:
     logger.error("Failed to import lk_moe module or LVLLM_MOE_NUMA_ENABLED is not set to 1, lk::MOE implementation will not be available")
+
+
+# Pool-decode determinism: publish the claimed batch and make the GPU half
+# stream-wait on that batch's copy fence before reading slots (same contract as
+# the sglang integration).
+_LK_POOL_DET_SPLIT = bool(
+    is_lk_moe_feature_enabled() and is_lk_pool_det_split_enabled()
+)
+_LK_POOL_SPLIT_PROBE = bool(
+    is_lk_moe_feature_enabled() and lk_pool_split_probe_enabled()
+)
+_LK_POOL_PROBE_N = 0
+if is_lk_moe_feature_enabled():
+    try:
+        lk_moe.pool_set_det_split(_LK_POOL_DET_SPLIT)
+    except Exception:
+        pass
 
 
 def _index_expert_mapping(
@@ -89,6 +128,8 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+    # Pool-decode scratch sizing (set by _init_pool_decode; 1 = real rows only).
+    _pool_verify_rows_mult = 1
 
     def __init__(
         self,
@@ -195,9 +236,51 @@ class RoutedExperts(PluggableLayer):
                 f"must be less than or equal to max_num_batched_tokens "
                 f"({vllm_config.scheduler_config.max_num_batched_tokens})"
             )
-        self.max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # Two different budgets:
+        #   moe_batch_size  -> inner chunk (what SGLang puts in cfg.max_batch_size)
+        #   max_num_batched_tokens -> super-chunk CAP, used for both the vLLM
+        #                      token-axis buffers and cfg.max_batch_size.
+        # Measured 2026-11-08 (qwen38 TP2/3090, cutlass tier): cfg.max_batch_size
+        # = CAP keeps the driver on the single-pass arena path (24K prefill
+        # 2260 tok/s); = inner makes it walk 1024-token blocks through the
+        # caller-side fp32 buffer (288 tok/s) and still OOMs at 64K. The
+        # CAP path overruns the booked rows somewhere past ~24K tokens, so
+        # 64K+ prefill is still blocked on the lk_moe side.
+        self.moe_batch_size = vllm_config.scheduler_config.max_num_batched_tokens
+        self.max_num_batched_tokens = max(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            get_super_chunk_size(),
+        )
         self.max_num_group_batch_size = self.get_max_num_group_batch_size()
         self.use_gpu_prefill = is_lk_moe_use_gpu_prefill()
+        # Expert-pool decode GPU half (main layers only; draft stays CPU).
+        self.is_pool_layer = is_lk_pool_layer(self.layer_name)
+        self.pool_decode = is_lk_pool_decode_enabled() and self.is_pool_layer
+        self._pool_layer_info = None
+        self.max_running_requests = max(
+            1, vllm_config.scheduler_config.max_num_seqs
+        )
+        _spec = vllm_config.speculative_config
+        self.speculative_num_draft_tokens = (
+            1 + int(_spec.num_speculative_tokens)
+            if _spec is not None and int(_spec.num_speculative_tokens or 0) > 0
+            else 1
+        )
+        self._gpu_prefill_driver = None
+        # Pool slab sizing: one row set per non-resident layer (SGLang
+        # _fill_lk_cfg parity). Zero when the pool tier is off.
+        self.pool_member_layers = 0
+        if is_lk_pool_enabled() and get_model_type_from_layer_name(
+            self.layer_name
+        ) == "main":
+            n_layers = vllm_config.model_config.get_num_layers(
+                vllm_config.parallel_config
+            )
+            self.pool_member_layers = sum(
+                1
+                for i in range(n_layers)
+                if not is_lk_moe_gpu_resident_layer(i)
+            )
          
         from vllm.model_executor.layers.fused_moe.config import MoEActivation
         
@@ -207,8 +290,6 @@ class RoutedExperts(PluggableLayer):
             self.activation_type = 1  # swigluoai
         elif not self.has_gate_proj:
             self.activation_type = 2  # relu2
-
-        self._fused_shared_expert_quantizer = self._get_fused_shared_expert_quantizer()
 
         self.quant_method = self._get_quant_method(
             self.layer_name,
@@ -1594,6 +1675,11 @@ class RoutedExperts(PluggableLayer):
         
     
     def process_weights_after_loading(self):
+        # Idempotent: the loader and the first forward both reach here, and a
+        # second pass must not tear down an already-built lk_moe (the expert
+        # tensors are released at the end of the first pass).
+        if getattr(self, "lk_moe", None) is not None:
+            return
         if self.is_gpu_resident_layer:
             logger.info(f"Initialized lk_moe with {self.local_num_experts} experts for layer {self.layer_name} [" + 
             ("CPU" if not self.is_gpu_resident_layer else "GPU") + "]")
@@ -1607,10 +1693,24 @@ class RoutedExperts(PluggableLayer):
                     return
                 
                 self._initialize_cuda_graph_buffers()
+                if self.is_gpu_prefill_layer:
+                    self._init_gpu_prefill_driver()
+                if self.is_pool_layer or self.is_gpu_prefill_layer:
+                    self.lk_moe.pool_gpu_report(False)
+                if self.pool_decode:
+                    self._init_pool_decode()
                 logger.info(f"Initialized lk_moe with {self.local_num_experts} experts for layer {self.layer_name} [" + 
                 ("CPU" if not self.is_gpu_resident_layer else "GPU") + "]")
         except Exception as e:
-            logger.error(f"Failed to initialize lk_moe: {e}") 
+            import traceback
+            logger.error(
+                "Failed to initialize lk_moe: %s (obj=%s layer=%s quant_method=%s)\n%s",
+                e,
+                id(self),
+                self.layer_name,
+                type(self.quant_method).__name__,
+                traceback.format_exc(),
+            )
             self.lk_moe = None
             self.lk_moe_config = None
             
@@ -1705,7 +1805,9 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
-        self.lk_moe_config.use_gpu_prefill = self.use_gpu_prefill
+        fill_lk_moe_config(
+            self.lk_moe_config, self.layer_name, self.pool_member_layers
+        )
 
         # no global scale
         if self.params_dtype == torch.bfloat16:
@@ -1788,7 +1890,9 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
-        self.lk_moe_config.use_gpu_prefill = self.use_gpu_prefill
+        fill_lk_moe_config(
+            self.lk_moe_config, self.layer_name, self.pool_member_layers
+        )
 
         # no global scale
         if self.params_dtype == torch.bfloat16:
@@ -1840,7 +1944,9 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
-        self.lk_moe_config.use_gpu_prefill = self.use_gpu_prefill
+        fill_lk_moe_config(
+            self.lk_moe_config, self.layer_name, self.pool_member_layers
+        )
         
         # no scale
         if self.params_dtype == torch.bfloat16:
@@ -1914,7 +2020,9 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
-        self.lk_moe_config.use_gpu_prefill = self.use_gpu_prefill
+        fill_lk_moe_config(
+            self.lk_moe_config, self.layer_name, self.pool_member_layers
+        )
         
          
         if self.params_dtype == torch.bfloat16:
@@ -1985,7 +2093,9 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
-        self.lk_moe_config.use_gpu_prefill = self.use_gpu_prefill
+        fill_lk_moe_config(
+            self.lk_moe_config, self.layer_name, self.pool_member_layers
+        )
 
         # no global scale
         if self.params_dtype == torch.bfloat16:
@@ -2034,19 +2144,230 @@ class RoutedExperts(PluggableLayer):
                 requires_grad=False
             ).contiguous()
                  
+    def _init_pool_decode(self):
+        info = self.lk_moe.pool_layer_info()
+        gds = self.lk_moe.pool_gds()
+        if not gds.get("pool_decode_on", 0):
+            logger.warning(
+                "pool_decode on but lk_moe declined for layer %s "
+                "(master/membership/format/view)", self.layer_name)
+            return
+        caps = (info or {}).get("kernel_caps")
+        if not caps:
+            logger.warning(
+                "pool_decode on but no kernel_caps for layer %s format",
+                self.layer_name)
+            return
+        cfg = self.lk_moe.cfg
+        H, I, k = cfg.hidden_size, cfg.intermediate_size, cfg.top_k
+        SG = caps["scale_group"]
+        SB = caps["stride_n"]
+        PK = caps["packed_k_per_iter"]
+        ITERS = 16
+        NB_GATEUP, NB_DOWN = I // SB, H // SB
+        total_iters = (H // PK) // ITERS
+        NGK = next(cand for cand in (16, 8, 4, 2, 1)
+                   if total_iters % cand == 0
+                   and k * NB_GATEUP * cand <= 2048)
+        KS = total_iters // NGK
+        # Sized ONCE from the concurrency limit: every decode batch is covered
+        # by construction, no runtime growth path.
+        cap = max(1, self.max_running_requests)
+        rpt0 = self.speculative_num_draft_tokens
+        mult = rpt0 if (get_verify_resident() and rpt0 > 1) else 1
+        RoutedExperts._pool_verify_rows_mult = max(
+            RoutedExperts._pool_verify_rows_mult, mult)
+        rows = cap * k * RoutedExperts._pool_verify_rows_mult
+        dev = torch.cuda.current_device()
+        if not hasattr(RoutedExperts, "pool_hbuf"):
+            RoutedExperts._pool_k = k
+            RoutedExperts._pool_decode_cap = cap
+            RoutedExperts.pool_hbuf = torch.zeros(
+                (rows, 2 * I), dtype=torch.float32, device=dev)
+            RoutedExperts.pool_gout = torch.zeros(
+                (cap * RoutedExperts._pool_verify_rows_mult, H),
+                dtype=torch.float32, device=dev)
+            RoutedExperts.pool_slot_tab = torch.full(
+                (rows,), -1, dtype=torch.int32, device=dev)
+            RoutedExperts.pool_gathered_ids = torch.zeros(
+                (rows,), dtype=torch.int32, device=dev)
+            RoutedExperts.pool_gathered_weights = torch.zeros(
+                (rows,), dtype=torch.float32, device=dev)
+            RoutedExperts.pool_stream = torch.cuda.Stream()
+        if (not hasattr(RoutedExperts, "pool_hpart")
+                or RoutedExperts.pool_hpart.shape != (NGK, rows, 2 * I)):
+            RoutedExperts.pool_hpart = torch.zeros(
+                (NGK, rows, 2 * I), dtype=torch.float32, device=dev)
+            RoutedExperts.pool_gout_part = torch.zeros(
+                (rows, H), dtype=torch.float32, device=dev)
+        self._pool_layer_info = dict(
+            layer=info["layer"],
+            snapshot_addr=info["snapshot_addr"],
+            weight_addr=info["weight_addr"], scale_addr=info["scale_addr"],
+            slot_bytes=info["slot_weight_bytes"],
+            slot_scale_bytes=info["slot_scale_bytes"],
+            gateup_gds=gds["gateup_global_scale_addr"],
+            down_gds=gds["down_global_scale_addr"],
+            H=H, I=I, k=k, NB_GATEUP=NB_GATEUP, NB_DOWN=NB_DOWN,
+            NGK=NGK, KS=KS, ITERS=ITERS, **caps,
+        )
+        self.lk_moe.pool_gpu_report(True)
+        logger.info(
+            "lk_moe pool decode: layer %s H=%d I=%d k=%d cap=%d format=%s "
+            "scale_group=%d stride_n=%d rows=%d",
+            self.layer_name, H, I, k, cap, caps.get("format"), SG, SB, rows)
+
+    def _pool_decode_launch(self, hidden_states, topk_ids, topk_weights,
+                            real_tokens=None, rows_per_token=1):
+        global _LK_POOL_PROBE_N
+        geo = self._pool_layer_info
+        if (_LK_POOL_SPLIT_PROBE
+                and not torch.cuda.is_current_stream_capturing()
+                and topk_ids.numel() <= 32):
+            try:
+                ids = topk_ids.flatten().tolist()
+                layer = geo["layer"]
+                claim = [lk_moe.pool_slot(layer, e) for e in ids]
+                ready = [lk_moe.pool_ready_slot(layer, e) for e in ids]
+                snap = [lk_moe.pool_snapshot_slot(layer, e) for e in ids]
+                _LK_POOL_PROBE_N += 1
+                logger.warning(
+                    "[splitprobe] seq=%d L=%d n=%d claim=%d ready=%d snap=%d "
+                    "ids=%s snapslots=%s",
+                    _LK_POOL_PROBE_N, layer, len(ids),
+                    sum(s >= 0 for s in claim), sum(s >= 0 for s in ready),
+                    sum(s >= 0 for s in snap), ids, snap,
+                )
+            except Exception as e:
+                logger.warning("[splitprobe] error %r", e)
+        H, I, k = geo["H"], geo["I"], geo["k"]
+        SG, PK = geo["scale_group"], geo["packed_k_per_iter"]
+        SSZ = int(geo.get("scale_size", 1))
+        real_tokens = hidden_states.size(0) if real_tokens is None else real_tokens
+        n_slots = real_tokens * k
+        hpart, hbuf, gout = (
+            RoutedExperts.pool_hpart, RoutedExperts.pool_hbuf,
+            RoutedExperts.pool_gout)
+        gout_part = RoutedExperts.pool_gout_part
+        slot_tab = RoutedExperts.pool_slot_tab
+        side_stream = RoutedExperts.pool_stream
+        all_rows = (rows_per_token > 1
+                    and RoutedExperts._pool_verify_rows_mult > 1)
+        if rows_per_token > 1 and not all_rows:
+            gathered_ids = RoutedExperts.pool_gathered_ids[:n_slots]
+            gathered_weights = RoutedExperts.pool_gathered_weights[:n_slots]
+        elif all_rows:
+            # row-major slot space: every batch row (real AND draft) gets its
+            # own k slots; kernels see rows_per_token == 1 addressing.
+            n_slots = real_tokens * rows_per_token * k
+            gathered_ids, gathered_weights = topk_ids, topk_weights
+            real_tokens = real_tokens * rows_per_token   # reduce works per row
+            rows_per_token = 1
+        else:
+            gathered_ids, gathered_weights = topk_ids, topk_weights
+        side_stream.wait_stream(torch.cuda.current_stream())
+        if _LK_POOL_DET_SPLIT:
+            try:
+                lk_moe.pool_wait_fence(
+                    geo["layer"], side_stream.cuda_stream)
+            except Exception:
+                pass
+        with torch.cuda.stream(side_stream):
+            if rows_per_token > 1:
+                gather_rows[(triton.cdiv(n_slots, 128),)](
+                    topk_ids, topk_weights, gathered_ids, gathered_weights,
+                    k, rows_per_token, n_slots,
+                    BLOCK=triton.next_power_of_2(n_slots))
+            # ONE volatile gather of the mapped snapshot into a device table:
+            # per-program host reads were the whole speed regression.
+            slot_table_fill[(1,)](
+                gathered_ids, geo["snapshot_addr"], slot_tab, n_slots,
+                BLOCK=triton.next_power_of_2(n_slots))
+            gout_part.zero_()
+            moe_gateup[(n_slots, geo["NB_GATEUP"], geo["NGK"])](
+                gathered_ids, slot_tab,
+                geo["weight_addr"][0], geo["scale_addr"][0],
+                geo["weight_addr"][1], geo["scale_addr"][1], geo["gateup_gds"],
+                hpart, hidden_states, n_slots, k, rows_per_token,
+                GDS_COLS=2 if geo["has_gate"] else 1,
+                NCOL=I, K_PER_BLOCK=H // PK, SCALE_GROUPS_BLK=H // SG,
+                SLOT_BYTES=geo["slot_bytes"][0],
+                SLOT_SCALE_BYTES=geo["slot_scale_bytes"][0],
+                HIDDEN=H, ITERS=geo["ITERS"], SCALE_GROUP=SG,
+                FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
+                HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
+                ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
+                KS=geo["KS"], NGK=geo["NGK"])
+            reduce_gate[(triton.cdiv(n_slots * 2 * I, 1024),)](
+                hpart, hbuf, n_slots * 2 * I, NGK=geo["NGK"], BLOCK=1024)
+            moe_down[(n_slots, geo["NB_DOWN"])](
+                gathered_ids, slot_tab, gathered_weights,
+                geo["weight_addr"][2], geo["scale_addr"][2], geo["down_gds"],
+                hbuf, gout_part, n_slots,
+                NCOL=H, N_PARTIAL=I, K_PER_BLOCK=I // PK,
+                SCALE_GROUPS_BLK=I // SG,
+                SLOT_BYTES=geo["slot_bytes"][2],
+                SLOT_SCALE_BYTES=geo["slot_scale_bytes"][2],
+                ITERS=geo["ITERS"], SCALE_GROUP=SG,
+                FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
+                HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
+                ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"])
+            reduce_down[(triton.cdiv(H, 1024),)](
+                gout_part, gout[:real_tokens], slot_tab, HIDDEN=H,
+                SLOTS_PER_TOKEN=k, BATCH=real_tokens, BLOCK=1024,
+                RESIDENT_ONLY=1)
+        # fence for worker copies: record the pool stream's progress so no
+        # inbound H2D lands before these gemvs finish reading their slots.
+        self.lk_moe.pool_record_aux(RoutedExperts.pool_stream.cuda_stream)
+
     def _cpu_decode(self, hidden_states, topk_weights, topk_ids):
+        bs = hidden_states.size(0)
+        draft_tokens = self.speculative_num_draft_tokens
+        rows_per_token = (draft_tokens
+                          if (draft_tokens > 1 and bs % draft_tokens == 0)
+                          else 1)
+        real_tokens = bs // rows_per_token
+
+        covered = (self._pool_layer_info is not None
+                   and real_tokens <= RoutedExperts._pool_decode_cap)
+
+        if covered:
+            self.lk_moe.pool_gpu_report(True)
+            self._pool_decode_launch(hidden_states, topk_ids, topk_weights,
+                                     real_tokens=real_tokens,
+                                     rows_per_token=rows_per_token)
+        else:
+            self.lk_moe.pool_gpu_report(False)
+
         stream_ptr = torch.cuda.current_stream().cuda_stream
         self.lk_moe.cpu_decode(
             stream_ptr,
-            hidden_states.size(0),
+            bs,
             self.top_k,
             hidden_states.data_ptr(),
             topk_ids.data_ptr(),
             topk_weights.data_ptr(),
-            RoutedExperts.output_gpu.data_ptr()
+            RoutedExperts.output_gpu.data_ptr(),
+            real_tokens=real_tokens,
+            rows_per_token=rows_per_token,
         )
-        
-        output = RoutedExperts.output_gpu[:hidden_states.size(0)]
+
+        if covered:
+            torch.cuda.current_stream().wait_stream(RoutedExperts.pool_stream)
+            if rows_per_token == 1:
+                RoutedExperts.output_gpu[:real_tokens].add_(
+                    RoutedExperts.pool_gout[:real_tokens])
+            elif RoutedExperts._pool_verify_rows_mult > 1:
+                n_rows = real_tokens * rows_per_token
+                RoutedExperts.output_gpu[:n_rows].add_(
+                    RoutedExperts.pool_gout[:n_rows])
+            else:
+                for tok in range(real_tokens):
+                    real_row = tok * rows_per_token
+                    RoutedExperts.output_gpu[real_row:real_row + 1].add_(
+                        RoutedExperts.pool_gout[tok:tok + 1])
+
+        output = RoutedExperts.output_gpu[:bs]
         if self.check_nan_in_output:
             torch.nan_to_num(output, nan=0.0, out=output)
         return output.to(hidden_states.dtype)
@@ -2079,6 +2400,101 @@ class RoutedExperts(PluggableLayer):
         return output_gpu
 
     def _gpu_prefill(self, hidden_states, topk_weights, topk_ids):
+        # lk_moe 2.8.x: the GPU-prefill tier is a per-layer driver
+        # (CutlassPrefill / StagingPrefill), not a method on the MOE object
+        # (SGLang _init_pool / _gpu_prefill parity).
+        drv = self._gpu_prefill_driver
+        if drv is None:
+            raise RuntimeError(
+                f"GPU-prefill requested for {self.layer_name} but no driver "
+                f"is armed (LK_GPU_PREFILL_ENGINE={get_gpu_prefill_engine()!r})"
+            )
+        if _LK_PP_DEBUG:
+            logger.info(
+                "[lk_moe] gpu-prefill call %s: hidden=%s ids=%s w=%s "
+                "ids_dtype=%s w_dtype=%s hidden_contig=%s drv_topk=%s",
+                self.layer_name,
+                tuple(hidden_states.shape),
+                tuple(topk_ids.shape),
+                tuple(topk_weights.shape),
+                topk_ids.dtype,
+                topk_weights.dtype,
+                hidden_states.is_contiguous(),
+                getattr(drv, "topk", "?"),
+            )
+        ev, gout = drv.prefill_gpu(hidden_states, topk_ids, topk_weights)
+        torch.cuda.current_stream().wait_event(ev)
+        output = gout.to(hidden_states.dtype)
+        if self.check_nan_in_output:
+            bad_mask = torch.isnan(output) | torch.isinf(output)
+            if bad_mask.any():
+                output.masked_fill_(bad_mask, 0.0)
+        return output
+
+    def _init_gpu_prefill_driver(self):
+        """Arm the GPU-prefill engine for this layer (lk_moe 2.8.x API)."""
+        engine = get_gpu_prefill_engine()
+        if engine == "cutlass":
+            from lk_moe.prefill_cutlass import CutlassPrefill
+
+            drv = CutlassPrefill.probe(self.lk_moe)
+        elif engine == "flashinfer":
+            # SM120 NVFP4-only engine (sglang parity). It shares the staging
+            # tier's pool infrastructure; probe() raises for a non-draft layer
+            # whose format/shape cannot use it.
+            from lk_moe.prefill_flashinfer import FlashinferPrefill
+
+            drv = FlashinferPrefill.probe(self.lk_moe)
+        else:
+            from lk_moe.prefill_staging import StagingPrefill
+
+            drv = StagingPrefill.probe(self.lk_moe)
+        if drv is None:
+            raise RuntimeError(
+                f"GPU-prefill layer {self.layer_name}: {engine} engine probe "
+                f"failed (build lacks the prefill binding or the arena was "
+                f"not initialized -- check cfg.gpu_prefill_engine)"
+            )
+        self._gpu_prefill_driver = drv
+        if is_gpu_prefill_sm120_w4a4_enabled():
+            self.lk_moe_arm_w4a4()
+        logger.info(
+            "[lk_moe] gpu-prefill driver %s armed for layer %s",
+            engine,
+            self.layer_name,
+        )
+
+    def lk_moe_arm_w4a4(self):
+        """Hand this checkpoint's calibrated FP4 activation multipliers to the
+        engine driver (sglang parity). The env + SM120 gating lives in
+        ``is_gpu_prefill_sm120_w4a4_enabled``; the engine answers for itself
+        via ``w4a4_support()``."""
+        drv = getattr(self, "_gpu_prefill_driver", None)
+        if drv is None or not drv.w4a4_support():
+            return
+        one = torch.ones((), dtype=torch.float32)
+        gs13 = getattr(self, "w13_weight_scale_2", None)
+        a13 = getattr(self, "w13_input_scale", None)
+        a2 = getattr(self, "w2_input_scale", None)
+        if gs13 is None or a13 is None or a2 is None:
+            logger.warning(
+                "[lk_moe] W4A4 requested for %s but the checkpoint has no "
+                "calibrated input scales; staying W4A16",
+                self.layer_name,
+            )
+            return
+        gs13 = gs13.detach().to(torch.float32)
+        ratio = one
+        if gs13.dim() > 1 and gs13.shape[-1] >= 2:
+            gate, up = gs13[..., 0], gs13[..., 1]
+            ratio = torch.where(gate > 0, up / gate, torch.ones_like(up)).amax()
+        drv.enable_w4a4(
+            one / a13.detach().to(torch.float32).amax(),
+            one / (ratio * a2.detach().to(torch.float32).amax()),
+        )
+        logger.info("[lk_moe] W4A4 armed for layer %s", self.layer_name)
+
+    def _legacy_gpu_prefill(self, hidden_states, topk_weights, topk_ids):
         output = torch.empty_like(hidden_states) 
         self.lk_moe.gpu_prefill(
             hidden_states.data_ptr(),

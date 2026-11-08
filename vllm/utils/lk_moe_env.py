@@ -172,6 +172,11 @@ class LKMoEEnvs:
     LK_GPU_PREFILL_MIN_TOKENS = EnvInt(0)
     LK_GPU_PREFILL_ENGINE = EnvStr("cutlass")
     LK_GPU_PREFILL_SUB_M = EnvInt(0)
+    LK_GPU_PREFILL_D_SLOTS = EnvInt(0)
+    LK_GPU_PREFILL_WAVE_EXPERTS = EnvInt(-1)
+    # lsglang extension (SM120 family only): arm NVFP4 W4A4 activation
+    # quantization in the flashinfer GPU-prefill engine.
+    LK_GPU_PREFILL_SM120_W4A4 = EnvBool(False)
     LK_GPU_PREFETCH_WINDOW = EnvInt(1)
     LK_PP_DEBUG = EnvBool(False)
 
@@ -182,9 +187,13 @@ class LKMoEEnvs:
     LK_POOL_DECODE = EnvStr(None)
     LK_POOL_LOG = EnvInt(0)
     LK_ROUTE_PROBE = EnvBool(False)
+    # Diagnostics (sglang L2 extensions): pool decode split determinism/probe.
+    LK_POOL_DET_SPLIT = EnvBool(False)
+    LK_POOL_SPLIT_PROBE = EnvBool(False)
 
     # Draft verify / mailbox / misc.
-    LK_VERIFY_RESIDENT = EnvInt(0)
+    LK_VERIFY_RESIDENT = EnvInt(1)
+    LK_VERIFY_PUMP = EnvBool(False)
     LK_VERIFY_SKIP_MISS = EnvInt(0)
     LK_HF_MBOX = EnvInt(1)
     LK_GPU_RESERVE_GB = EnvFloat(0.0)
@@ -214,6 +223,9 @@ class LKMoEConfig:
     prefill_min_tokens: int
     prefill_engine: str
     prefill_sub_m: int
+    prefill_d_slots: int
+    prefill_wave_experts: int
+    prefill_sm120_w4a4: bool
     prefetch_window: int
     prefill_debug: bool
     pool_slots: int
@@ -223,6 +235,7 @@ class LKMoEConfig:
     pool_log: int
     route_probe: bool
     verify_resident: int
+    verify_pump: bool
     verify_skip_miss: int
     hf_mbox: int
     gpu_reserve_gb: float
@@ -241,7 +254,10 @@ class LKMoEConfig:
 
     @property
     def prefill_engine_choice(self) -> str:
-        return "cutlass" if self.prefill_engine.strip().lower() == "cutlass" else "triton"
+        # sglang parity: only these three names are legal; anything else is
+        # a boot error there, cutlass here (the historical behaviour).
+        val = self.prefill_engine.strip().lower()
+        return val if val in ("triton", "flashinfer") else "cutlass"
 
 
 def _pool_decode_default() -> bool | None:
@@ -272,6 +288,9 @@ def get_lk_moe_config() -> LKMoEConfig:
         prefill_min_tokens=get_gpu_prefill_min_tokens(),
         prefill_engine=envs.LK_GPU_PREFILL_ENGINE.get(),
         prefill_sub_m=envs.LK_GPU_PREFILL_SUB_M.get(),
+        prefill_d_slots=envs.LK_GPU_PREFILL_D_SLOTS.get(),
+        prefill_wave_experts=envs.LK_GPU_PREFILL_WAVE_EXPERTS.get(),
+        prefill_sm120_w4a4=envs.LK_GPU_PREFILL_SM120_W4A4.get(),
         prefetch_window=envs.LK_GPU_PREFETCH_WINDOW.get(),
         prefill_debug=envs.LK_PP_DEBUG.get(),
         pool_slots=envs.LK_POOL_SLOTS.get(),
@@ -281,10 +300,47 @@ def get_lk_moe_config() -> LKMoEConfig:
         pool_log=envs.LK_POOL_LOG.get(),
         route_probe=envs.LK_ROUTE_PROBE.get(),
         verify_resident=envs.LK_VERIFY_RESIDENT.get(),
+        verify_pump=envs.LK_VERIFY_PUMP.get(),
         verify_skip_miss=envs.LK_VERIFY_SKIP_MISS.get(),
         hf_mbox=envs.LK_HF_MBOX.get(),
         gpu_reserve_gb=envs.LK_GPU_RESERVE_GB.get(),
     )
+
+
+@contextmanager
+def lk_prefill_frozen_chunk(stream=None):
+    """Bracket one prefill forward for the cutlass GPU-prefill tier.
+
+    lk_moe 2.8.x keeps per-layer staging rows alive only while a chunk
+    window is open (``moe.prefill_window_open()``); the framework must wrap
+    the whole forward so every layer of the chunk sees the same window.
+    No-op when the GPU-prefill tier is off.
+    """
+    if not get_lk_moe_config().gpu_prefill_enabled:
+        yield
+        return
+    from lk_moe.prefill_cutlass import frozen_chunk
+
+    with frozen_chunk(stream):
+        yield
+
+
+def lk_pool_wait_fences(stream_ptr: int) -> None:
+    """Stream-wait the pump's copy fences before a graph replay.
+
+    Identical contract to sglang's ``wait_lk_moe_pool_fences``: with the
+    deterministic split on, ``publish_snapshot`` publishes claimed slots whose
+    H2D copies may still be in flight on the pump stream, so the replay must
+    wait on the recorded fences first. No-op unless det_split is enabled.
+    """
+    if not is_lk_pool_enabled():
+        return
+    import lk_moe
+
+    wait = getattr(lk_moe, "pool_wait_all_fences", None)
+    if wait is None:
+        return
+    wait(stream_ptr)
 
 
 @contextmanager
@@ -356,8 +412,20 @@ def get_pool_inflight() -> int:
     return envs.LK_POOL_INFLIGHT.get()
 
 
+def get_prefill_d_slots() -> int:
+    return envs.LK_GPU_PREFILL_D_SLOTS.get()
+
+
+def get_prefill_wave_experts() -> int:
+    return envs.LK_GPU_PREFILL_WAVE_EXPERTS.get()
+
+
 def get_verify_resident() -> int:
     return envs.LK_VERIFY_RESIDENT.get()
+
+
+def is_verify_pump_enabled() -> bool:
+    return envs.LK_VERIFY_PUMP.get()
 
 
 def get_verify_skip_miss() -> int:
@@ -395,6 +463,29 @@ def is_lk_pool_decode_enabled() -> bool:
     if config.pool_decode is not None:
         return config.pool_decode
     return config.pool_enabled
+
+
+def is_gpu_prefill_sm120_w4a4_enabled() -> bool:
+    """lsglang extension: arm NVFP4 W4A4 in the GPU-prefill tier.
+
+    Pure switch (default off) gated by device capability: SM120 family only.
+    The engine answers for itself via ``w4a4_support()``.
+    """
+    if not get_lk_moe_config().enabled:
+        return False
+    if not get_lk_moe_config().prefill_sm120_w4a4:
+        return False
+    import torch
+
+    return torch.cuda.get_device_capability()[0] == 12
+
+
+def is_lk_pool_det_split_enabled() -> bool:
+    return bool(get_lk_moe_config().enabled and envs.LK_POOL_DET_SPLIT.get())
+
+
+def lk_pool_split_probe_enabled() -> bool:
+    return bool(get_lk_moe_config().enabled and envs.LK_POOL_SPLIT_PROBE.get())
 
 
 def lk_route_probe_enabled() -> bool:
@@ -547,13 +638,18 @@ def is_lk_pool_layer(layer_name: str, model_type: str | None = None) -> bool:
     return is_lk_pool_enabled()
 
 
-def fill_lk_moe_config(cfg: Any, layer_name: str | None = None) -> Any:
+def fill_lk_moe_config(
+    cfg: Any,
+    layer_name: str | None = None,
+    pool_member_layers: int = 0,
+) -> Any:
     """Apply the centralized env snapshot to an ``lk_moe.MOEConfigV2``.
 
     This is the one integration point between vLLM and the lk_moe env surface.
-    Membership mirrors SGLang's ``_fill_lk_cfg``: ``pool`` is the infra tier
-    (cache OR prefill staging), ``pool_cache`` marks real pool slots (main
-    layers only), and ``prefill_gpu`` gates the GPU-prefill tier.
+    Field names mirror lk_moe 2.8.x (the shared base): pool membership is
+    derived from ``pool_slots`` + ``pool_cache``/``gpu_prefill_engine`` rather
+    than the retired ``pool``/``prefill_gpu``/``use_gpu_prefill`` booleans.
+    Membership mirrors SGLang's ``_fill_lk_cfg``.
     """
     config = get_lk_moe_config()
     if layer_name is not None:
@@ -563,25 +659,29 @@ def fill_lk_moe_config(cfg: Any, layer_name: str | None = None) -> Any:
         is_pool = is_lk_pool_layer(layer_name, model_type)
         try:
             cfg.layer_id = extract_layer_index(layer_name)
-        except ValueError:
+        except (ValueError, AssertionError):
             cfg.layer_id = 0
-        cfg.pool = bool(is_pool or is_prefill)
+        # pool_cache marks real pool slots (main layers only); the prefill
+        # half of the tier is selected by gpu_prefill_engine.
         cfg.pool_cache = bool(is_pool)
-        cfg.prefill_gpu = bool(is_prefill)
-        cfg.use_gpu_prefill = bool(
-            is_prefill and not is_resident and get_gpu_prefill_engine() == "cutlass"
+        cfg.gpu_prefill_engine = (
+            config.prefill_engine_choice
+            if (is_prefill and not is_resident)
+            else ""
         )
         cfg.role_draft = model_type != "main"
         cfg.pool_decode = bool(is_lk_pool_decode_enabled() and is_pool)
+    cfg.pool_member_layers = int(pool_member_layers)
     cfg.pool_slots = config.pool_slots
     cfg.pool_window = config.pool_window
     cfg.pool_inflight = config.pool_inflight
     cfg.pool_log = config.pool_log
     cfg.verify_resident = config.verify_resident
-    cfg.verify_skip_miss = config.verify_skip_miss
+    cfg.verify_pump = config.verify_pump
     cfg.hf_mbox = config.hf_mbox
     cfg.prefill_min_tokens = config.prefill_min_tokens
-    cfg.prefill_window = config.prefetch_window
+    cfg.prefill_d_slots = config.prefill_d_slots
+    cfg.prefill_wave_experts = config.prefill_wave_experts
     cfg.super_batch_size = config.super_chunk_size
     cfg.prefill_dbg = config.prefill_debug
     cfg.route_probe = lk_route_probe_enabled()

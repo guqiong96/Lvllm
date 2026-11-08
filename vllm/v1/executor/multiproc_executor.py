@@ -351,11 +351,20 @@ class MultiprocExecutor(Executor):
         OpenMP env setup on the CPU backend and the NUMA numactl wrapper both
         patch os.environ / the multiprocessing executable per worker.
         """
+        # The lk_moe NUMA-interleave override installs the same numactl
+        # wrapper without setting parallel_config.numa_bind, so it must
+        # disable concurrent starts too.
+        from vllm.envs import is_lk_moe_feature_enabled, is_numa_interleave_enabled
+
+        lk_interleave_override = (
+            is_lk_moe_feature_enabled() and is_numa_interleave_enabled()
+        )
         return (
             inherited_fds is None
             and self.local_world_size > 1
             and not current_platform.is_cpu()
             and not self.parallel_config.numa_bind
+            and not lk_interleave_override
         )
 
     def _start_workers_concurrently(

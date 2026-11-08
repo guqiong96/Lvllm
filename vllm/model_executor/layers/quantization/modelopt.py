@@ -8,6 +8,7 @@ from fnmatch import fnmatch
 from typing import Any, cast
 
 import torch
+from torch.nn import Parameter
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none

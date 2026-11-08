@@ -532,7 +532,7 @@ class Glm5NextMLAAttention(nn.Module):
 
         attn_backend = None
         if self.is_v32 and current_platform.is_cuda():
-            from vllm.utils.torch_utils import is_quantized_kv_cache
+            from vllm.v1.kv_cache_interface import is_quantized_kv_cache
             from vllm.v1.attention.ops.flashmla import sm8x_sparse_mla_enabled
 
             # The sm8x Triton route only serves a bf16 KV cache. An explicit

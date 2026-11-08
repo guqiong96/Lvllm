@@ -247,6 +247,8 @@ def ple_gate(
     norm_query_w: torch.Tensor,
     norm_conv_w: torch.Tensor,
     eps: float,
+    gated_out: torch.Tensor | None = None,
+    normed_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_tokens = hidden.shape[0]
     h = value.shape[-1]
@@ -257,8 +259,13 @@ def ple_gate(
         raise ValueError("key, value, and hidden must have the same dtype")
     if key.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("PLE gate supports BF16 and FP16 inputs")
-    gated = torch.empty_like(hidden)
-    normed = torch.empty_like(hidden)
+    # The two outputs are CAP-wide by construction (they are the residual /
+    # conv inputs for the whole step). Callers that own those buffers pass
+    # them in so this op never allocates a second copy.
+    gated = gated_out if gated_out is not None else torch.empty_like(hidden)
+    normed = normed_out if normed_out is not None else torch.empty_like(hidden)
+    assert gated.shape == hidden.shape and normed.shape == hidden.shape
+    assert gated.is_contiguous() and normed.is_contiguous()
     _ple_gate_kernel[(num_tokens, hc)](
         key,
         value,

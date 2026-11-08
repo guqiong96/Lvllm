@@ -159,7 +159,15 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.scheduler_config = vllm_config.scheduler_config
         self.max_num_reqs = self.scheduler_config.max_num_seqs
-        self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        # The super-chunk scheduler hands the model CAP-sized batches even when
+        # max_num_batched_tokens (the inner chunk) is smaller, so every
+        # token-axis buffer here must be sized to the CAP as well: otherwise the
+        # profile dummy run feeds num_tokens=CAP into a 1024-row buffer.
+        from vllm.utils.lk_moe_env import get_super_chunk_size
+
+        self.max_num_tokens = max(
+            self.scheduler_config.max_num_batched_tokens, get_super_chunk_size()
+        )
         self.draft_max_seq_len = self.max_model_len
         # We need to get the hidden size from the draft model config because
         # the draft model's hidden size can be different from the target model's

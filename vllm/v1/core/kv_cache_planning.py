@@ -1745,6 +1745,33 @@ def shrink_kv_cache_configs(
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 
     builder = get_kv_cache_config_builder(vllm_config)
+    # --- kv breakdown diagnostic (vllm-side; temporary) ---
+    try:
+        import logging as _lg
+
+        _log = _lg.getLogger("vllm.kvdiag")
+        for _cfg in kv_cache_configs:
+            for _g in _cfg.kv_cache_groups:
+                _spec = _g.kv_cache_spec
+                _blk = getattr(_spec, "block_size", None)
+                _page = getattr(_spec, "page_size_bytes", None)
+                _need = _spec.max_memory_usage_bytes(vllm_config)
+                _nb = _spec.max_num_blocks_per_req(
+                    vllm_config, vllm_config.model_config.max_model_len
+                )
+                _log.warning(
+                    "[kv-spec] %s type=%s block_size=%s page=%s "
+                    "need(max_len)=%s blocks/req=%s",
+                    getattr(_g, "layer_names", ["?"])[0] if getattr(_g, "layer_names", None) else "?",
+                    type(_spec).__name__,
+                    _blk,
+                    f"{_page/2**20:.2f}MiB" if _page else None,
+                    f"{_need/2**30:.3f}GiB",
+                    _nb,
+                )
+    except Exception as _e:  # diagnostic must never break boot
+        import logging as _lg
+        _lg.getLogger("vllm.kvdiag").warning("[kv-spec] diag failed: %r", _e)
     for kv_cache_config in kv_cache_configs:
         assert num_blocks <= kv_cache_config.num_blocks
         kv_cache_config.kv_cache_tensors = [

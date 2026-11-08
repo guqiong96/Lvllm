@@ -572,9 +572,31 @@ def measure_kv_cache_bytes(
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
-    margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
+    # The transient peak is already kept free in full below, so scaling the
+    # margin by it charges the same bytes twice (0.75x margin + 1.0x reserve).
+    # That double charge kills large-activation models (super-chunk prefill:
+    # 32K-row forwards) where the peak is several GiB. Keep the fragmentation
+    # floor only.
+    margin = int(margin_floor_bytes)
     available = min(requested_memory - non_kv_used, headroom - margin)
     available -= transient_peak_bytes
+    logger.info(
+        "[kv-diag] init_free=%s free=%s committed=%s requested=%s "
+        "non_kv_used=%s headroom=%s margin=%s (floor=%s frac=%s) "
+        "term1=%s term2=%s available=%s GiB",
+        format_gib(init_free_memory),
+        format_gib(free_memory),
+        format_gib(committed_bytes),
+        format_gib(requested_memory),
+        format_gib(non_kv_used),
+        format_gib(headroom),
+        format_gib(margin),
+        format_gib(margin_floor_bytes),
+        margin_fraction,
+        format_gib(requested_memory - non_kv_used),
+        format_gib(headroom - margin),
+        format_gib(max(available, 0)),
+    )
     return max(available, 0)
 
 

@@ -27,6 +27,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
 )
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+from vllm.utils.lk_moe_env import get_super_chunk_size
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
@@ -106,12 +107,23 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             state_len=self.conv_state_len
         )
         self.num_spec_tokens = vllm_config.num_speculative_tokens
+        # Row block for the PLE gate pipeline (see forward): the inner chunk,
+        # not the super-chunk CAP.
+        self._ple_gate_block_rows = int(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.activation = "silu"
         self.ple_embedding = Qwen4ExpNGramEmbedding(
             config,
             int(config.ple_embed_dim),
             self.ple_dense_layer_id,
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            # The pinned ngram-prefetch staging holds one row per token of
+            # the largest scheduled step; a super-chunk forward raises that
+            # from max_num_batched_tokens to the CAP (LK_GPU_PREFILL_SUB_M).
+            max(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                get_super_chunk_size(),
+            ),
             data_parallel_rank=vllm_config.parallel_config.data_parallel_rank,
             prefix=f"{prefix}.ple_embedding",
             quant_config=quant_config,
@@ -450,7 +462,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             raise ValueError(
                 "PLE expects input_ids and hidden_states to have the same "
                 f"token length, got {input_ids.shape[0]} and "
-                f"{hidden_states.shape[0]}"
+                f"{hidden_states.shape[0]} (layer_idx={self.layer_idx}, "
+                f"qsl={query_start_loc[:8].tolist()}, "
+                f"ngram={tuple(ngram_context.shape)})"
             )
         embeddings = self.ple_embedding(
             hidden_states,
@@ -460,17 +474,45 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         )
         assert embeddings.shape[0] == hidden_states.shape[0]
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
-        kv, _ = self.kv_proj(embeddings)
-        key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
-        gated_output, conv_input = ple_gate(
-            key,
-            value,
-            hidden_states,
-            self.norm_key.weight,
-            self.norm_query.weight,
-            self.norm_conv.weight,
-            self.norm_key.eps,
-        )
+        # Super-chunk: gated/normed are CAP-wide outputs, but the kv_proj
+        # intermediate ([T, hc*H + H] = 800 MiB at CAP=32768) is a pure
+        # temporary. Run the projection + gate per inner-sized row block
+        # (SGLang engram super_chunk_token_plan parity) so only the two
+        # outputs stay CAP-sized.
+        num_tokens = hidden_states.shape[0]
+        block_rows = int(self._ple_gate_block_rows) if self._ple_gate_block_rows else 0
+        gated_output = torch.empty_like(hidden_states)
+        conv_input = torch.empty_like(hidden_states)
+        if block_rows and num_tokens > block_rows:
+            for lo in range(0, num_tokens, block_rows):
+                sl = slice(lo, min(lo + block_rows, num_tokens))
+                kv, _ = self.kv_proj(embeddings[sl])
+                key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
+                ple_gate(
+                    key,
+                    value,
+                    hidden_states[sl],
+                    self.norm_key.weight,
+                    self.norm_query.weight,
+                    self.norm_conv.weight,
+                    self.norm_key.eps,
+                    gated_out=gated_output[sl],
+                    normed_out=conv_input[sl],
+                )
+        else:
+            kv, _ = self.kv_proj(embeddings)
+            key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
+            ple_gate(
+                key,
+                value,
+                hidden_states,
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+                self.norm_key.eps,
+                gated_out=gated_output,
+                normed_out=conv_input,
+            )
         if self.use_sequence_parallel:
             # Only convolution needs full tokens. Add residuals on local shards.
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]

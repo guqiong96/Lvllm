@@ -851,7 +851,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.slot_mapping_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            _token_budget(vllm_config.scheduler_config),
             dtype=torch.int64,
             device=device,
         )
@@ -1016,6 +1016,13 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _token_budget(scheduler_config) -> int:
+    """Token-axis buffer size: the inner chunk or the super-chunk CAP."""
+    from vllm.utils.lk_moe_env import get_super_chunk_size
+
+    return max(scheduler_config.max_num_batched_tokens, get_super_chunk_size())
+
+
 class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # The indexer opts out of the shared reorder-threshold vote (see __init__),
     # so this is None; its own split uses self.decode_threshold.
@@ -1035,6 +1042,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     def __init__(self, *args, block_table_width: int, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         scheduler_config = self.vllm_config.scheduler_config
+        token_budget = _token_budget(scheduler_config)
         parallel_config = self.vllm_config.parallel_config
         self.dcp_world_size = parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
@@ -1049,7 +1057,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
         if self.use_shardq:
             self.shardq_gather_indices = CpuGpuBuffer(
-                scheduler_config.max_num_batched_tokens,
+                token_budget,
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -1117,12 +1125,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             next_n, device=self.device, dtype=torch.int32
         )
         self.decode_lens_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens,),
+            (token_budget,),
             dtype=torch.int32,
             device=self.device,
         )
         self.per_req_decode_lens_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens,),
+            (token_budget,),
             dtype=torch.int32,
             device=self.device,
         )
@@ -1130,24 +1138,24 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # (B, max_decode_len) at runtime, keeping context_lens contiguous even
         # when max_decode_len is smaller than next_n.
         self.decode_seq_lens_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens,),
+            (token_budget,),
             dtype=torch.int32,
             device=self.device,
         )
         self.global_decode_seq_lens_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens,),
+            (token_budget,),
             dtype=torch.int32,
             device=self.device,
         )
         self.decode_indices_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens,),
+            (token_budget,),
             dtype=torch.int32,
             device=self.device,
         )
         self.arange_buffer = torch.arange(
             max(
                 scheduler_config.max_num_seqs * next_n,
-                scheduler_config.max_num_batched_tokens,
+                token_budget,
             ),
             dtype=torch.int32,
             device=self.device,
@@ -1162,7 +1170,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # after the memory profile, so it must not scale with the token budget.
         max_decode_tokens = min(
             scheduler_config.max_num_seqs * next_n,
-            scheduler_config.max_num_batched_tokens,
+            token_budget,
         )
         self.expanded_block_table_buffer = torch.zeros(
             (max_decode_tokens, block_table_width),
@@ -1206,17 +1214,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # page size is selected after builder construction, so ratio-1 layers
         # can also need the remapped slot buffer.
         self.compressed_slot_mapping_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens,),
+            (token_budget,),
             dtype=torch.int64,
             device=self.device,
         )
         self.expanded_seq_lens_buffer = torch.zeros(
-            (scheduler_config.max_num_batched_tokens,),
+            (token_budget,),
             dtype=torch.int32,
             device=self.device,
         )
         self.indexer_decode_block_table_buffer: torch.Tensor | None = None
-        self._max_num_batched_tokens = scheduler_config.max_num_batched_tokens
+        self._max_num_batched_tokens = token_budget
         # DCP not supported yet
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
 
@@ -1524,22 +1532,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         compressed_slot_mapping = slot_mapping
         indexer_block_table = block_table
-        kernel_block_size = self.kernel_block_size or self.kv_cache_spec.block_size
-        if self.kv_cache_spec.block_size % kernel_block_size != 0:
-            raise ValueError(
-                "Indexer kernel block size must divide the storage block size: "
-                f"storage={self.kv_cache_spec.block_size}, "
-                f"kernel={kernel_block_size}."
-            )
-        block_factor = self.kv_cache_spec.block_size // kernel_block_size
-        if block_factor > 1:
-            # Split storage pages into the smaller logical pages required by the
-            # indexer kernel. This is needed for ratio-1 layers on SM12x too.
-            indexer_block_table = (
-                block_table[:, ::block_factor] // block_factor
-            ).contiguous()
 
-        if self.compress_ratio > 1 or block_factor > 1:
+        if self.compress_ratio > 1:
             padded_num_tokens = num_tokens
             local_slot_mapping = slot_mapping
             if self.use_pcp:
@@ -1556,13 +1550,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 query_start_loc,
                 seq_lens,
                 indexer_block_table,
-                # The sliced table above is in storage-block units
-                # (kernel_block_size * block_factor tokens per column), so the
-                # compressed page size must use the same units. Using the raw
-                # kernel block size here halves the column pitch and reads the
-                # table out of bounds once pos // kernel_block_size exceeds the
-                # sliced width (past 131,328 tokens for block_size=128).
-                (kernel_block_size * block_factor) // self.compress_ratio,
+                # Upstream semantics: the compressed states that share one
+                # block-table column. num_states already reflects the cache's
+                # block size in compressed units (a second /compress_ratio
+                # walked the table with a 4x-too-small page pitch).
+                self.kv_cache_spec.num_states,
                 self.compress_ratio,
                 out=self.compressed_slot_mapping_buffer,
                 dcp_world_size=self.dcp_world_size,
@@ -1868,18 +1860,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     )
                 )
 
-            if block_factor > 1:
-                compressed = block_table[:, ::block_factor] // block_factor
-                rows, cols = compressed.shape
-                if self.indexer_decode_block_table_buffer is None:
-                    self.indexer_decode_block_table_buffer = torch.zeros(
-                        (self._max_num_batched_tokens, cols),
-                        dtype=torch.int32,
-                        device=self.device,
-                    )
-                self.indexer_decode_block_table_buffer[:rows, :cols].copy_(compressed)
-                block_table = self.indexer_decode_block_table_buffer[:rows, :cols]
-
             # Flattening always returns a buffer view, including single-token
             # batches. Keep its address stable across varlen graph replays.
             seq_lens_is_buffer_view = not use_native or next_n > 1
@@ -1914,7 +1894,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # DeepGEMM paged MQA metadata helper asserts 32 or 64 states; the
             # effective block is the kernel page split by the compress ratio.
             schedule_metadata = self.scheduler_metadata_buffer
-            paged_mqa_block = kernel_block_size // self.compress_ratio
+            paged_mqa_block = self.kv_cache_spec.num_states
             if _should_build_paged_mqa_logits_metadata(paged_mqa_block):
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,

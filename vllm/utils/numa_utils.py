@@ -682,6 +682,14 @@ def _mp_set_executable(executable: str, debug_str: str):
     try:
         yield
     finally:
+        import traceback as _tb
+        if os.fsdecode(multiprocessing.spawn.get_executable()) != executable:
+            logger.error(
+                "NUMA debug: exec changed to %r (thread=%s); stack:\n%s",
+                multiprocessing.spawn.get_executable(),
+                __import__("threading").current_thread().name,
+                "".join(_tb.format_stack(limit=12)),
+            )
         assert os.fsdecode(multiprocessing.spawn.get_executable()) == executable, (
             "Executable was changed during NUMA binding context: "
             f"expected {executable}, got {multiprocessing.spawn.get_executable()}"

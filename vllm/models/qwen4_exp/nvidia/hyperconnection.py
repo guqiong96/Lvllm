@@ -26,6 +26,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -81,6 +82,22 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        # Row budget for one plumbing pass (norm + down/up + gate). A
+        # super-chunk forward (LK_GPU_PREFILL_SUB_M) keeps the residual-stream
+        # tensors CAP-sized but must not materialise CAP-sized copies of the
+        # norm/gate plumbing: SGLang hyperconnection._hc_block_rows parity.
+        _cfg = get_current_vllm_config_or_none()
+        self._hc_block_rows = (
+            int(_cfg.scheduler_config.max_num_batched_tokens) if _cfg else 0
+        )
+        if not getattr(GatedResidual, "_hc_block_rows_logged", False):
+            GatedResidual._hc_block_rows_logged = True
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "[hc-diag] GatedResidual plumbing block rows = %d",
+                self._hc_block_rows,
+            )
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -177,9 +194,46 @@ class GatedResidual(nn.Module):
         gate = self.input_mix_weight_up(lowrank)  # [M, D]
         return hc_gate_mix(xn, gate, self.hc_count)
 
+    def _plumbing_chunks(self, rows: int):
+        block = self._hc_block_rows
+        if block <= 0 or rows <= block:
+            return None
+        return block
+
+    def _chunked_mix_core(
+        self,
+        hidden_states: torch.Tensor,
+        block: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        rows = hidden_states.shape[0]
+        dtype = self.config.params_dtype
+        block_input = hidden_states.new_empty((rows, self.hidden_size), dtype=dtype)
+        injection = (
+            hidden_states.new_empty((rows, self.hc_count), dtype=dtype)
+            if self.use_combine
+            else None
+        )
+        for lo in range(0, rows, block):
+            sl = slice(lo, min(lo + block, rows))
+            xn = grouped_gemma_rmsnorm(
+                hidden_states[sl],
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                self.hc_count,
+            )
+            lowrank, inj = self._down_and_inject(xn)
+            block_input[sl] = self._up_gate_mix(lowrank, xn)
+            if injection is not None and inj is not None:
+                injection[sl] = inj
+        return block_input, injection
+
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        block = self._plumbing_chunks(hidden_states.shape[0])
+        if block is not None:
+            block_input, injection = self._chunked_mix_core(hidden_states, block)
+            return hidden_states, block_input, injection
         xn = grouped_gemma_rmsnorm(
             hidden_states,
             self.hc_norm.weight,
@@ -205,6 +259,35 @@ class GatedResidual(nn.Module):
         module's input RMSNorm. A missing injection applies the block output
         to every stream with unit weight.
         """
+        block = self._plumbing_chunks(hidden_states.shape[0])
+        if block is not None:
+            rows = hidden_states.shape[0]
+            dtype = self.config.params_dtype
+            block_input = hidden_states.new_empty((rows, self.hidden_size), dtype=dtype)
+            injection = (
+                hidden_states.new_empty((rows, self.hc_count), dtype=dtype)
+                if self.use_combine
+                else None
+            )
+            for lo in range(0, rows, block):
+                sl = slice(lo, min(lo + block, rows))
+                # hc_combine_norm allocates a fresh [rows, hc*H] pair; running
+                # it per inner-sized slice keeps only the stream buffer itself
+                # at CAP size.
+                hs_sl, xn = hc_combine_norm(
+                    hidden_states[sl],
+                    prev_block_output[sl],
+                    None if prev_injection is None else prev_injection[sl],
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                )
+                hidden_states[sl] = hs_sl
+                lowrank, inj = self._down_and_inject(xn)
+                block_input[sl] = self._up_gate_mix(lowrank, xn)
+                if injection is not None and inj is not None:
+                    injection[sl] = inj
+            return hidden_states, block_input, injection
         hidden_states, xn = hc_combine_norm(
             hidden_states,
             prev_block_output,
@@ -225,6 +308,20 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         injection: torch.Tensor | None,
     ) -> torch.Tensor:
+        block = self._plumbing_chunks(hidden_states.shape[0])
+        if block is not None:
+            rows = hidden_states.shape[0]
+            for lo in range(0, rows, block):
+                sl = slice(lo, min(lo + block, rows))
+                # In-place write: the residual stream buffer stays CAP-sized,
+                # the per-slice hc_combine scratch does not.
+                hidden_states[sl] = hc_combine(
+                    hidden_states[sl],
+                    block_output[sl],
+                    None if injection is None else injection[sl],
+                    self.hc_count,
+                )
+            return hidden_states
         return hc_combine(hidden_states, block_output, injection, self.hc_count)
 
     @property

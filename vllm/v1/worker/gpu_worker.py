@@ -791,7 +791,20 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=20),
             set_current_vllm_config(self.vllm_config),
         ):
+            _snap = os.environ.get("VLLM_KV_DIAG_SNAPSHOT")
+            if _snap:
+                try:
+                    torch.cuda.memory._record_memory_history(max_entries=300000, context="all")
+                except Exception as e:
+                    logger.warning("[kv-diag] record_memory_history failed: %s", e)
+                    _snap = None
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            if _snap:
+                try:
+                    torch.cuda.memory._dump_snapshot(_snap)
+                    logger.info("[kv-diag] memory snapshot -> %s", _snap)
+                finally:
+                    torch.cuda.memory._record_memory_history(enabled=None)
 
         # Profile CUDA graph memory if graphs will be captured. The V2 runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -1159,10 +1172,21 @@ class Worker(WorkerBase):
                 kv_cache = self._v2_model_runner().extensible_kv_cache
                 assert kv_cache is not None
                 stats = torch.accelerator.memory_stats(self.device)
+                _warm_peak = (
+                    stats.get("allocated_bytes.all.peak", 0)
+                    - stats.get("allocated_bytes.all.current", 0)
+                )
+                logger.info(
+                    "[kv-diag] before%02d: reserved_headroom=(profile)%s GiB, "
+                    "warmup transient=%s GiB -> max=%s GiB",
+                    0,
+                    format_gib(kv_cache.reserved_headroom_bytes),
+                    format_gib(_warm_peak),
+                    format_gib(max(kv_cache.reserved_headroom_bytes, _warm_peak)),
+                )
                 kv_cache.reserved_headroom_bytes = max(
                     kv_cache.reserved_headroom_bytes,
-                    stats.get("allocated_bytes.all.peak", 0)
-                    - stats.get("allocated_bytes.all.current", 0),
+                    _warm_peak,
                 )
 
         cuda_graph_memory_bytes = 0

@@ -12,6 +12,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
+from vllm.logger import init_logger
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -87,6 +88,8 @@ from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
+
+logger = init_logger(__name__)
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
@@ -297,6 +300,21 @@ class Qwen4ExpDecoderLayer(nn.Module):
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (
+            input_ids is not None
+            and hidden_states.shape[0] != input_ids.numel()
+            and not getattr(self, "_lk_layer_shape_warned", False)
+        ):
+            self._lk_layer_shape_warned = True
+            logger.warning(
+                "[lk-debug] layer %s: hidden=%s input_ids=%s prev_block=%s "
+                "prev_inj=%s",
+                self.layer_idx,
+                tuple(hidden_states.shape),
+                tuple(input_ids.shape),
+                None if prev_block_output is None else tuple(prev_block_output.shape),
+                None if prev_injection is None else tuple(prev_injection.shape),
+            )
         if prev_block_output is None:
             assert prev_injection is None
         attn_hc = self.attn_hyper_connection
@@ -505,8 +523,15 @@ class Qwen4ExpModel(nn.Module):
             and get_pp_group().is_last_rank
         )
         if needs_mtp_hidden:
+            # Super-chunk hands the model CAP-sized batches even when the inner
+            # chunk (max_num_batched_tokens) is smaller: size to the CAP.
+            from vllm.utils.lk_moe_env import get_super_chunk_size
+
             self._mtp_hidden_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                max(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    get_super_chunk_size(),
+                ),
                 config.hc_count * config.hidden_size,
                 dtype=vllm_config.model_config.dtype,
             )
@@ -567,6 +592,21 @@ class Qwen4ExpModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        if (
+            input_ids is not None
+            and hidden_states is not None
+            and input_ids.numel() != hidden_states.shape[0]
+            and not getattr(self, "_lk_shape_warned", False)
+        ):
+            self._lk_shape_warned = True
+            logger.warning(
+                "[lk-debug] shape mismatch: input_ids=%s inputs_embeds=%s "
+                "hidden=%s use_hc_sp=%s",
+                tuple(input_ids.shape),
+                None if inputs_embeds is None else tuple(inputs_embeds.shape),
+                tuple(hidden_states.shape),
+                self.use_hc_sequence_parallel,
+            )
         block_output = None
         injection = None
         last_layer = None

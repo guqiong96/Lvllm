@@ -57,7 +57,15 @@ class ModelState(ABC):
         self.device = device
 
         self.max_num_reqs = self.scheduler_config.max_num_seqs
-        self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        # Super-chunk (LK_GPU_PREFILL_SUB_M): a single forward can carry more
+        # rows than max_num_batched_tokens schedules per chunk, so every
+        # token-axis buffer derived here must span the CAP.
+        from vllm.utils.lk_moe_env import get_super_chunk_size
+
+        self.max_num_tokens = max(
+            self.scheduler_config.max_num_batched_tokens,
+            get_super_chunk_size(),
+        )
         self.inputs_embeds_size = self.model_config.get_inputs_embeds_size()
         self.dtype = self.model_config.dtype
 

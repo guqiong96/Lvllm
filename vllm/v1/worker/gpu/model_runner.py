@@ -72,6 +72,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+from vllm.utils.lk_moe_env import lk_prefill_frozen_chunk
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -233,6 +234,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        # A super-chunk step (LK_GPU_PREFILL_SUB_M) forwards more tokens in
+        # one call than max_num_batched_tokens schedules per chunk; every
+        # token-axis buffer here must span the CAP or inputs get silently
+        # truncated to the inner size (garbage tail -> off-topic output).
+        from vllm.utils.lk_moe_env import get_super_chunk_size
+
+        self.max_num_tokens = max(self.max_num_tokens, get_super_chunk_size())
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -1087,6 +1095,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dummy_mm_inputs, mm_budget
                 )
 
+        logger.info(
+            "[kv-diag] profile_run: max_num_tokens=%d inner(max_num_batched_tokens)=%d "
+            "max_num_reqs=%d",
+            self.max_num_tokens,
+            self.scheduler_config.max_num_batched_tokens,
+            self.max_num_reqs,
+        )
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
             skip_attn=True,
@@ -2122,7 +2137,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            from vllm.utils.lk_moe_env import (
+                lk_pool_pump_parked,
+                lk_pool_wait_fences,
+            )
+
+            with lk_pool_pump_parked():
+                lk_pool_wait_fences(torch.cuda.current_stream().cuda_stream)
+                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2131,7 +2153,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_active_loras=batch_desc.num_active_loras,
             )
 
-            with set_forward_context(
+            with lk_prefill_frozen_chunk() if (
+                input_batch.has_prefill or dummy_run
+            ) else nullcontext(), set_forward_context(
                 attn_metadata,
                 self.vllm_config,
                 num_tokens=input_batch.num_tokens_after_padding,

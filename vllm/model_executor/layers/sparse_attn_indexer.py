@@ -644,11 +644,6 @@ def sparse_attn_indexer(
                 max_logits_bytes, dtype=torch.uint8, device=hidden_states.device
             )
 
-        # The dummy run returns before exchange_topk executes, so reserve its
-        # worst-case transient for the memory profile.
-        _reserve_row_shard_exchange_transient(topk_indices_buffer, hidden_states.device)
-
-
         return sparse_attn_indexer_fake(
             hidden_states,
             k_cache_prefix,
@@ -795,12 +790,6 @@ def sparse_attn_indexer(
         bufs = list(workspace_manager.get_simultaneous(*buf_specs))
         logits_ws = bufs.pop() if ws_logits else None
         k_quant_full, k_scale_full, *gather_bufs = bufs
-        # One row window per rank; DSV4.1 candidate rows stay replicated.
-        row_shard = (
-            None
-            if candidate_blocks is not None
-            else PrefillRowShard.from_metadata(prefill_metadata, num_decode_tokens)
-        )
         # Under ShardQ the chunks index the shardq_gather_indices tokens.
         prefill_q, prefill_q_scale, prefill_weights = q_quant, q_scale, weights
         if (indices := prefill_metadata.shardq_gather_indices) is not None:
@@ -1014,10 +1003,6 @@ def sparse_attn_indexer(
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
-
-        if row_shard is not None:
-            # Rows are already fully ranked, so this is a layout gather.
-            row_shard.exchange_topk(topk_indices_buffer, topk_tokens)
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
