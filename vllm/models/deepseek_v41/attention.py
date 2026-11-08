@@ -54,7 +54,13 @@ from vllm.config import (
 )
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    override_forward_context,
+    slice_forward_context,
+    super_chunk_slice_count,
+    super_chunk_slice_width,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -816,6 +822,48 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        ctx = get_forward_context()
+        count = super_chunk_slice_count(ctx.attn_metadata)
+        if count is not None:
+            return self._forward_super_chunk(
+                ctx, count, positions, hidden_states, llama_4_scaling
+            )
+        return self._forward_single(positions, hidden_states, llama_4_scaling)
+
+    def _forward_super_chunk(
+        self,
+        ctx,
+        count: int,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run one token slice at a time, in order.
+
+        The sparse indexer and MLA attention read their batch metadata from the
+        forward context; each pass re-enters them under that slice's metadata,
+        so the KV written by slice c is the context slice c+1 sees.
+        """
+        out = hidden_states.new_empty(hidden_states.shape)
+        offset = 0
+        for index in range(count):
+            width = super_chunk_slice_width(ctx.attn_metadata, index)
+            lo, hi = offset, offset + width
+            with override_forward_context(slice_forward_context(ctx, index)):
+                out[lo:hi] = self._forward_single(
+                    positions[..., lo:hi],
+                    hidden_states[lo:hi],
+                    llama_4_scaling[lo:hi] if llama_4_scaling is not None else None,
+                )
+            offset = hi
+        return out
+
+    def _forward_single(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # The eager attention region writes into a caller-owned buffer
         # (breakable_cudagraph needs in-place outputs); its shape and how it is
         # projected afterwards follow the interface contract above.
@@ -848,6 +896,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     def forward_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
         """Write only the KV ``forward`` writes (SWA KV, compressed KV, index K),
         skipping wq_b, the indexer's top-k and attention."""
+        ctx = get_forward_context()
+        count = super_chunk_slice_count(ctx.attn_metadata)
+        if count is None:
+            self._forward_kv_single(positions, hidden_states)
+            return
+        offset = 0
+        for index in range(count):
+            width = super_chunk_slice_width(ctx.attn_metadata, index)
+            lo, hi = offset, offset + width
+            with override_forward_context(slice_forward_context(ctx, index)):
+                self._forward_kv_single(
+                    positions[..., lo:hi], hidden_states[lo:hi]
+                )
+            offset = hi
+
+    def _forward_kv_single(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> None:
         attn_metadata = get_forward_context().attn_metadata
         qr_kv, kv_score, _ = self._run_parallel_input_projections(hidden_states)
         _, _, kv = self._split_qkv_and_norm(qr_kv)

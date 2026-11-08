@@ -267,6 +267,32 @@ def create_forward_context(
     )
 
 
+def super_chunk_slice_width(attn_metadata, index: int) -> int:
+    """Token width of slice ``index`` (metadata must be a super-chunk step)."""
+    if not isinstance(attn_metadata, dict):
+        raise ValueError("super-chunk slice width asked of a non-dict metadata")
+    for value in attn_metadata.values():
+        if isinstance(value, list):
+            return value[index].num_actual_tokens
+    raise ValueError("super-chunk slice width asked of a plain step")
+
+
+def super_chunk_slice_count(attn_metadata) -> int | None:
+    """Number of slices in this forward, or None when it is a plain step.
+
+    A super-chunk step stores a list of per-slice metadata under every layer
+    key; a plain step stores one object. Components that own a whole layer
+    (model-level attention, recurrent layers) use this to decide whether to
+    walk the batch slice by slice.
+    """
+    if not isinstance(attn_metadata, dict):
+        return None
+    for value in attn_metadata.values():
+        if isinstance(value, list):
+            return len(value)
+    return None
+
+
 def slice_forward_context(forward_context: ForwardContext, index: int) -> ForwardContext:
     """The same context with every per-layer metadata list cut to slice ``index``.
 

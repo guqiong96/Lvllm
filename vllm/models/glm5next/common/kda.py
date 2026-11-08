@@ -11,7 +11,13 @@ from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    override_forward_context,
+    slice_forward_context,
+    super_chunk_slice_count,
+    super_chunk_slice_width,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -467,6 +473,27 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return out, final_state
 
     def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx = get_forward_context()
+        count = super_chunk_slice_count(ctx.attn_metadata)
+        if count is None:
+            return self._forward_single(hidden_states, positions)
+        out = hidden_states.new_empty(hidden_states.shape)
+        offset = 0
+        for index in range(count):
+            width = super_chunk_slice_width(ctx.attn_metadata, index)
+            lo, hi = offset, offset + width
+            with override_forward_context(slice_forward_context(ctx, index)):
+                out[lo:hi] = self._forward_single(
+                    hidden_states[lo:hi], positions[..., lo:hi]
+                )
+            offset = hi
+        return out
+
+    def _forward_single(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
