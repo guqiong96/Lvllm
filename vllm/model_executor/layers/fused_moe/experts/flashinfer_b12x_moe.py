@@ -74,15 +74,7 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         self.intermediate_size_per_partition = (
             moe_config.intermediate_size_per_partition
         )
-        # Super-chunk hands the MoE CAP-sized batches even when the inner
-        # chunk (scheduler max_num_batched_tokens) is smaller; the wrapper's
-        # buffers and its `num_tokens <= max_num_tokens` guard must cover the
-        # CAP as well.
-        from vllm.utils.lk_moe_env import get_super_chunk_size
-
-        self.max_num_tokens = max(
-            moe_config.max_num_tokens, get_super_chunk_size()
-        )
+        self.max_num_tokens = moe_config.max_num_tokens
         self.local_expert_offset = self.ep_rank * self.num_local_experts
 
         activation = moe_config.activation

@@ -233,14 +233,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
-        self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
-        # A super-chunk step (LK_GPU_PREFILL_SUB_M) forwards more tokens in
-        # one call than max_num_batched_tokens schedules per chunk; every
-        # token-axis buffer here must span the CAP or inputs get silently
-        # truncated to the inner size (garbage tail -> off-topic output).
+        # Forward width: the scheduler admits a super-chunk (SUB_M) per step,
+        # so token-axis buffers span max(inner, SUB_M). Non-MoE components
+        # loop their temporaries at inner (max_num_batched_tokens) inside the
+        # step; lk_moe consumes the full SUB_M batch.
         from vllm.utils.lk_moe_env import get_super_chunk_size
 
-        self.max_num_tokens = max(self.max_num_tokens, get_super_chunk_size())
+        self.max_num_tokens = max(
+            self.scheduler_config.max_num_batched_tokens, get_super_chunk_size()
+        )
+        self.super_chunk_inner = self.scheduler_config.max_num_batched_tokens
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 

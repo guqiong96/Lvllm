@@ -504,10 +504,6 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         for ratio in compress_ratios:
             self._layer_types.add(_layer_type_for(int(ratio)))
 
-        # Super-chunk hands the model CAP-sized batches even when the inner
-        # chunk (max_num_batched_tokens) is smaller, and prompt-logprobs steps
-        # can carry the whole prompt, so the token-axis buffers must cover the
-        # larger of the two.
         from vllm.utils.lk_moe_env import get_super_chunk_size
 
         max_tokens = max(

@@ -143,20 +143,32 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
-        # Super-chunk: LK_GPU_PREFILL_SUB_M raises the forward-length cap,
-        # mirroring SGLang's scheduler (chunked_prefill_size =
-        # max(chunked_prefill_size, get_super_chunk_size())). All other
-        # components keep looping at max_num_batched_tokens inside it.
+        # Sub-chunk discipline: one scheduled step never forwards more than
+        # max_num_batched_tokens (the chunked-prefill size). The super-chunk
+        # number (LK_GPU_PREFILL_SUB_M) sizes the MoE tier's plan and arena,
+        # not the per-step forward: vLLM has no in-model attention wrapper
+        # that would slice a larger forward into sub-chunks, so admitting
+        # SUB_M tokens per step would run every non-MoE layer at that width
+        # and blow the activation budget (measured: 64K prefill OOM in FLA,
+        # MTP 32K OOM at the torch cap).
+        # Super-chunk: the scheduler admits up to SUB_M tokens per step
+        # (SGLang parity). Every component except the lk_moe MoE loops over
+        # max_num_batched_tokens-sized (inner) sub-chunks inside that step;
+        # lk_moe alone sees the full SUB_M batch, so its H2D staging happens
+        # once per layer.
+        self.super_chunk_inner = self.scheduler_config.max_num_batched_tokens
         self.super_chunk_size = get_super_chunk_size()
-        if self.super_chunk_size > 0:
+        if self.super_chunk_size > self.super_chunk_inner:
             self.max_num_scheduled_tokens = max(
                 self.max_num_scheduled_tokens, self.super_chunk_size
             )
             logger.info(
                 "Super-chunk prefill: CAP=%d, inner=%d.",
                 self.max_num_scheduled_tokens,
-                self.scheduler_config.max_num_batched_tokens,
+                self.super_chunk_inner,
             )
+        else:
+            self.super_chunk_size = 0
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )

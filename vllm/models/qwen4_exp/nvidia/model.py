@@ -523,15 +523,8 @@ class Qwen4ExpModel(nn.Module):
             and get_pp_group().is_last_rank
         )
         if needs_mtp_hidden:
-            # Super-chunk hands the model CAP-sized batches even when the inner
-            # chunk (max_num_batched_tokens) is smaller: size to the CAP.
-            from vllm.utils.lk_moe_env import get_super_chunk_size
-
             self._mtp_hidden_buffer = torch.empty(
-                max(
-                    vllm_config.scheduler_config.max_num_batched_tokens,
-                    get_super_chunk_size(),
-                ),
+                vllm_config.scheduler_config.max_num_batched_tokens,
                 config.hc_count * config.hidden_size,
                 dtype=vllm_config.model_config.dtype,
             )

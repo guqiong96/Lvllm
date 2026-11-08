@@ -1189,15 +1189,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.hc_head_op = HCHeadOp()
         spec_config = vllm_config.speculative_config
         if get_pp_group().is_last_rank and needs_mtp_hidden_buffer(spec_config):
-            # CAP-sized token axis (super-chunk hands batches larger than the
-            # inner chunk).
-            from vllm.utils.lk_moe_env import get_super_chunk_size
-
             self._mtp_hidden_buffer = torch.empty(
-                max(
-                    vllm_config.scheduler_config.max_num_batched_tokens,
-                    get_super_chunk_size(),
-                ),
+                vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
                 dtype=vllm_config.model_config.dtype,
                 device=self.device,

@@ -1017,7 +1017,7 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
 
 
 def _token_budget(scheduler_config) -> int:
-    """Token-axis buffer size: the inner chunk or the super-chunk CAP."""
+    """Token-axis buffer size = the forward width (max(inner, SUB_M))."""
     from vllm.utils.lk_moe_env import get_super_chunk_size
 
     return max(scheduler_config.max_num_batched_tokens, get_super_chunk_size())
