@@ -173,6 +173,11 @@ class ForwardContext:
     # decode steps and whenever the capability gate disables it.
     super_chunk_plan: Any | None = None
 
+    # Whole-batch metadata of a super-chunk step (layer -> metadata). Attention
+    # reads the per-slice lists in `attn_metadata`; model-side stages that must
+    # run once per forward (the QSA compressor and indexer) read this instead.
+    super_chunk_parent: dict[str, Any] | None = None
+
     # For torch.compile cold start times, we need to avoid hard-coding
     # any strings into the graph. Right now, the vllm.moe_forward
     # and vllm.moe_forward_shared custom operators hard-code strings into
@@ -245,6 +250,7 @@ def create_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     super_chunk_plan: Any | None = None,
+    super_chunk_parent: dict[str, Any] | None = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -264,6 +270,7 @@ def create_forward_context(
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
         super_chunk_plan=super_chunk_plan,
+        super_chunk_parent=super_chunk_parent,
     )
 
 
@@ -378,6 +385,7 @@ def set_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     super_chunk_plan: Any | None = None,
+    super_chunk_parent: dict[str, Any] | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -446,6 +454,7 @@ def set_forward_context(
         skip_compiled,
         is_padding=is_padding,
         super_chunk_plan=super_chunk_plan,
+        super_chunk_parent=super_chunk_parent,
     )
 
     try:

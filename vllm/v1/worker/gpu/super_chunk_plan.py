@@ -35,6 +35,28 @@ __all__ = [
 ]
 
 
+class SuperChunkChildren(list):
+    """The child metadata list of one group, carrying its parent metadata.
+
+    It is a plain list for every consumer that iterates slices; ``parent`` is
+    the whole-batch metadata that model-side stages (the QSA compressor and
+    indexer) must run against exactly once per forward, as SGLang's wrapper
+    leaves them on the parent ForwardBatch.
+    """
+
+    def __init__(self, children, parent):
+        super().__init__(children)
+        self.parent = parent
+
+
+class SuperChunkBundle(dict):
+    """Layer -> metadata map of one step, carrying the parent map."""
+
+    def __init__(self, metadata: dict, parent: dict):
+        super().__init__(metadata)
+        self.parent = parent
+
+
 @dataclass(frozen=True)
 class SuperChunkPlan:
     """Token-axis slices of one forward, each at most ``inner`` rows."""

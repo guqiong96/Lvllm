@@ -356,6 +356,7 @@ class AttentionGroup:
         """
         if plan is not None and plan.active:
             from vllm.v1.worker.gpu.super_chunk_plan import (
+                SuperChunkChildren,
                 narrow_common_attn_metadata,
             )
             from vllm.v1.worker.gpu.super_chunk_view import (
@@ -385,7 +386,7 @@ class AttentionGroup:
                     views.append(
                         view_metadata(parent, lo, hi, rows, row_prefilling)
                     )
-                return views
+                return SuperChunkChildren(views, parent)
             # Not migrated to views yet: this group's builder has no registered
             # child view, so each slice is built from its narrowed metadata.
             metas = []

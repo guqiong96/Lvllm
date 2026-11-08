@@ -200,6 +200,8 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+from vllm.v1.worker.gpu.super_chunk_plan import SuperChunkBundle
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -2243,6 +2245,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
                 super_chunk_plan=super_chunk_plan,
+                super_chunk_parent=(
+                    attn_metadata.parent
+                    if isinstance(attn_metadata, SuperChunkBundle)
+                    else None
+                ),
             ):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
                 if ubatch_state is not None:

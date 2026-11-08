@@ -19,7 +19,11 @@ from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    get_forward_context,
+    override_forward_context,
+    slice_forward_context,
+)
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -228,6 +232,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         attn_metadata: Qwen4ExpQSAMetadata,
         output: torch.Tensor,
         *,
+        topk_indices: torch.Tensor,
         token_to_req: torch.Tensor,
         use_prefill_config: bool,
         output_gate: torch.Tensor,
@@ -238,10 +243,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         if num_tokens == 0:
             return output
 
-        topk_buffer = getattr(layer, "topk_indices_buffer", None)
-        if topk_buffer is None:
-            raise RuntimeError("QSA owner did not provide its top-k buffer")
-        logical_indices = topk_buffer[:num_tokens]
+        # This slice's rows of the top-k buffer (SGLang's _SLICEABLE_KWARGS
+        # hands each child the same way).
+        logical_indices = topk_indices[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         k_scale = v_scale = None
@@ -281,118 +285,6 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             output_gate=output_gate[:num_tokens],
         )
         return output
-
-
-def _super_chunk_bounds(num_tokens: int, inner: int):
-    """Token-axis ``[lo, hi)`` ranges cut at multiples of the inner size.
-    Same rule as SGLang's ``compute_super_chunk_token_bounds``."""
-    for lo in range(0, num_tokens, inner):
-        yield lo, min(lo + inner, num_tokens)
-
-
-def _super_chunk_child_metadata(
-    metadata: dict,
-    *,
-    layer_name: str,
-    raw_prefix: str,
-    comp_prefix: str,
-    lo: int,
-    hi: int,
-) -> dict:
-    """Row-sliced metadata views for one super-chunk pass — the counterpart
-    of SGLang's ``build_super_chunk_children``. Only token-axis tensors and
-    the per-request ``(query_start_loc, seq_lens)`` pair change; block
-    tables, cache references and the step-wide ``k_work_metadata`` rows are
-    shared. ``seq_lens`` is trimmed by the rows this pass has not reached
-    yet, so the causal alignment and the visible-compressed-block bound
-    (mirror of ``_build_qsa_metadata_torch``) never see future tokens.
-    Groups that end past ``hi`` may get an early, wrong ``k_work`` write
-    here, but the pass owning their final token rewrites the same slot
-    before any row's ``visible_blocks`` can read it, and groups ending past
-    the step end are absent from ``k_work`` by construction (floor-div).
-    """
-    raw = metadata[raw_prefix]
-    rows = hi - lo
-    num_reqs = raw.query_start_loc.shape[0] - 1
-    qsl = raw.query_start_loc[: num_reqs + 1]
-    qsl_child = qsl.clamp(lo, hi) - lo
-    seq_child = raw.seq_lens - (qsl[1:] - hi).clamp_min_(0).to(
-        raw.seq_lens.dtype
-    )
-
-    def slice_side(side: QSAIndexerMetadata) -> QSAIndexerMetadata:
-        decode_rows = min(max(side.num_decode_tokens - lo, 0), rows)
-        decode_query_len = side.decode_query_len if decode_rows else 0
-        num_decodes = (
-            -(-decode_rows // decode_query_len) if decode_query_len else 0
-        )
-        logical = side.logical_positions[lo:hi]
-        token_child = side.token_to_req[lo:hi]
-        # min((pos+1)//r, seq//r) == min(pos+1, seq)//r for floor division.
-        visible = (
-            torch.minimum(
-                logical + 1,
-                seq_child.index_select(0, token_child.long()),
-            )
-            // side.compress_ratio
-        ).clamp_min_(0).to(torch.int32)
-        return replace(
-            side,
-            slot_mapping=side.slot_mapping[lo:hi],
-            seq_lens=seq_child,
-            query_start_loc=qsl_child.to(side.query_start_loc.dtype),
-            token_to_req=token_child,
-            logical_positions=logical,
-            visible_blocks=visible,
-            num_actual_tokens=rows,
-            num_decodes=num_decodes,
-            num_decode_tokens=decode_rows,
-            num_prefills=num_reqs - num_decodes,
-            num_prefill_tokens=rows - decode_rows,
-            decode_query_len=decode_query_len,
-        )
-
-    main = metadata[layer_name]
-    child = dict(metadata)
-    child[layer_name] = replace(
-        main,
-        num_actual_tokens=rows,
-        slot_mapping=main.slot_mapping[lo:hi],
-    )
-    child[raw_prefix] = slice_side(metadata[raw_prefix])
-    child[comp_prefix] = slice_side(metadata[comp_prefix])
-    return child
-
-
-# One-shot super-chunk dump: the first few sliced passes of the first wide
-# prefill print every per-slice quantity the sparse path derives, so a single
-# boot shows where slices diverge instead of one field per run.
-_SC_DUMP_LEFT = 200
-
-
-def _sc_dump(tag: str, token_offset: int, num_tokens: int, **fields) -> None:
-    global _SC_DUMP_LEFT
-    if _SC_DUMP_LEFT <= 0:
-        return
-    if not fields.get("raw_prefills", 1):
-        return
-    if num_tokens < 512:  # decode / verify steps: not the slices we want
-        return
-    _SC_DUMP_LEFT -= 1
-
-    def show(v):
-        if v is None:
-            return None
-        if hasattr(v, "tolist"):
-            v = v.tolist()
-        if isinstance(v, list) and v and isinstance(v[0], list):
-            return f"[{len(v)}x{len(v[0])}] head={v[0][:8]}"
-        if isinstance(v, list):
-            return v[:8] if len(v) <= 8 else f"{v[:4]}..{v[-2:]} (n={len(v)})"
-        return v
-
-    parts = [f"{k}={show(v)}" for k, v in fields.items()]
-    logger.warning("[sc-dump] %s lo=%d n=%d %s", tag, token_offset, num_tokens, " ".join(parts))
 
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
@@ -622,6 +514,70 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
 
     @eager_break_during_capture
+    def _qsa_prepare(
+        self,
+        projected_qk: torch.Tensor,
+        positions: torch.Tensor,
+        query: torch.Tensor | None,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        gate: torch.Tensor | None,
+        qkv: torch.Tensor,
+        num_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Indexer + K/V write for the whole batch: once per forward.
+
+        SGLang's wrapper leaves the model-side indexer and compressor on the
+        parent batch and cuts only the attention. Re-entering this stage per
+        slice would re-run per-forward compression state on a partial batch.
+        """
+        metadata = get_forward_context().attn_metadata
+        main_metadata = cast(Qwen4ExpQSAMetadata, metadata[self.layer_name])
+        if self.kv_cache.numel() == 0:
+            raise RuntimeError("QSA main K/V cache is not bound")
+        selected, main_outputs = self.indexer(
+            projected_qk,
+            positions,
+            self.topk_indices_buffer[:num_tokens],
+            attn=self,
+            qkv=qkv,
+            slot_mapping=main_metadata.slot_mapping,
+        )
+        if selected.shape[0] != num_tokens:
+            raise RuntimeError("QSA indexer returned an invalid selection shape")
+        if main_outputs is not None:
+            return main_outputs
+        assert query is not None and key is not None and value is not None
+        self.impl.do_kv_cache_update(
+            self, key, value, self.kv_cache, main_metadata.slot_mapping
+        )
+        assert gate is not None
+        return query, gate
+
+    def _qsa_attn(
+        self,
+        query: torch.Tensor,
+        output: torch.Tensor,
+        output_gate: torch.Tensor,
+        main_metadata: Qwen4ExpQSAMetadata,
+        indexer_metadata: QSAIndexerMetadata,
+        topk_indices: torch.Tensor,
+    ) -> None:
+        self.impl.forward(
+            self,
+            query,
+            self.kv_cache,
+            main_metadata,
+            output,
+            topk_indices=topk_indices,
+            token_to_req=indexer_metadata.token_to_req,
+            use_prefill_config=(
+                main_metadata.max_query_len > self._max_decode_query_len
+            ),
+            output_gate=output_gate,
+        )
+
+    @eager_break_during_capture
     def _run_qsa(
         self,
         token_offset: int,
@@ -637,8 +593,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # query/key/value/output_gate are None when the fused prepare runs
         # inside the indexer launch.
         metadata = get_forward_context().attn_metadata
-        if isinstance(metadata, list):
-            metadata = metadata[0]
         if not isinstance(metadata, dict):
             # Profiling/dummy run: the indexer allocates its selection scratch
             # on demand, so touch its peak here for the memory profiler (as
@@ -666,73 +620,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
             output.zero_()
             return
-        main_metadata = cast(Qwen4ExpQSAMetadata, metadata[self.layer_name])
-        if self.kv_cache.numel() == 0:
-            raise RuntimeError("QSA main K/V cache is not bound")
-
-        num_tokens = main_metadata.num_actual_tokens
-        indexer_metadata = cast(
-            QSAIndexerMetadata,
-            metadata[self.indexer.raw_key_cache.prefix],
+        num_tokens = metadata[self.layer_name].num_actual_tokens
+        query, output_gate = self._qsa_prepare(
+            projected_qk, positions, query, key, value, output_gate, qkv, num_tokens
         )
-        _raw_md = indexer_metadata
-        _comp_md = cast(
-            QSAIndexerMetadata, metadata[self.indexer.compressed_key_cache.prefix]
-        )
-        _sc_dump(
-            "qsa",
-            token_offset,
-            num_tokens,
-            main_max_query_len=main_metadata.max_query_len,
-            main_block0=main_metadata.block_table[0],
-            raw_prefills=_raw_md.num_prefills,
-            raw_k_work=(_raw_md.k_work_metadata.shape[0],
-                        _raw_md.k_work_metadata[:1]),
-            main_slot=main_metadata.slot_mapping,
-            pos_shape=tuple(positions.shape),
-            pos_first=positions.reshape(-1)[:3],
-            pos_last=positions.reshape(-1)[-3:],
-            raw_seq_lens=_raw_md.seq_lens,
-            raw_qsl=_raw_md.query_start_loc,
-            logical=(_raw_md.logical_positions[:1], _raw_md.logical_positions[-1:]),
-            tok2req=(_raw_md.token_to_req[:1], _raw_md.token_to_req[-1:]),
-            visible0=_raw_md.visible_blocks[:1],
-            comp_logical=(_comp_md.logical_positions[:1],
-                          _comp_md.logical_positions[-1:]),
-            topk_rows=(token_offset, token_offset + num_tokens),
-            topk0=self.topk_indices_buffer[token_offset],
-        )
-        selected, main_outputs = self.indexer(
-            projected_qk,
-            positions,
-            self.topk_indices_buffer[token_offset : token_offset + num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=main_metadata.slot_mapping,
-        )
-        if selected.shape != (num_tokens, self.indexer.packed_output_width):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
-        if main_outputs is None:
-            assert key is not None and value is not None
-            self.impl.do_kv_cache_update(
-                self,
-                key,
-                value,
-                self.kv_cache,
-                main_metadata.slot_mapping,
-            )
-        else:
-            query, output_gate = main_outputs
-        assert query is not None and output_gate is not None
-        self.impl.forward(
-            self,
+        self._qsa_attn(
             query,
-            self.kv_cache,
-            main_metadata,
             output,
-            token_to_req=indexer_metadata.token_to_req,
-            use_prefill_config=main_metadata.max_query_len > self._max_decode_query_len,
-            output_gate=output_gate,
+            output_gate,
+            metadata[self.layer_name],
+            metadata[self.indexer.raw_key_cache.prefix],
+            self.topk_indices_buffer[token_offset : token_offset + num_tokens],
         )
 
     def forward(
@@ -797,81 +695,64 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         hidden_states: torch.Tensor,
         num_tokens: int,
     ) -> torch.Tensor:
-        """Serial sub-chunk passes of ``_forward_attn`` over the token axis —
-        the SGLang super-chunk wrapper's loop at model level. Everything
-        outside this attention stage (GDN layers, hyper-connections, MoE
-        with the full CAP batch through lk_moe) still runs once for the
-        whole forward."""
-        outer_metadata = get_forward_context().attn_metadata
-        # attn_metadata is a dict keyed by layer name; a super-chunk step
-        # stores a list of slices under each key, and each element is this
-        # layer's metadata object.
-        layer_metadata = (
-            outer_metadata.get(self.layer_name)
-            if isinstance(outer_metadata, dict)
-            else outer_metadata
-        )
-        if layer_metadata is None:
-            # Dummy/profile forwards without built metadata: the single
-            # path's zero-and-return branch stays responsible.
-            return self._forward_attn(0, positions, hidden_states)
-        list_wrapped = isinstance(layer_metadata, list)
-        # Only the self-slicing branch below uses md0; it wants the whole
-        # per-prefix dict, not this layer's object.
-        md0 = outer_metadata
-        raw_prefix = self.indexer.raw_key_cache.prefix
-        comp_prefix = self.indexer.compressed_key_cache.prefix
-        attn_output = hidden_states.new_empty(
-            num_tokens, self.num_heads, self.head_dim
-        )
-        ctx = get_forward_context()
-        outer = ctx.attn_metadata
-        try:
-            if list_wrapped:
-                # The runner already cut the batch into slices and built one
-                # metadata per slice; walk those instead of cutting again.
-                offset = 0
-                for index, m in enumerate(layer_metadata):
-                    n = m.num_actual_tokens
-                    lo, hi = offset, offset + n
-                    ctx.attn_metadata = (
-                        {
-                            name: (value[index] if isinstance(value, list) else value)
-                            for name, value in outer_metadata.items()
-                        }
-                        if isinstance(outer_metadata, dict)
-                        else m
-                    )
-                    self._forward_attn(
-                        lo,
-                        positions[..., lo:hi],
-                        hidden_states[lo:hi],
-                        attn_out=attn_output[lo:hi],
-                    )
-                    offset = hi
-            else:
-                for lo, hi in _super_chunk_bounds(
-                    num_tokens, self._super_chunk_inner
-                ):
-                    child = _super_chunk_child_metadata(
-                        md0,
-                        layer_name=self.layer_name,
-                        raw_prefix=raw_prefix,
-                        comp_prefix=comp_prefix,
-                        lo=lo,
-                        hi=hi,
-                    )
-                    ctx.attn_metadata = child
-                    self._forward_attn(
-                        lo,
-                        positions[..., lo:hi],
-                        hidden_states[lo:hi],
-                        attn_out=attn_output[lo:hi],
-                    )
-        finally:
-            ctx.attn_metadata = outer
-        return attn_output
+        """Prepare once at full width, then attention one slice at a time.
 
+        SGLang's split: the model-side indexer/compressor (and the K/V write)
+        see the parent batch exactly once; only the sparse attention is cut,
+        each child reading its own rows of the top-k buffer.
+        """
+        ctx = get_forward_context()
+        children = (
+            ctx.attn_metadata.get(self.layer_name)
+            if isinstance(ctx.attn_metadata, dict)
+            else None
+        )
+        if ctx.super_chunk_parent is None or not isinstance(children, list):
+            # Profiling / no plan: the plain path owns the behaviour.
+            return self._forward_attn(0, positions, hidden_states)
+
+        qkv, _ = self.qkv_proj(hidden_states)
+        if self.fuse_indexer_projection:
+            qkv, projected_qk = qkv.split(
+                [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
+            )
+        else:
+            projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+        if not self.use_fused_qsa_prepare:
+            q, k, v, gate = self._project_qkv_gate(qkv, positions)
+            assert gate is not None
+            query = q.view(num_tokens, self.num_heads, self.head_dim)
+            key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+            value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+        else:
+            query = key = value = gate = None
+
+        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        with override_forward_context(
+            replace(ctx, attn_metadata=ctx.super_chunk_parent)
+        ):
+            query, gate = self._qsa_prepare(
+                projected_qk, positions, query, key, value, gate, qkv, num_tokens
+            )
+
+        offset = 0
+        for index, child in enumerate(children):
+            width = child.num_actual_tokens
+            lo, hi = offset, offset + width
+            with override_forward_context(slice_forward_context(ctx, index)):
+                child_indexer = get_forward_context().attn_metadata[
+                    self.indexer.raw_key_cache.prefix
+                ]
+                self._qsa_attn(
+                    query[lo:hi],
+                    attn_output[lo:hi],
+                    gate[lo:hi],
+                    child,
+                    child_indexer,
+                    self.topk_indices_buffer[lo:hi],
+                )
+            offset = hi
+        return attn_output
 
 __all__ = [
     "QSAIndexer",

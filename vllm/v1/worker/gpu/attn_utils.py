@@ -9,6 +9,10 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    SuperChunkBundle,
+    SuperChunkChildren,
+)
 from vllm.config import (
     VllmConfig,
     get_layers_from_vllm_config,
@@ -513,6 +517,7 @@ def build_attn_metadata(
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
     attn_metadata: dict[str, Any] = {}
+    parent_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and builder differ only in their state
     # indices, so later groups re-gather those from the first group's metadata.
@@ -612,7 +617,12 @@ def build_attn_metadata(
                 )
             if reuse_key is not None and reuse_key not in cached_metadata:
                 cached_metadata[reuse_key] = metadata
+            if isinstance(metadata, SuperChunkChildren):
+                for layer_name in attn_group.layer_names:
+                    parent_metadata[layer_name] = metadata.parent
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
         token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
+    if parent_metadata:
+        return SuperChunkBundle(attn_metadata, parent_metadata)
     return attn_metadata
