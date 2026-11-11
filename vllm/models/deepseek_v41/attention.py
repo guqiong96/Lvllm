@@ -821,22 +821,32 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ctx = get_forward_context()
+        own = self._super_chunk_own(ctx)
+        if own is not None:
+            return self._forward_super_chunk(
+                ctx, own, positions, hidden_states, llama_4_scaling
+            )
+        return self._forward_single(positions, hidden_states, llama_4_scaling)
+
+    def _super_chunk_own(self, ctx) -> list | None:
+        """This layer's per-slice metadata, or None when the step is a plain one.
+
+        A super-chunk step hands every attention layer a list of batch metadata
+        (one per inner slice) under its own prefix; the token axis is the
+        concatenation of those slices, so anything that indexes per-token
+        tensors has to walk it in order.
+        """
         own = (
             ctx.attn_metadata.get(self.prefix)
             if isinstance(ctx.attn_metadata, dict)
             else None
         )
-        count = len(own) if isinstance(own, list) else None
-        if count is not None:
-            return self._forward_super_chunk(
-                ctx, count, positions, hidden_states, llama_4_scaling
-            )
-        return self._forward_single(positions, hidden_states, llama_4_scaling)
+        return own if isinstance(own, list) else None
 
     def _forward_super_chunk(
         self,
         ctx,
-        count: int,
+        own: list,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None,
@@ -849,7 +859,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """
         out = hidden_states.new_empty(hidden_states.shape)
         offset = 0
-        for index in range(count):
+        for index in range(len(own)):
             width = own[index].num_actual_tokens
             lo, hi = offset, offset + width
             with override_forward_context(
@@ -902,12 +912,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """Write only the KV ``forward`` writes (SWA KV, compressed KV, index K),
         skipping wq_b, the indexer's top-k and attention."""
         ctx = get_forward_context()
-        count = super_chunk_slice_count(ctx.attn_metadata)
-        if count is None:
+        own = self._super_chunk_own(ctx)
+        if own is None:
             self._forward_kv_single(positions, hidden_states)
             return
         offset = 0
-        for index in range(count):
+        for index in range(len(own)):
             width = own[index].num_actual_tokens
             lo, hi = offset, offset + width
             with override_forward_context(
