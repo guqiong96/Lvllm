@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -224,6 +224,60 @@ def _unpack(
         return result
     else:
         return (None, result)
+
+
+def _run_resident_moe_impl(
+    runner: Any,
+    run: Callable[..., Any],
+    hidden_states: torch.Tensor,
+    **kwargs: Any,
+) -> Any:
+    """Run a base (non-lk_moe) MoE over a super-chunk forward, slice by slice.
+
+    A super-chunk step hands this layer the whole SUB_M batch while the
+    inner chunk (``--max-num-batched-tokens``) stays small. The modular
+    kernel sizes its scratch from the batch it is given
+    (``modular_kernel.py``: ``M = a1.size(1)``), so one wide call allocates
+    a SUB_M-wide workspace on every MoE layer -- measured 2026-11-11 on
+    qwen3.6 2x5060Ti: four 288 MiB workspaces (32768 x topk 8 x moe_inter
+    576 x bf16) plus hidden-sized scratch, 4.16 GiB of the 5.86 GiB profile
+    peak. Slicing here runs the whole modular pipeline (align, dispatch,
+    gemm, reduce, shared experts) at inner width instead; lk_moe takes the
+    other branch and still sees the whole batch.
+
+    Legal because a MoE layer is a per-token function: routing is already
+    computed by the caller and nothing is reduced across tokens. Deferred
+    finalize would have to be materialised per slice, so it is refused
+    rather than silently concatenated.
+    """
+    inner = runner.routed_experts.moe_batch_size
+    num_tokens = hidden_states.size(0)
+    if inner <= 0 or num_tokens <= inner:
+        return run(hidden_states, **kwargs)
+
+    outs = []
+    for lo in range(0, num_tokens, inner):
+        hi = min(lo + inner, num_tokens)
+        sliced = {
+            name: (
+                value[lo:hi]
+                if isinstance(value, torch.Tensor)
+                and value.dim() > 0
+                and value.size(0) == num_tokens
+                else value
+            )
+            for name, value in kwargs.items()
+        }
+        part = run(hidden_states[lo:hi], **sliced)
+        if not isinstance(part, torch.Tensor):
+            raise TypeError(
+                "resident MoE returned "
+                f"{type(part).__name__} for a super-chunk forward "
+                f"({num_tokens} rows over {inner}-row slices); deferred "
+                "finalize cannot be concatenated across slices"
+            )
+        outs.append(part)
+    return torch.cat(outs, dim=0)
 
 
 class MoERunner(MoERunnerInterface):
@@ -599,6 +653,14 @@ class MoERunner(MoERunnerInterface):
             assert shared_experts_input is not None
             self._shared_experts(shared_experts_input, order)
 
+    def _run_resident_moe(
+        self,
+        run: Callable[..., Any],
+        hidden_states: torch.Tensor,
+        **kwargs: Any,
+    ) -> Any:
+        return _run_resident_moe_impl(self, run, hidden_states, **kwargs)
+
     def _apply_quant_method(
         self,
         hidden_states: torch.Tensor,
@@ -631,8 +693,11 @@ class MoERunner(MoERunnerInterface):
  
         if self.routed_experts.quant_method.is_monolithic:
             if self.routed_experts.is_gpu_resident_layer:
-                fused_out = self.routed_experts.forward_monolithic(
-                    x=hidden_states,
+                fused_out = self._run_resident_moe(
+                    lambda x, **kw: self.routed_experts.forward_monolithic(
+                        x=x, **kw
+                    ),
+                    hidden_states,
                     router_logits=router_logits,
                     input_ids=input_ids,
                 )
@@ -657,8 +722,11 @@ class MoERunner(MoERunnerInterface):
                   
         else:
             if self.routed_experts.is_gpu_resident_layer:
-                fused_out = self.routed_experts.forward_modular(
-                    x=hidden_states,
+                fused_out = self._run_resident_moe(
+                    lambda x, **kw: self.routed_experts.forward_modular(
+                        x=x, **kw
+                    ),
+                    hidden_states,
                     topk_weights=topk_weights,
                     topk_ids=topk_ids,
                     shared_experts=self._shared_experts,
