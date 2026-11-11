@@ -9,9 +9,11 @@
 #   --gpu-memory-utilization  <- --mem-fraction-static
 #   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
 #   --swa-bounded-replay      <- --enable-decoder-swa-bounded-replay
-# --max-model-len -1 asks vLLM to fit the context to the KV cache it can
-# allocate (the same limit SGLang's pool capacity imposes); SGLang has no
-# flag for it because it never declares a context longer than the pool.
+#
+# --max-model-len mirrors the reference's --max-total-tokens (262144): the
+# context a request may occupy. The reference reaches it with a host KV tier,
+# not with device memory (hicache-ratio 4 keeps host pages = 4 x device pages;
+# the qwen3.8 scripts instead offload QSA KV with --qsa-kv-offload-host-size 8),
 #
 # VRAM accounting on this pair (16 GB/rank; numbers quoted from the sglang
 # script, measured there on 1.7.3): weights + fixed leave ~2.07 GB free after
@@ -27,7 +29,8 @@
 #
 # PORT defaults to the reference port; override it only when another
 # instance holds that port, and record the deviation (the script itself stays
-# byte-identical to launch/sglang_serve_serve_dsv41_5060ti.sh otherwise).
+# byte-identical to launch/sglang_serve_dsv41_5060ti.sh otherwise).
+
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_dsv41_tp2_5060ti.log
@@ -62,7 +65,7 @@ LK_POOL_NO_STAGE=0 \
 LK_POOL_LOG=0 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
-/home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Models/DeepSeek-V4.1-Flash-1017 \
+vllm serve ~/Models/DeepSeek-V4.1-Flash-1017 \
   --served-model-name DeepSeek-V4.1-Flash-1017 \
   --host 0.0.0.0 \
   --port "${PORT:-8072}" \
@@ -70,7 +73,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len -1 \
+  --max-model-len 262144 \
   --gpu-memory-utilization 0.90 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

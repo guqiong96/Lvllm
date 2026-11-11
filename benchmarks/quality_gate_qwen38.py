@@ -144,8 +144,11 @@ def sanity() -> str:
             # The chat template spends the first tokens on formatting/newlines
             # ("\n\nParis" is 3 tokens after that); 16 truncated to empty with
             # finish_reason=length, which is a budget bug in the check, not an
-            # answer.
-            "max_tokens": 32,
+            # answer. Thinking models spend the budget on reasoning first:
+            # measured on Qwen3.6-35B-A3B 2026-11-11, 64 tokens produced
+            # finish_reason=length with content=None and 91 reasoning tokens
+            # before "Paris", so the budget has to hold the reasoning too.
+            "max_tokens": 256,
         },
     )
     return (d["choices"][0]["message"]["content"] or "").strip()

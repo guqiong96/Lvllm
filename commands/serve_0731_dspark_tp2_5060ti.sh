@@ -8,16 +8,19 @@
 #   --max-num-batched-tokens  <- --chunked-prefill-size
 #   --gpu-memory-utilization  <- --mem-fraction-static
 #   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-# --max-model-len -1 asks vLLM to fit the context to the KV cache it can
-# allocate (the same limit SGLang's pool capacity imposes); SGLang has no
-# flag for it because it never declares a context longer than the pool.
+#
+# --max-model-len mirrors the reference's --max-total-tokens (262144): the
+# context a request may occupy. The reference reaches it with a host KV tier,
+# not with device memory (hicache-ratio 4 keeps host pages = 4 x device pages;
+# the qwen3.8 scripts instead offload QSA KV with --qsa-kv-offload-host-size 8),
 # LK_GPU_PREFILL_QUANT is the one precision knob (lsglang 1.7.5); it replaces
 # the retired LK_GPU_PREFILL_SM120_W4A4, which now aborts the boot.
 
 #
 # PORT defaults to the reference port; override it only when another
 # instance holds that port, and record the deviation (the script itself stays
-# byte-identical to launch/sglang_serve_serve_0731_dspark_5060ti.sh otherwise).
+# byte-identical to launch/sglang_serve_0731_dspark_5060ti.sh otherwise).
+
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_0731_dspark_tp2_5060ti.log
@@ -48,7 +51,7 @@ LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
 LK_POOL_SLOTS=12 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
-/home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Downloads/DeepSeek-V4-Flash-0731 \
+vllm serve ~/Downloads/DeepSeek-V4-Flash-0731 \
   --served-model-name DeepSeek-V4-Flash-0731 \
   --host 0.0.0.0 \
   --port "${PORT:-8072}" \
@@ -56,7 +59,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len -1 \
+  --max-model-len 262144 \
   --gpu-memory-utilization 0.92 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
