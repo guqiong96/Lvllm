@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 0731_dspark_tp2_5060ti — lvllm mirror of launch/sglang_serve_0731_dspark_tp2_5060ti.sh (lsglang 1.7.3).
+# 0731_dspark_tp2_5060ti — lvllm mirror of launch/sglang_serve_0731_dspark_tp2_5060ti.sh (lsglang 1.7.5).
 #
 # LK_* and the serve budgets are copied verbatim from the sglang
 # script; the flags below are vLLM spellings of the same knobs
@@ -11,6 +11,8 @@
 # --max-model-len -1 asks vLLM to fit the context to the KV cache it can
 # allocate (the same limit SGLang's pool capacity imposes); SGLang has no
 # flag for it because it never declares a context longer than the pool.
+# LK_GPU_PREFILL_QUANT is the one precision knob (lsglang 1.7.5); it replaces
+# the retired LK_GPU_PREFILL_SM120_W4A4, which now aborts the boot.
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_0731_dspark_tp2_5060ti.log
@@ -22,13 +24,15 @@ else
     exec >> "$LOG" 2>&1
 fi
 
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+CUDA_VISIBLE_DEVICES=1,2 \
 LK_MOE_HYBRID_ENABLED=1 \
 LK_THREADS=48 \
 OMP_NUM_THREADS=1 \
 LK_THREAD_BINDING=NUMA_NODE \
-LK_GPU_PREFETCH_WINDOW=1 \
 LK_GPU_PREFILL_MIN_TOKENS=1024 \
 LK_GPU_PREFILL_ENGINE=cutlass \
+LK_GPU_PREFILL_QUANT=w4a4 \
 LK_GPU_PREFILL_SUB_M=16384 \
 LK_GPU_PREFILL_D_SLOTS=16384 \
 LK_GPU_PREFILL_WAVE_EXPERTS=128 \
@@ -46,7 +50,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
-  --max-num-batched-tokens 8192 \
+  --max-num-batched-tokens 1024 \
   --max-model-len -1 \
   --gpu-memory-utilization 0.92 \
   --enable-prefix-caching \
