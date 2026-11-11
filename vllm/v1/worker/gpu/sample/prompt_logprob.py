@@ -23,6 +23,24 @@ CHUNK_SIZE = 1024
 TOPK_MAX_ELEMENTS = 64 << 20
 
 
+def prompt_logprob_chunk_rows(
+    vocab_size: int | None, max_rows: int = CHUNK_SIZE
+) -> int:
+    """Rows per logits chunk for prompt logprobs.
+
+    The chunk materializes ``rows x vocab`` logits (the all-gather output and
+    the top-k workspace both scale with it), so the row count is bounded by the
+    element budget as well as by the engine's chunk size. 1024 rows at
+    qwen3.6's 248,320-token vocabulary is 486 MiB -- measured 2026-11-11 on
+    2x5060 Ti, that single buffer was the whole reason a prompt-logprobs
+    request OOM'd while plain requests served fine. Bundling the rows to
+    ``TOPK_MAX_ELEMENTS`` keeps the same work at 128 MiB.
+    """
+    if not vocab_size or vocab_size <= 0:
+        return max(1, max_rows)
+    return max(1, min(max_rows, TOPK_MAX_ELEMENTS // vocab_size))
+
+
 @dataclass
 class _TokenIdScores:
     token_ids: torch.Tensor  # [num_rows, num_ids], on device
@@ -36,10 +54,13 @@ class PromptLogprobsWorker:
         max_num_reqs: int,
         device: torch.device,
         logprobs_mode: LogprobsMode = "raw_logprobs",
+        vocab_size: int | None = None,
     ):
         self.max_num_reqs = max_num_reqs
         self.device = device
         self.logprobs_mode = logprobs_mode
+        # Rows per logits chunk; see prompt_logprob_chunk_rows().
+        self.chunk_rows = prompt_logprob_chunk_rows(vocab_size)
 
         self.uses_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=bool)
         self.num_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -106,8 +127,8 @@ class PromptLogprobsWorker:
             lo = max(start, chunk_start)
             hi = min(chunk_end, prompt_len - 1)
             base = int(input_batch.query_start_loc_np[i]) - chunk_start
-            for a in range(lo, hi, CHUNK_SIZE):
-                b = min(a + CHUNK_SIZE, hi)
+            for a in range(lo, hi, self.chunk_rows):
+                b = min(a + self.chunk_rows, hi)
                 logits = logits_fn(hidden_states[base + a : base + b])
                 ids = req.token_ids[a - start : b - start]
                 req.scores[a - start : b - start] = (
@@ -174,6 +195,7 @@ class PromptLogprobsWorker:
                 logits_fn,
                 max_num_prompt_logprobs,
                 self.logprobs_mode,
+                chunk_rows=self.chunk_rows,
             )
         )
 
@@ -293,6 +315,7 @@ def compute_prompt_logprobs_with_chunking(
     logits_fn: Callable[[torch.Tensor], torch.Tensor],
     num_prompt_logprobs: int,
     logprobs_mode: LogprobsMode = "raw_logprobs",
+    chunk_rows: int = CHUNK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Since materializing the full prompt logits can take too much memory,
     # we compute it in chunks.
@@ -302,8 +325,8 @@ def compute_prompt_logprobs_with_chunking(
     ranks: torch.Tensor | None = None
     logits_mode = logprobs_mode in ("raw_logits", "processed_logits")
     prompt_token_ids = prompt_token_ids.to(torch.int64)
-    for start_idx in range(0, num_tokens, CHUNK_SIZE):
-        end_idx = start_idx + CHUNK_SIZE
+    for start_idx in range(0, num_tokens, chunk_rows):
+        end_idx = start_idx + chunk_rows
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         requested_num = (
