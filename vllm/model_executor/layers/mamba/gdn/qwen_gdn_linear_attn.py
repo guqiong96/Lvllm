@@ -680,6 +680,24 @@ class ChunkGatedDeltaRule(CustomOp):
 
 
 @PluggableLayer.register("qwen_gated_delta_net_attention")
+def gdn_forward_for_step(
+    layer: "QwenGatedDeltaNetAttention",
+    hidden_states: torch.Tensor,
+    qkvz_input=None,
+) -> torch.Tensor:
+    """Run a GDN layer for the current forward's step type.
+
+    ``qkvz_input`` is the fused norm's pre-quantized activation for the whole
+    batch, so it cannot be handed to a super-chunk step (one blob, many slices):
+    that step goes through ``forward``, which walks the slices and lets
+    ``in_proj_qkvz`` re-quantize each slice's rows -- the same values, because a
+    quantized activation is the quantization of exactly those normed rows.
+    """
+    if layer.is_super_chunk_step():
+        return layer.forward(hidden_states)
+    return layer.forward_cuda(hidden_states, qkvz_input=qkvz_input)
+
+
 class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_state_shape(
         self,
@@ -1240,6 +1258,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         value = v_contig.view(1, seq_len, -1, self.head_v_dim)
 
         return query, key, value
+
+    def is_super_chunk_step(self) -> bool:
+        """True when this forward carries per-slice metadata for this layer.
+
+        A super-chunk step stores a list of per-slice metadata under the layer
+        key; a plain step stores one object. Callers that bypass ``forward``
+        (the fused-norm call site in the Qwen3.5 model does) must ask this
+        instead of re-deriving it.
+        """
+        raw = get_forward_context().attn_metadata
+        metas = raw.get(self.prefix) if isinstance(raw, dict) else None
+        return isinstance(metas, list)
 
     def forward(
         self,

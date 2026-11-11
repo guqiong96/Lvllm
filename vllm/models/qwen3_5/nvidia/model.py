@@ -58,6 +58,7 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
+    gdn_forward_for_step,
 )
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -419,8 +420,16 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             write_y=is_gdn,
         )
         if is_gdn:
-            hidden_states = self.linear_attn.forward_cuda(
-                hidden_states, qkvz_input=in_proj_input
+            # A super-chunk step hands this layer a list of per-slice metadata
+            # and the layer walks the batch itself; the fused qkvz input is one
+            # quantized blob for the whole batch and cannot be cut per slice
+            # here. gdn_forward_for_step owns that decision (and is the thing
+            # its offline gate tests). Measured 2026-11-11: calling
+            # forward_cuda() straight through raised a bare AssertionError at
+            # qwen_gdn_linear_attn.py:2442 on the first 32K (SUB_M) prefill of
+            # qwen3.6 on 2x5060 Ti.
+            hidden_states = gdn_forward_for_step(
+                self.linear_attn, hidden_states, qkvz_input=in_proj_input
             )
         else:
             hidden_states = self.self_attn(
