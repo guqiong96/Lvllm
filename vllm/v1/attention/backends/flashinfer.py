@@ -5,7 +5,7 @@
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -741,11 +741,82 @@ class FlashInferBackend(AttentionBackend):
     forward_includes_kv_cache_update: bool = False
 
 
+def check_paged_kv_bounds(
+    *,
+    num_blocks_np: Any,
+    num_actual_pages: int,
+    page_capacity: int,
+    block_table_pages: int,
+    num_reqs: int,
+    block_table_rows: int,
+) -> None:
+    """Refuse a page-index build whose kernel would read or write out of range.
+
+    ``_copy_page_indices_kernel`` launches ``num_reqs`` blocks, each copying
+    ``num_blocks_np[r]`` page ids out of ``block_table_tensor[r, :]`` into
+    ``paged_kv_indices``. Every one of those four numbers has to agree; when
+    they do not, the Triton kernel faults with a bare "illegal memory access"
+    and no hint about which one was wrong -- measured 2026-11-11 on qwen3.6
+    x2 5060Ti, per-slice build with fp8 KV.
+    """
+    if num_reqs > block_table_rows:
+        raise ValueError(
+            f"paged-kv build has {num_reqs} requests but a block table with "
+            f"{block_table_rows} rows"
+        )
+    if num_actual_pages > page_capacity:
+        raise ValueError(
+            f"paged-kv build needs {num_actual_pages} page slots but the "
+            f"buffer holds {page_capacity}"
+        )
+    needed = int(num_blocks_np[:num_reqs].max(initial=0))
+    if needed > block_table_pages:
+        raise ValueError(
+            f"paged-kv build needs {needed} pages per request but the block "
+            f"table has {block_table_pages} columns"
+        )
+
+
+def _record_prefill_plans(wrapper: Any) -> Any:
+    """Let a prefill wrapper remember the plan it was last given.
+
+    FlashInfer's prefill wrapper keeps the indptr of the *last* ``plan()`` it
+    saw and validates it against the rows of ``run()``. A super-chunk step
+    builds one metadata per slice before any of them runs, so planning at build
+    time left every slice running against the last slice's indptr: measured
+    2026-11-11 on qwen3.6 x2 5060Ti, a 7562-token prompt (slices 4096 + 3466)
+    died with "q.shape[0] (4096) does not match qo_indptr[-1] (3466)". Forward
+    re-applies this slice's plan right before its run, which is how sglang
+    pairs plan()/run() per batch. The bf16 TRTLLM path never relied on it (it
+    passes cum_seq_lens_q into the call).
+
+    The instance method is shadowed rather than wrapped in a proxy so every
+    isinstance() check on the wrapper keeps working.
+    """
+    plan = wrapper.plan
+
+    def plan_and_record(**kwargs: Any) -> None:
+        wrapper.plan_kwargs = kwargs
+        plan(**kwargs)
+
+    def reapply_plan() -> None:
+        plan(**wrapper.plan_kwargs)
+
+    wrapper.plan = plan_and_record
+    wrapper.reapply_plan = reapply_plan
+    return wrapper
+
+
 @dataclass
 class FIPrefill:
     """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
 
     wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
+    # The plan this slice was built with. Recorded per metadata, not per
+    # wrapper: every slice of a super-chunk step shares one wrapper instance,
+    # so "the wrapper's last plan" is the last slice's, and replaying it for an
+    # earlier slice reproduces the 4096-vs-3466 mismatch.
+    plan_kwargs: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1438,7 +1509,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         )
                     )
                 else:
-                    self._noncausal_prefill_wrapper = (
+                    self._noncausal_prefill_wrapper = _record_prefill_plans(
                         BatchPrefillWithPagedKVCacheWrapper(
                             self._get_workspace_buffer(),
                             get_flashinfer_layout_string(self.kv_cache_layout),
@@ -1475,10 +1546,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # NVFP4 KV cache requires the trtllm-gen backend inside
                     # the wrapper on SM100; SM8x, SM90 and SM12x read it with fa2.
                     backend = "trtllm-gen" if self.nvfp4_trtllm else "auto"
-                    self._prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
-                        self._get_workspace_buffer(),
-                        get_flashinfer_layout_string(self.kv_cache_layout),
-                        backend=backend,
+                    self._prefill_wrapper = _record_prefill_plans(
+                        BatchPrefillWithPagedKVCacheWrapper(
+                            self._get_workspace_buffer(),
+                            get_flashinfer_layout_string(self.kv_cache_layout),
+                            backend=backend,
+                        )
                     )
         assert self._prefill_wrapper is not None
         return self._prefill_wrapper
@@ -1557,7 +1630,15 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         paged_kv_indptr = self.paged_kv_indptr.copy_to_gpu(num_reqs + 1)
 
         # write self.paged_kv_indices inplace
-        num_actual_pages = self.paged_kv_indptr.np[num_reqs]
+        num_actual_pages = int(self.paged_kv_indptr.np[num_reqs])
+        check_paged_kv_bounds(
+            num_blocks_np=num_blocks_np,
+            num_actual_pages=num_actual_pages,
+            page_capacity=int(self.paged_kv_indices.shape[0]),
+            block_table_pages=int(block_table_tensor.shape[1]),
+            num_reqs=num_reqs,
+            block_table_rows=int(block_table_tensor.shape[0]),
+        )
         paged_kv_indices = self.paged_kv_indices[:num_actual_pages]
         _copy_page_indices_kernel[(num_reqs,)](
             paged_kv_indices,
@@ -1919,7 +2000,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         fixed_split_size=self.prefill_fixed_split_size,
                         disable_split_kv=self.disable_split_kv,
                     )
-                attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
+                attn_metadata.prefill = FIPrefill(
+                    wrapper=prefill_wrapper,
+                    plan_kwargs=getattr(prefill_wrapper, "plan_kwargs", None),
+                )
 
         ## DECODE PATHWAY
         if num_decodes > 0:
@@ -2401,6 +2485,12 @@ class FlashInferImpl(AttentionImpl):
             if not prefill_use_trtllm:
                 assert isinstance(attn_metadata.prefill, FIPrefill)
                 prefill_wrapper = attn_metadata.prefill.wrapper
+                _own_plan = attn_metadata.prefill.plan_kwargs
+                if _own_plan is not None:
+                    # One metadata per slice is built before any of them runs,
+                    # so the wrapper still holds the last slice's plan; apply
+                    # the one this slice was built with.
+                    prefill_wrapper.plan(**_own_plan)
                 assert prefill_wrapper is not None
                 if use_dcp:
                     if key is None or value is None:

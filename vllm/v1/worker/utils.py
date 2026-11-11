@@ -43,6 +43,28 @@ from vllm.v1.worker.block_table import get_block_table_width
 
 logger = init_logger(__name__)
 
+_SC_PLAN_DUMP_LEFT = 60
+
+
+def _sc_plan_dump(tag, num_tokens, bounds, mamba_bounds, spec, view):
+    global _SC_PLAN_DUMP_LEFT
+    if _SC_PLAN_DUMP_LEFT <= 0:
+        return
+    _SC_PLAN_DUMP_LEFT -= 1
+    bounds = list(bounds)
+    mamba_list = list(mamba_bounds)
+    logger.warning(
+        "[sc-plan] %s n=%d view=%s spec=%s attn=%d x%s mamba=%s",
+        tag,
+        num_tokens,
+        view,
+        type(spec).__name__,
+        len(bounds),
+        [hi - lo for lo, hi in bounds[:3]],
+        "same" if mamba_list is bounds else
+        (len(mamba_list), [hi - lo for lo, hi in mamba_list[:4]]),
+    )
+
 
 def raise_if_nan_logits(num_nans_in_logits: Mapping[str, int]) -> None:
     if not any(num_nans_in_logits.values()):
@@ -386,6 +408,15 @@ class AttentionGroup:
             else:
                 mamba_bounds = plan
 
+            _sc_plan_dump(
+                "group",
+                common_attn_metadata.num_actual_tokens,
+                list(mamba_bounds),
+                mamba_bounds,
+                self.kv_cache_spec,
+                has_builder_view(type(builder)),
+            )
+
             if has_builder_view(type(builder)):
                 # Views are the whole step: build the batch once and cut it.
                 parent = builder.build(
@@ -472,6 +503,15 @@ class AttentionGroup:
         assert self.kernel_block_table is not None
         blocks_per_kv_block = self.kv_cache_spec.block_size // self.kernel_block_size
         rows, cols = block_table.shape
+        capacity = self.kernel_block_table.shape[1]
+        if row_offset + rows > capacity:
+            raise ValueError(
+                f"kernel block-table row window [{row_offset}, "
+                f"{row_offset + rows}) exceeds the {capacity}-row buffer; "
+                f"this slice carries {rows} request(s) and the offsets are "
+                f"accumulated across {row_offset // max(rows, 1)} earlier "
+                f"slices, so the buffer must hold max_num_seqs x slices"
+            )
         out = self.kernel_block_table[
             ubatch_idx, row_offset : row_offset + rows, : cols * blocks_per_kv_block
         ]
