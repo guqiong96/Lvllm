@@ -24,6 +24,11 @@
 # Never add PYTORCH_CUDA_ALLOC_CONF=expandable_segments: its VMM handles cannot
 # be exported for the custom all-reduce graph buffers.
 
+#
+# PORT defaults to the reference port; override it only when another
+# instance holds that port, and record the deviation (the script itself stays
+# byte-identical to launch/sglang_serve_serve_dsv41_5060ti.sh otherwise).
+
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_dsv41_tp2_5060ti.log
 mkdir -p /tmp/opencode/serve_logs
@@ -60,7 +65,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 /home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Models/DeepSeek-V4.1-Flash-1017 \
   --served-model-name DeepSeek-V4.1-Flash-1017 \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port "${PORT:-8072}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \

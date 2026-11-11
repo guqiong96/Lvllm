@@ -14,6 +14,11 @@
 # LK_GPU_PREFILL_QUANT is the one precision knob (lsglang 1.7.5); it replaces
 # the retired LK_GPU_PREFILL_SM120_W4A4, which now aborts the boot.
 
+#
+# PORT defaults to the reference port; override it only when another
+# instance holds that port, and record the deviation (the script itself stays
+# byte-identical to launch/sglang_serve_serve_0731_dspark_5060ti.sh otherwise).
+
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_0731_dspark_tp2_5060ti.log
 mkdir -p /tmp/opencode/serve_logs
@@ -46,7 +51,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 /home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Downloads/DeepSeek-V4-Flash-0731 \
   --served-model-name DeepSeek-V4-Flash-0731 \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port "${PORT:-8072}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
