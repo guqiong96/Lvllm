@@ -78,9 +78,11 @@ from vllm.models.deepseek_v41.common.ops.query_quant import (
     mxfp8_scale_bytes,
     mxfp8_scale_offset,
 )
+from vllm.models.deepseek_v41.common.ops.stat_probe import stat_probe_once
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
+from vllm.utils.lk_moe_env import get_super_chunk_size
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
@@ -89,6 +91,19 @@ logger = init_logger(__name__)
 # Per-rank token slot from which the Engram DP exchange switches from peer
 # reads to all-to-all.
 ENGRAM_A2A_MIN_SLOT = 128
+
+
+def _staging_capacity(scheduler_max_num_batched_tokens: int) -> int:
+    """Token-axis width of the staging rows.
+
+    A super-chunk step hands the lookup the whole SUB_M batch at once, which is
+    the width the model runner sizes its token-axis buffers at (the "Forward
+    width" rule in v1/worker/gpu/model_runner.py: max(inner, SUB_M)). Sizing the
+    staging at max_num_batched_tokens -- the inner chunk -- made the first
+    prefill wider than the inner chunk die on the "engram staging buffer too
+    small" assert (measured 2026-11-11: inner 1024, SUB_M 8192).
+    """
+    return max(scheduler_max_num_batched_tokens, get_super_chunk_size())
 
 # Cache value for tokens that take no part in an n-gram (image spans).
 DEAD_ID = -1
@@ -1726,7 +1741,9 @@ class Engram(nn.Module):
             requires_grad=False,
         )
 
-        max_tokens = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+        max_tokens = _staging_capacity(
+            get_current_vllm_config().scheduler_config.max_num_batched_tokens
+        )
         self._init_staging(max_tokens, layout.head_dim)
 
     def _create_wkv(
@@ -1853,8 +1870,6 @@ class Engram(nn.Module):
         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
-        from .ops.stat_probe import stat_probe_once
-
         stat_probe_once(f"engram_qw[h{self.layer_hash_index}]", self.q_weight)
         stat_probe_once(f"engram_kw[h{self.layer_hash_index}]", self.k_weight)
         if self._batch is not None:

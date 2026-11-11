@@ -16,7 +16,6 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
@@ -436,6 +435,7 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
         block_size: int = 32,
         cpu_offload: bool = False,
         dp_shared_memory: bool = False,
+        use_thp: bool = False,
     ) -> None:
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
@@ -463,20 +463,25 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
         # keep their mmap alive through reference counting, so filling later
         # is safe; the page cache just gets dropped first.
         self._pending_host_fills: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
-        super().__init__(num_embeddings, dim, head_sizes, block_size)
-        if cpu_offload:
-            # Constant dummy values avoid randomizing huge CPU lookup tables.
-            set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
-            # The ue8m0 encoding of scale 1.0 is exponent byte 127.
-            set_weight_attrs(self.weight_scale_inv, {"dummy_weight_value": 127})
-            logger.info(
-                "Engram table offloaded to pinned host memory: %d rows x %d, "
-                "%.2f GiB %s",
-                self.part_num_embeddings,
-                dim,
-                self.part_num_embeddings * (dim + dim // block_size) / 1024**3,
-                "shared across DP replicas" if dp_shared_memory else "per rank",
-            )
+        # Forward the placement flags: the base assigns self.cpu_offload /
+        # dp_shared_memory / use_thp itself, so calling it without them reset
+        # what this constructor had just set, and the table below was allocated
+        # in HBM even though EngramConfig asked for the host table (~46 GiB per
+        # rank here, which is why a 16 GB card died in _allocate_weights while
+        # the "offloaded to pinned host memory" line still printed: it reads the
+        # local argument, not the attribute the base overwrote).
+        super().__init__(
+            num_embeddings,
+            dim,
+            head_sizes,
+            block_size,
+            cpu_offload=cpu_offload,
+            dp_shared_memory=dp_shared_memory,
+            use_thp=use_thp,
+        )
+        # Nothing else to do here: the base already tags the host tables with
+        # the constant dummy values and logs the offload, so repeating that
+        # here only trips set_weight_attrs' no-overwrite assert.
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:
@@ -664,9 +669,20 @@ def _gather_engram_rows(staged: torch.Tensor, num_tokens: int) -> torch.Tensor:
 
 
 class Engram(BaseEngram):
-    """NVIDIA Engram with asynchronous offload and node-local DP lookup."""
+    """NVIDIA Engram with the host-table lookup from ParallelEngramEmbedding.
 
-    _prefetch_stream: torch.cuda.Stream | None = None
+    The prefetch overrides that used to live here (``_init_staging``,
+    ``prepare_embeddings``, ``_start_prefetch``, ``_finish_prefetch``,
+    ``_ready_rows``) came from the 2026-09 vendored file, when the base did the
+    lookup inline. The base now owns an event-based, DP-aware prefetch protocol
+    (``_start_prefetch`` records ``_prefetch_done``, ``_ready_rows`` waits on
+    that event), and a subclass override has to match that contract: these ones
+    handed ``_finish_prefetch`` a *stream* where the base passes an *event*, so
+    the first host-table forward died with
+    ``'Event' object has no attribute 'record_event'`` (measured 2026-11-11).
+    They also multiplied the staging width by ``dp_size`` a second time, which
+    the base already does. Nothing here is NVIDIA-specific any further.
+    """
 
     def _create_embedding(
         self, layout: EngramLayout, layer_hash_index: int
@@ -679,41 +695,5 @@ class Engram(BaseEngram):
             tuple(size for order in layout.primes[layer_hash_index] for size in order),
             cpu_offload=engram_config.cpu_offload,
             dp_shared_memory=bool(engram_config.dp_shared_memory),
+            use_thp=engram_config.use_thp,
         )
-
-    def _init_staging(self, max_tokens: int, head_dim: int) -> None:
-        super()._init_staging(max_tokens * self.embed_tokens.dp_size, head_dim)
-        if self.embed_tokens.cpu_offload:
-            self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
-
-    def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
-        """Prefetch local shared rows or the DP group's gathered hash IDs."""
-        if self._prefetch_stream is None:
-            return super().prepare_embeddings(hash_ids)
-        rows = self.staged_rows[: hash_ids.shape[0]]
-        assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
-        self._start_prefetch(hash_ids, rows, self._prefetch_stream)
-
-    @eager_break_during_capture
-    def _start_prefetch(
-        self, hash_ids: torch.Tensor, rows: torch.Tensor, stream: torch.cuda.Stream
-    ) -> None:
-        # Eager boundaries let the lookup span piecewise graph segments.
-        stream.wait_stream(torch.cuda.current_stream())
-        # Keep temporary hash storage alive until lookup finishes reading it.
-        hash_ids.record_stream(stream)
-        with torch.cuda.stream(stream):
-            self.embed_tokens.lookup(hash_ids, rows, background=True)
-
-    @eager_break_during_capture
-    def _finish_prefetch(self, stream: torch.cuda.Stream) -> None:
-        torch.cuda.current_stream().wait_stream(stream)
-
-    def _ready_rows(self, num_tokens: int) -> torch.Tensor:
-        if self._prefetch_stream is not None:
-            self._finish_prefetch(self._prefetch_stream)
-        if self.embed_tokens.dp_size > 1:
-            slot = engram_gathered_num_tokens()
-            staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
-            return _gather_engram_rows(staged, num_tokens)
-        return super()._ready_rows(num_tokens)
