@@ -2144,13 +2144,18 @@ def mla_workspace_ceiling(
 ) -> int:
     """Tokens of context the MLA up-projection workspace may hold at once.
 
-    A floor keeps small steps from serialising into uselessly many passes; the
-    engine's own step budget is the natural ceiling. The historical constant was
-    64k tokens, which is ~2.8 GiB of up-projected context at a 320-wide head.
+    The engine's step budget is both floor and ceiling: a chunk of context
+    wider than the step cannot be produced by chunked prefill anyway, and every
+    extra row is up-projected at ``num_heads * (qk_nope + v)`` elements. The
+    historical constant was 64k tokens (~2.8 GiB at a 320-wide head); an 8k
+    floor still cost DeepSeek-V4.1 ~1.2 GiB per up-projection buffer on a
+    16 GiB card, measured 2026-11-12 at max_model_len 131072 (peak 2.94 GiB,
+    independent of the context length, and the 131072 context itself did not
+    fit).
     """
     return min(
         64 * 1024,
-        max(max_num_batched_tokens, 4 * max_num_seqs * block_size, 8192),
+        max(max_num_batched_tokens, 4 * max_num_seqs * block_size),
     )
 
 

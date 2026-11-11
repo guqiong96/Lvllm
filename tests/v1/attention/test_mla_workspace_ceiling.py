@@ -22,7 +22,7 @@ def test_the_ceiling_follows_the_step_budget():
     # A 1k-inner engine does not need 64k tokens of up-projected context.
     assert mla_workspace_ceiling(
         max_num_batched_tokens=1024, max_num_seqs=2, block_size=64
-    ) == 8192
+    ) == 1024
     # A wide-step engine keeps room for its whole step.
     assert mla_workspace_ceiling(
         max_num_batched_tokens=32768, max_num_seqs=2, block_size=16
@@ -37,8 +37,8 @@ def test_the_historical_64k_cap_is_still_the_ceiling():
     ) == 64 * 1024
 
 
-def test_a_floor_keeps_small_steps_from_serialising():
-    # Control for the first case: inner=1 must not ask for one-token passes.
+def test_block_alignment_keeps_a_tiny_step_from_one_token_passes():
+    # Control: a tiny step still gets whole pages, not one-token passes.
     assert mla_workspace_ceiling(
-        max_num_batched_tokens=1, max_num_seqs=1, block_size=16
-    ) == 8192
+        max_num_batched_tokens=1, max_num_seqs=2, block_size=64
+    ) == 512
