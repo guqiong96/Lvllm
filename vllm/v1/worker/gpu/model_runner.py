@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
@@ -201,6 +202,27 @@ logger = init_logger(__name__)
 
 
 from vllm.v1.worker.gpu.super_chunk_plan import SuperChunkBundle
+
+def _sc_slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int) -> dict:
+    """The ``[lo, hi)`` token view of a super-chunk step's model inputs."""
+    out = {}
+    for name, value in model_inputs.items():
+        if isinstance(value, torch.Tensor) and value.dim() > 0 and value.shape[0] == total:
+            out[name] = value[lo:hi]
+        else:
+            out[name] = value
+    return out
+
+
+def _sc_slice_attn_metadata(attn_metadata, index: int):
+    """The ``index``-th slice's per-layer metadata, or None for a plain step."""
+    if not isinstance(attn_metadata, dict):
+        return attn_metadata
+    out = {}
+    for layer, value in attn_metadata.items():
+        out[layer] = value[index] if isinstance(value, list) else value
+    return out
+
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -1695,14 +1717,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
         return input_batch
 
-    def _build_super_chunk_plan(self, input_batch: InputBatch, dummy_run: bool):
+    def _build_super_chunk_plan(
+        self, input_batch: InputBatch, dummy_run: bool, capture_dummy: bool = False
+    ):
         """Plan the token axis of this step, or None when it is one slice.
 
         The plan exists exactly when this is a real extend batch wider than
         `inner`; anything else is a plain step. It is not a capability probe:
         a batch that looks like a wide prefill but cannot be planned raises.
         """
-        if dummy_run or not input_batch.has_prefill:
+        # A profiling dummy run must exercise the same path serving does: it
+        # used to be skipped here, so the measured peak was one SUB_M-wide
+        # forward while runtime walks the plan's slices -- qwen38 on 2x5060Ti
+        # reserved 2.83 GiB of transient for a path it never runs. Only a run
+        # that will be captured is refused, because a FULL graph replays one
+        # shape and cannot walk slices.
+        if not input_batch.has_prefill:
+            return None
+        if dummy_run and capture_dummy:
             return None
         if self.super_chunk_inner <= 0:
             return None
@@ -2074,7 +2106,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # attention metadata so the per-slice narrowing sees it, and reused by
         # the forward context below.
         self._super_chunk_plan = self._build_super_chunk_plan(
-            input_batch, dummy_run
+            input_batch,
+            dummy_run,
+            capture_dummy=batch_desc.cg_mode == CUDAGraphMode.FULL,
         )
         if self._super_chunk_plan is not None and batch_desc.num_ubatches > 1:
             # Two-batch overlap splits the step along another axis and builds
@@ -2265,6 +2299,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     assert self.cudagraph_manager is not None
                     model_output = self.cudagraph_manager.run_pw_graph(
                         self.model, model_inputs
+                    )
+                elif (
+                    super_chunk_plan is not None
+                    and os.environ.get("LVLLM_SC_SLICE_FORWARD", "0") not in ("", "0")
+                ):
+                    # Walk the plan instead of one SUB_M-wide call: every
+                    # token-axis buffer a layer materializes then spans inner
+                    # rows, which is what the design promises and what keeps
+                    # the profile peak down (the reference runs the same way).
+                    total = input_batch.num_tokens_after_padding
+                    parts = []
+                    for i, (lo, hi) in enumerate(super_chunk_plan):
+                        with set_forward_context(
+                            _sc_slice_attn_metadata(attn_metadata, i),
+                            self.vllm_config,
+                            num_tokens=hi - lo,
+                            cudagraph_runtime_mode=batch_desc.cg_mode,
+                            batch_descriptor=BatchDescriptor(
+                                num_tokens=hi - lo,
+                                has_lora=self.lora_config is not None,
+                                num_active_loras=batch_desc.num_active_loras,
+                            ),
+                            slot_mapping=(
+                                None
+                                if slot_mappings_by_layer is None
+                                else {
+                                    k: (v[lo:hi] if isinstance(v, torch.Tensor) else v)
+                                    for k, v in slot_mappings_by_layer.items()
+                                }
+                            ),
+                            skip_compiled=skip_compiled,
+                        ):
+                            parts.append(
+                                self.model(
+                                    **_sc_slice_model_inputs(model_inputs, lo, hi, total)
+                                )
+                            )
+                    model_output = (
+                        parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
                     )
                 else:
                     # Eager (NONE): call the raw model directly.

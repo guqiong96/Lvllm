@@ -3335,6 +3335,32 @@ def get_kv_cache_configs(
             vllm_config, groups, min_num_blocks * _pool_bytes_per_block(groups)
         )
 
+    # Show what each group costs per token: a hybrid model's mamba group is
+    # allocated from the same block pool as the attention groups, so its share
+    # is invisible in "KV cache size: N tokens" but real in the budget.
+    first = kv_cache_configs[0]
+    for group in first.kv_cache_groups:
+        spec = group.kv_cache_spec
+        page_bytes = getattr(spec, "page_size_bytes", None)
+        block_tokens = getattr(spec, "block_size", None)
+        if page_bytes and block_tokens:
+            logger.info(
+                "KV group %s: %d layer(s), %d tokens/block, %s B/block "
+                "(%.2f KB per token)",
+                type(spec).__name__,
+                len(group.layer_names),
+                block_tokens,
+                page_bytes,
+                page_bytes / block_tokens / 1024,
+            )
+    logger.info(
+        "KV pool: %d blocks of %d tokens = %d tokens available",
+        first.num_blocks,
+        getattr(first.kv_cache_groups[0].kv_cache_spec, "block_size", 0),
+        first.num_blocks
+        * getattr(first.kv_cache_groups[0].kv_cache_spec, "block_size", 0),
+    )
+
     return kv_cache_configs
 
 

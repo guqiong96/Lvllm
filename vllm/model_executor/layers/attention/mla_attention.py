@@ -2139,6 +2139,21 @@ def plan_mla_context_chunks(
     return plans
 
 
+def mla_workspace_ceiling(
+    *, max_num_batched_tokens: int, max_num_seqs: int, block_size: int
+) -> int:
+    """Tokens of context the MLA up-projection workspace may hold at once.
+
+    A floor keeps small steps from serialising into uselessly many passes; the
+    engine's own step budget is the natural ceiling. The historical constant was
+    64k tokens, which is ~2.8 GiB of up-projected context at a 320-wide head.
+    """
+    return min(
+        64 * 1024,
+        max(max_num_batched_tokens, 4 * max_num_seqs * block_size, 8192),
+    )
+
+
 def align_mla_chunked_context_workspace_size(
     vllm_config: VllmConfig,
     workspace_size: int,
@@ -2459,21 +2474,24 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
 
+        # This is a *chunk* of context, not the whole context: the up-projection
+        # walks the context in pieces of this size, so a smaller piece costs
+        # iterations, not correctness. 64k tokens of up-projected context is
+        # ~2.8 GiB at a 320-wide MLA head, and that single allocation is what
+        # kept dsv4.1 from serving 262144 on a 16 GiB card (measured
+        # 2026-11-12: peak 4.47 GiB, available -0.84). Bound it by the engine's
+        # own step budget instead of a context-scaled constant.
         chunked_prefill_workspace_size = min(
             # Try for 8 full length request or at least 4 pages per-request
             max(
                 8 * model_config.max_model_len,
                 4 * scheduler_config.max_num_seqs * cache_config.block_size,
             ),
-            # For long-context models try not to over-allocate limiting
-            # kv-cache space, limiting it to 64k tokens,
-            # which would result in the workspace being:
-            #   2*(576)*(64*1024) = 144mb
-            # (assuming 576 MLA head dim, and fp16)
-            # which would result in up-projected context being
-            #   2*(192*128)*(64*1024) = 3gb
-            # (assuming 192 QK head dim, 128 heads, and fp16)
-            64 * 1024,
+            mla_workspace_ceiling(
+                max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+                max_num_seqs=scheduler_config.max_num_seqs,
+                block_size=cache_config.block_size,
+            ),
         )
 
         return align_mla_chunked_context_workspace_size(
