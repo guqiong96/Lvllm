@@ -2687,23 +2687,38 @@ def compile_factors() -> dict[str, object]:
 
     return factors
 
+# Every LK_* read below delegates to vllm.utils.lk_moe_env, the single registry
+# for the lk_moe surface (memory/shared/lk_env.md: one read site per stack).
+# Importing lazily keeps vllm.envs importable from anywhere -- the registry is
+# stdlib-only but lives under vllm.utils, which imports vllm.envs itself.
+def _lk_registry() -> Any:
+    from vllm.utils import lk_moe_env
+
+    return lk_moe_env
+
+
 def is_lk_moe_feature_enabled() -> bool:
-    return environment_variables["LVLLM_MOE_NUMA_ENABLED"]()
+    return _lk_registry().is_lk_moe_feature_enabled()
+
 
 def is_numa_interleave_enabled() -> bool:
-    return environment_variables["LVLLM_ENABLE_NUMA_INTERLEAVE"]()
- 
+    return _lk_registry().is_numa_interleave_enabled()
+
+
 def is_lk_moe_use_gpu_prefill() -> bool:
-    return environment_variables["LVLLM_GPU_PREFILL_MIN_BATCH_SIZE"]() > 0
+    return _lk_registry().is_lk_gpu_prefill_enabled()
+
 
 def disable_lk_moe_gpu_prefill() -> int:
-    origin_value = environment_variables["LVLLM_GPU_PREFILL_MIN_BATCH_SIZE"]()
-    environment_variables["LVLLM_GPU_PREFILL_MIN_BATCH_SIZE"] = lambda: 0
-    return origin_value
+    # One override store only: the registry owns the GPU-prefill batch gate, so
+    # a second lambda-level override here could be set while readers that go
+    # through the registry never saw it.
+    return _lk_registry().disable_lk_moe_gpu_prefill()
+
 
 def enable_lk_moe_gpu_prefill(value: int) -> int:
-    environment_variables["LVLLM_GPU_PREFILL_MIN_BATCH_SIZE"] = lambda: value
-    return value
+    return _lk_registry().enable_lk_moe_gpu_prefill(value)
+
 
 _is_in_profile_run = True
 
@@ -2715,12 +2730,11 @@ def set_profile_run(status: bool):
     _is_in_profile_run = status
     
 def get_gpu_prefill_min_batch_size() -> int:
-    return environment_variables["LVLLM_GPU_PREFILL_MIN_BATCH_SIZE"]() 
-
+    return _lk_registry().get_gpu_prefill_min_tokens()
  
 
 def get_gpu_prefetch_window() -> int:
-    return environment_variables["LVLLM_GPU_PREFETCH_WINDOW"]()
+    return _lk_registry().get_gpu_prefetch_window()
  
 
 def extract_layer_index(layer_name: str, num_attn_module: int = 1) -> int:

@@ -169,13 +169,19 @@ class LKMoEEnvs:
     LK_POOL_LAYERS = EnvStr(None)
 
     # GPU prefill tier.
-    LK_GPU_PREFILL_MIN_TOKENS = EnvInt(0)
+    # Default 1024 (sglang 1.7.5 parity): the tier is on out of the box and the
+    # value is the batch gate -- the smallest prompt where the GPU engine wins
+    # over the CPU path. The master switch still owns the on/off bit.
+    LK_GPU_PREFILL_MIN_TOKENS = EnvInt(1024)
     LK_GPU_PREFILL_ENGINE = EnvStr("cutlass")
     LK_GPU_PREFILL_SUB_M = EnvInt(0)
     LK_GPU_PREFILL_D_SLOTS = EnvInt(0)
     LK_GPU_PREFILL_WAVE_EXPERTS = EnvInt(-1)
-    # lsglang extension (SM120 family only): arm NVFP4 W4A4 activation
-    # quantization in the flashinfer GPU-prefill engine.
+    # The one prefill precision knob (sglang parity, lk_moe >= 2.8.5): resolved
+    # per layer against the (engine x mode) matrix below.
+    LK_GPU_PREFILL_QUANT = EnvStr("auto")
+    # RETIRED by LK_GPU_PREFILL_QUANT. Declared only so a script that still sets
+    # it fails at boot with a pointer instead of silently doing nothing.
     LK_GPU_PREFILL_SM120_W4A4 = EnvBool(False)
     LK_GPU_PREFETCH_WINDOW = EnvInt(1)
     LK_PP_DEBUG = EnvBool(False)
@@ -205,6 +211,151 @@ migrate_lk_env_vars()
 
 _gpu_prefill_min_tokens_override: int | None = None
 
+# --------------------------------------------------------------------------
+# Prefill precision: one knob (LK_GPU_PREFILL_QUANT), one validity table.
+# Mirrors sglang.srt.utils.lk_moe_env so the same script line means the same
+# thing in both stacks (memory/shared/lk_env.md: lsglang is the baseline).
+# --------------------------------------------------------------------------
+GPU_PREFILL_QUANT_MODES = ("auto", "w4a4", "w4a8", "w4a16", "w8a8")
+
+# THE validity table: (engine, requested mode) -> requirements.
+#
+#   frozenset()     always implementable by that engine
+#   {"sm120"}       SM120 family only
+#   {"nvfp4"}       NVFP4 weights only (MXFP4 needs a swizzled SF mirror)
+#
+# A pair that is absent from the table is NOT implemented: asking for it warns
+# and degrades to the safe mode (precision is a speed setting, the fallback is
+# still correct). Keeping it as a table is the point -- the engine x mode
+# decision was once spread over capability probes and ad-hoc sets.
+#
+# SM120 (5060 Ti / RTX PRO / B-series GeForce)
+#   engine \ mode   auto        w4a4            w4a8   w4a16   w8a8
+#   cutlass          -> w4a16    nvfp4 or mxfp4  -      yes     -
+#   triton           -> w4a16    -               -      yes     -
+#   flashinfer       -> w4a16    nvfp4           -      yes     -
+#
+# sm8x / SM90 and everything else
+#   cutlass          -> w4a16    -               -      yes     -
+#   triton           -> w4a16    -               -      yes     -
+#   flashinfer       - (SM12x-only kernels; its probe fails elsewhere)
+#
+# cutlass reads both 4-bit weight families since the native panel -> dense
+# repack for its 32-element scale blocks (lk_moe 2.8.5); flashinfer's
+# block-scaled kernel is NVFP4-only and stays gated here.
+#
+# "auto" deliberately does not pick w4a4 until _PREFILL_AUTO_PREFERS_W4A4 is
+# flipped: the explicit request is the opt-in, and there is no second knob.
+_PREFILL_QUANT_MATRIX = {
+    ("cutlass", "w4a16"): frozenset(),
+    ("cutlass", "w4a4"): frozenset({"sm120"}),
+    ("triton", "w4a16"): frozenset(),
+    ("flashinfer", "w4a16"): frozenset({"sm120"}),
+    ("flashinfer", "w4a4"): frozenset({"sm120", "nvfp4"}),
+}
+_PREFILL_AUTO_PREFERS_W4A4 = False
+_PREFILL_QUANT_WARNED: set[tuple] = set()
+_PREFILL_QUANT_LEGAL = {
+    "nvfp4": ("w4a4", "w4a8", "w4a16"),
+    "mxfp4": ("w4a4", "w4a8", "w4a16"),
+    "fp8": ("w8a8", "w8a16"),
+    # A bf16 checkpoint has no 8-bit weights to name: its only mode is the
+    # plain bf16 GEMM, so the safe mode says 16-bit weights, not w8a16.
+    "bf16": ("w16a16",),
+}
+_PREFILL_QUANT_FALLBACK = {
+    "nvfp4": "w4a16", "mxfp4": "w4a16", "fp8": "w8a16", "bf16": "w16a16",
+}
+
+
+def is_sm120_device() -> bool:
+    """SM120 family (5060 Ti / RTX PRO / B-series GeForce)."""
+    import torch
+
+    try:
+        return torch.cuda.get_device_capability()[0] == 12
+    except Exception:  # noqa: BLE001 - no CUDA (import/build-time probe)
+        return False
+
+
+def get_gpu_prefill_quant() -> str:
+    """The requested prefill precision: one knob, resolved per layer."""
+    if envs.LK_GPU_PREFILL_SM120_W4A4.get():
+        raise ValueError(
+            "LK_GPU_PREFILL_SM120_W4A4 is retired: set "
+            "LK_GPU_PREFILL_QUANT=w4a4 instead"
+        )
+    quant = (envs.LK_GPU_PREFILL_QUANT.get() or "auto").strip().lower()
+    if quant not in GPU_PREFILL_QUANT_MODES:
+        raise ValueError(
+            f"LK_GPU_PREFILL_QUANT={quant!r} is not one of "
+            f"{GPU_PREFILL_QUANT_MODES}"
+        )
+    return quant
+
+
+def engine_quant_supported(
+    engine: str, mode: str, weight_format: str, is_sm120: bool
+) -> bool:
+    """Table lookup: does `engine` implement `mode` for these weights here?"""
+    req = _PREFILL_QUANT_MATRIX.get((engine, mode))
+    if req is None:
+        return False
+    return all(
+        (need != "sm120" or is_sm120)
+        and (need != "nvfp4" or weight_format == "nvfp4")
+        for need in req
+    )
+
+
+def resolve_gpu_prefill_quant(
+    requested: str, engine: str, weight_format: str, is_sm120: bool
+) -> str:
+    """The mode this layer runs. Pure table + policy, no capability probing."""
+    fmt = (weight_format or "").lower()
+    if fmt not in _PREFILL_QUANT_LEGAL:
+        raise ValueError(f"unknown prefill weight format {weight_format!r}")
+    legal = _PREFILL_QUANT_LEGAL[fmt]
+
+    def usable(mode: str) -> bool:
+        if mode == "w4a4" and requested == "auto" and not _PREFILL_AUTO_PREFERS_W4A4:
+            return False
+        return engine_quant_supported(engine, mode, fmt, is_sm120)
+
+    if requested == "auto":
+        for mode in legal:
+            if usable(mode):
+                return mode
+        return _PREFILL_QUANT_FALLBACK[fmt]
+
+    if requested not in legal:
+        raise ValueError(
+            f"LK_GPU_PREFILL_QUANT={requested} is not valid for {fmt} weights "
+            f"(legal: {legal})"
+        )
+    if engine_quant_supported(engine, requested, fmt, is_sm120):
+        return requested
+    # An explicit request the engine lacks degrades to the SAFE mode for that
+    # weight format (w4a16), never sideways into another 4-bit experiment.
+    fallback = _PREFILL_QUANT_FALLBACK[fmt]
+    key = (requested, engine, fmt, fallback)
+    if key not in _PREFILL_QUANT_WARNED:
+        _PREFILL_QUANT_WARNED.add(key)
+        warnings.warn(
+            f"LK_GPU_PREFILL_QUANT={requested} is not implemented by the "
+            f"{engine} engine for {fmt} weights on this device -> prefill runs "
+            f"{fallback}; this is a speed mode, not a correctness setting",
+            stacklevel=3,
+        )
+    return fallback
+
+
+def resolve_layer_prefill_quant(weight_format: str, engine: str) -> str:
+    """Resolve the knob for one layer (device capability read here, once)."""
+    return resolve_gpu_prefill_quant(
+        get_gpu_prefill_quant(), engine, weight_format, is_sm120_device()
+    )
+
 
 @dataclasses.dataclass(frozen=True)
 class LKMoEConfig:
@@ -225,7 +376,7 @@ class LKMoEConfig:
     prefill_sub_m: int
     prefill_d_slots: int
     prefill_wave_experts: int
-    prefill_sm120_w4a4: bool
+    prefill_quant: str
     prefetch_window: int
     prefill_debug: bool
     pool_slots: int
@@ -289,8 +440,8 @@ def get_lk_moe_config() -> LKMoEConfig:
         prefill_engine=envs.LK_GPU_PREFILL_ENGINE.get(),
         prefill_sub_m=envs.LK_GPU_PREFILL_SUB_M.get(),
         prefill_d_slots=envs.LK_GPU_PREFILL_D_SLOTS.get(),
-        prefill_wave_experts=envs.LK_GPU_PREFILL_WAVE_EXPERTS.get(),
-        prefill_sm120_w4a4=envs.LK_GPU_PREFILL_SM120_W4A4.get(),
+        prefill_wave_experts=get_prefill_wave_experts(),
+        prefill_quant=get_gpu_prefill_quant(),
         prefetch_window=envs.LK_GPU_PREFETCH_WINDOW.get(),
         prefill_debug=envs.LK_PP_DEBUG.get(),
         pool_slots=envs.LK_POOL_SLOTS.get(),
@@ -417,7 +568,26 @@ def get_prefill_d_slots() -> int:
 
 
 def get_prefill_wave_experts() -> int:
-    return envs.LK_GPU_PREFILL_WAVE_EXPERTS.get()
+    # Tier wave width, ONE geometry for all three engines: <=0 (default)
+    # = every expert in one wave (wave = E); >0 = W experts per wave, a
+    # per-wave gemm loop only the cutlass engine has. The working set occupies
+    # 2*wave rows of the pool's row space (shared, zero extra VRAM).
+    #
+    # The knob is cutlass-only, so a positive width means nothing to the staging
+    # engines: they gemm the whole layer per stage. Normalise it here, once,
+    # instead of letting the tier refuse to start a valid staging deployment
+    # (sglang parity).
+    wave = envs.LK_GPU_PREFILL_WAVE_EXPERTS.get()
+    if wave > 0:
+        engine = envs.LK_GPU_PREFILL_ENGINE.get().strip().lower()
+        if engine not in ("triton", "flashinfer"):
+            return wave
+        warnings.warn(
+            f"LK_GPU_PREFILL_WAVE_EXPERTS={wave} is cutlass-only; ignoring "
+            f"it for engine={engine} (auto = one wave per layer)"
+        )
+        return -1
+    return wave
 
 
 def get_verify_resident() -> int:
@@ -465,19 +635,16 @@ def is_lk_pool_decode_enabled() -> bool:
     return config.pool_enabled
 
 
-def is_gpu_prefill_sm120_w4a4_enabled() -> bool:
-    """lsglang extension: arm NVFP4 W4A4 in the GPU-prefill tier.
+def resolve_gpu_prefill_quant_for_layer(weight_format: str) -> str:
+    """The prefill precision one layer runs, from the single knob.
 
-    Pure switch (default off) gated by device capability: SM120 family only.
-    The engine answers for itself via ``w4a4_support()``.
+    The retired ``LK_GPU_PREFILL_SM120_W4A4`` used to be a bare switch plus a
+    device check at the call site; the request/fallback policy now lives in the
+    validity table above, so callers only ever see a resolved mode.
     """
-    if not get_lk_moe_config().enabled:
-        return False
-    if not get_lk_moe_config().prefill_sm120_w4a4:
-        return False
-    import torch
-
-    return torch.cuda.get_device_capability()[0] == 12
+    return resolve_layer_prefill_quant(
+        weight_format, get_lk_moe_config().prefill_engine_choice
+    )
 
 
 def is_lk_pool_det_split_enabled() -> bool:
@@ -642,6 +809,7 @@ def fill_lk_moe_config(
     cfg: Any,
     layer_name: str | None = None,
     pool_member_layers: int = 0,
+    weight_format: str | None = None,
 ) -> Any:
     """Apply the centralized env snapshot to an ``lk_moe.MOEConfigV2``.
 
@@ -650,6 +818,12 @@ def fill_lk_moe_config(
     derived from ``pool_slots`` + ``pool_cache``/``gpu_prefill_engine`` rather
     than the retired ``pool``/``prefill_gpu``/``use_gpu_prefill`` booleans.
     Membership mirrors SGLang's ``_fill_lk_cfg``.
+
+    ``weight_format`` is the expert-weight format of this layer (``nvfp4`` /
+    ``mxfp4`` / ``fp8`` / ``bf16``, known at the call site because each one is a
+    weight-format path); it feeds the single ``LK_GPU_PREFILL_QUANT`` knob, and
+    the cfg only carries the resolved bit (lk_moe ``prefill_quant``: 0 = W4A16,
+    1 = W4A4).
     """
     config = get_lk_moe_config()
     if layer_name is not None:
@@ -685,4 +859,12 @@ def fill_lk_moe_config(
     cfg.super_batch_size = config.super_chunk_size
     cfg.prefill_dbg = config.prefill_debug
     cfg.route_probe = lk_route_probe_enabled()
+    if weight_format is not None:
+        # One knob, one table: the cfg only carries the resolved bit
+        # (lk_moe prefill_quant: 0 = W4A16, 1 = W4A4).
+        cfg.prefill_quant = (
+            1
+            if resolve_gpu_prefill_quant_for_layer(weight_format) == "w4a4"
+            else 0
+        )
     return cfg

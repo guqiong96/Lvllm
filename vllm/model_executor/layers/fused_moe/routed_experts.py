@@ -40,25 +40,30 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# lk_moe GPU-prefill diagnostics (same switch SGLang uses).
-_LK_PP_DEBUG = os.environ.get("LK_PP_DEBUG", "") not in ("", "0")
-
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.envs import is_lk_moe_feature_enabled, is_lk_moe_cpu_layer, is_lk_moe_gpu_resident_layer, is_lk_moe_gpu_prefill_layer, get_gpu_prefetch_window, get_gpu_prefill_min_batch_size, is_lk_moe_use_gpu_prefill, is_in_profile_run
 from vllm.utils.lk_moe_env import (
     fill_lk_moe_config,
     get_model_type_from_layer_name,
     get_gpu_prefill_engine,
+    get_lk_moe_config,
     get_super_chunk_size,
     get_verify_resident,
-    is_gpu_prefill_sm120_w4a4_enabled,
     is_lk_moe_gpu_resident_layer,
     is_lk_pool_decode_enabled,
     is_lk_pool_det_split_enabled,
     is_lk_pool_enabled,
     is_lk_pool_layer,
+    is_lk_prefill_debug,
     lk_pool_split_probe_enabled,
+    resolve_gpu_prefill_quant_for_layer,
 )
+
+# One [prefill] quant line per (requested, weights, resolved) triple.
+_PREFILL_QUANT_LOGGED: set[tuple] = set()
+# lk_moe GPU-prefill diagnostics (same switch SGLang uses), read through the
+# central registry so no LK_* name is parsed twice.
+_LK_PP_DEBUG = is_lk_prefill_debug()
 if is_lk_moe_feature_enabled():
     import  lk_moe  
     import triton
@@ -1805,8 +1810,12 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
+            self._lk_weight_format = "bf16"
         fill_lk_moe_config(
-            self.lk_moe_config, self.layer_name, self.pool_member_layers
+            self.lk_moe_config,
+            self.layer_name,
+            self.pool_member_layers,
+            weight_format=self._lk_weight_format,
         )
 
         # no global scale
@@ -1890,8 +1899,12 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._lk_weight_format = "fp8"
         fill_lk_moe_config(
-            self.lk_moe_config, self.layer_name, self.pool_member_layers
+            self.lk_moe_config,
+            self.layer_name,
+            self.pool_member_layers,
+            weight_format=self._lk_weight_format,
         )
 
         # no global scale
@@ -1944,8 +1957,12 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._lk_weight_format = "bf16"
         fill_lk_moe_config(
-            self.lk_moe_config, self.layer_name, self.pool_member_layers
+            self.lk_moe_config,
+            self.layer_name,
+            self.pool_member_layers,
+            weight_format=self._lk_weight_format,
         )
         
         # no scale
@@ -2020,8 +2037,12 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._lk_weight_format = "nvfp4"
         fill_lk_moe_config(
-            self.lk_moe_config, self.layer_name, self.pool_member_layers
+            self.lk_moe_config,
+            self.layer_name,
+            self.pool_member_layers,
+            weight_format=self._lk_weight_format,
         )
         
          
@@ -2093,8 +2114,12 @@ class RoutedExperts(PluggableLayer):
             self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
         if self.swiglu_limit is not None:
             self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._lk_weight_format = "mxfp4"
         fill_lk_moe_config(
-            self.lk_moe_config, self.layer_name, self.pool_member_layers
+            self.lk_moe_config,
+            self.layer_name,
+            self.pool_member_layers,
+            weight_format=self._lk_weight_format,
         )
 
         # no global scale
@@ -2456,21 +2481,68 @@ class RoutedExperts(PluggableLayer):
                 f"not initialized -- check cfg.gpu_prefill_engine)"
             )
         self._gpu_prefill_driver = drv
-        if is_gpu_prefill_sm120_w4a4_enabled():
-            self.lk_moe_arm_w4a4()
+        self._arm_prefill_quant(drv)
         logger.info(
             "[lk_moe] gpu-prefill driver %s armed for layer %s",
             engine,
             self.layer_name,
         )
 
+    def _arm_prefill_quant(self, drv) -> None:
+        """Resolve LK_GPU_PREFILL_QUANT for this layer and arm the engine.
+
+        The engine claims what it implements (``w4a4_support`` today); the
+        request/fallback policy is the validity table in
+        :mod:`vllm.utils.lk_moe_env`, shared with sglang. A mode the engine
+        lacks degrades to the safe mode with one warning -- precision is a
+        speed setting here, not a correctness setting.
+        """
+        weight_format = getattr(self, "_lk_weight_format", None)
+        if weight_format is None:
+            raise RuntimeError(
+                f"layer {self.layer_name}: no expert-weight format recorded -- "
+                f"every lk_moe layer path sets _lk_weight_format where it calls "
+                f"fill_lk_moe_config()"
+            )
+        requested = get_lk_moe_config().prefill_quant
+        mode = resolve_gpu_prefill_quant_for_layer(weight_format)
+        self._lk_prefill_quant_mode = mode
+        if mode == "w4a4":
+            self.lk_moe_arm_w4a4()
+        key = (requested, weight_format, mode)
+        if key not in _PREFILL_QUANT_LOGGED:
+            _PREFILL_QUANT_LOGGED.add(key)
+            logger.info(
+                "[prefill] quant=%s (requested %s, weights %s)",
+                mode,
+                requested,
+                weight_format,
+            )
+
     def lk_moe_arm_w4a4(self):
         """Hand this checkpoint's calibrated FP4 activation multipliers to the
-        engine driver (sglang parity). The env + SM120 gating lives in
-        ``is_gpu_prefill_sm120_w4a4_enabled``; the engine answers for itself
-        via ``w4a4_support()``."""
+        engine driver. Which formats carry what is a property of the checkpoint
+        (recorded in ``_lk_weight_format`` by the path that built this layer):
+
+        * ``nvfp4`` -- e4m3 scales at 16-element blocks -- carries
+          ``w13/w2_input_scale`` (the calibrated per-layer activation scales)
+          plus ``w13_weight_scale_2``, which is what the gate/up ratio below is
+          read from.
+        * ``mxfp4`` -- e8m0 scales at 32-element blocks -- carries no
+          input_scale: MXFP4 derives the activation scale per block, so the
+          engine discards the global multiplier for it (lk_moe
+          csrc/cuda/moe_v2_gpu_quant.cuh, "global_scale is ignored for MXFP4").
+          Nothing to arm, so nothing to read.
+
+        Reading the NVFP4 names unconditionally booted the first MXFP4 W4A4
+        attempt into ``AttributeError: 'w13_weight_scale_2'`` (sglang,
+        2026-11-10, DeepSeek-V4-Flash-0731). The engine answers for itself via
+        ``w4a4_support()`` either way.
+        """
         drv = getattr(self, "_gpu_prefill_driver", None)
         if drv is None or not drv.w4a4_support():
+            return
+        if self._lk_weight_format != "nvfp4":
             return
         one = torch.ones((), dtype=torch.float32)
         gs13 = getattr(self, "w13_weight_scale_2", None)
