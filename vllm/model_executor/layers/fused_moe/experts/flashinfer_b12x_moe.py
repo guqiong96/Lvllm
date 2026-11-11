@@ -285,7 +285,50 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         wrapper = self._wrapper
         assert wrapper is not None
 
-        wrapper_output = wrapper.run(
+        # ``max_num_tokens`` is the width the wrapper pre-slices its output and
+        # workspace at, i.e. the inner chunk. A super-chunk forward hands the MoE
+        # the whole SUB_M batch (scheduler admits SUB_M, see
+        # vllm/utils/lk_moe_env.get_super_chunk_size), which tripped the
+        # wrapper's guard: "num_tokens (32768) exceeds max_num_tokens (4096)",
+        # measured 2026-11-11 on qwen3.6 2x5060 Ti during the profile run.
+        # Run the wrapper once per inner-sized slice instead of widening it: the
+        # kernel is a per-row function -- routing is already computed and the FP4
+        # scales are static tensors, nothing is reduced across tokens -- so
+        # cutting rows cannot change a value, while SUB_M-wide buffers per MoE
+        # layer are memory this card does not have.
+        cap = self.max_num_tokens
+        num_tokens = hidden_states.size(0)
+        if cap <= 0 or num_tokens <= cap:
+            output.copy_(
+                self._run_wrapper(
+                    wrapper, hidden_states, w1, w2, topk_ids, topk_weights
+                )
+            )
+            return
+
+        for lo in range(0, num_tokens, cap):
+            hi = min(lo + cap, num_tokens)
+            output[lo:hi].copy_(
+                self._run_wrapper(
+                    wrapper,
+                    hidden_states[lo:hi],
+                    w1,
+                    w2,
+                    topk_ids[lo:hi],
+                    topk_weights[lo:hi],
+                )
+            )
+
+    def _run_wrapper(
+        self,
+        wrapper: Any,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        return wrapper.run(
             x=hidden_states,
             w1_weight=w1,
             w1_weight_sf=self.w1_sf_mma,
@@ -297,4 +340,3 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
             token_selected_experts=topk_ids.to(torch.int32),
             token_final_scales=topk_weights,
         )
-        output.copy_(wrapper_output)
