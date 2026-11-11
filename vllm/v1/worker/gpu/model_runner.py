@@ -203,27 +203,6 @@ logger = init_logger(__name__)
 
 from vllm.v1.worker.gpu.super_chunk_plan import SuperChunkBundle
 
-def _sc_slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int) -> dict:
-    """The ``[lo, hi)`` token view of a super-chunk step's model inputs."""
-    out = {}
-    for name, value in model_inputs.items():
-        if isinstance(value, torch.Tensor) and value.dim() > 0 and value.shape[0] == total:
-            out[name] = value[lo:hi]
-        else:
-            out[name] = value
-    return out
-
-
-def _sc_slice_attn_metadata(attn_metadata, index: int):
-    """The ``index``-th slice's per-layer metadata, or None for a plain step."""
-    if not isinstance(attn_metadata, dict):
-        return attn_metadata
-    out = {}
-    for layer, value in attn_metadata.items():
-        out[layer] = value[index] if isinstance(value, list) else value
-    return out
-
-
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
