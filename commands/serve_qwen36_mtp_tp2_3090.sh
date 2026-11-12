@@ -22,13 +22,15 @@ else
     exec >> "$LOG" 2>&1
 fi
 
+CUDA_DEVICE_ORDER=PCI_BUS_ID \
+CUDA_VISIBLE_DEVICES=GPU-4701d9c6-8f03-9546-5a4d-deba1de12d52,GPU-09d9860e-6f64-fca8-c635-ad1b2b30cfb7 \
 LK_MOE_HYBRID_ENABLED=1 \
 LK_THREADS=48 \
 OMP_NUM_THREADS=1 \
 LK_THREAD_BINDING=NUMA_NODE \
-LK_GPU_PREFETCH_WINDOW=1 \
 LK_GPU_PREFILL_MIN_TOKENS=1024 \
 LK_GPU_PREFILL_ENGINE=cutlass \
+LK_GPU_PREFILL_WAVE_EXPERTS=128 \
 LK_GPU_PREFILL_SUB_M=32768 \
 LK_GPU_PREFILL_D_SLOTS=16384 \
 LK_NUMA_INTERLEAVE=1 \
@@ -41,7 +43,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 /home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Models/Qwen3.6-35B-A3B-NVFP4 \
   --served-model-name Qwen3.6-35B-A3B-NVFP4 \
   --host 0.0.0.0 \
-  --port 8070 \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
