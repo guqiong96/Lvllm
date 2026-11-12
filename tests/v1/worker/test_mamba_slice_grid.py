@@ -75,3 +75,27 @@ def test_a_spec_without_the_attribute_behaves_like_no_checkpoints(blocks):
     if blocks is not None:
         spec.num_prefill_checkpoint_blocks = blocks
     assert mamba_slice_bounds(plan, _cm(3200), spec) is plan
+
+
+def test_a_profile_run_has_no_plan():
+    """attn_metadata is None while the KV cache is being sized; asking it for a
+    plan is how GLM-5.3's boot died (2026-11-13)."""
+    from vllm.v1.worker.gpu.super_chunk_plan import slice_count_of
+
+    assert slice_count_of(None, "layer") is None
+    # A plain batch: one metadata per layer, not a list.
+    assert slice_count_of({"layer": object()}, "layer") is None
+    # A super-chunk step: one metadata per slice.
+    assert slice_count_of({"layer": [object()] * 7}, "layer") == 7
+    # Absent layer is a plain step too.
+    assert slice_count_of({"other": [object()] * 2}, "layer") is None
+
+
+def test_slice_count_is_not_a_no_op():
+    """Control: the two shapes must be distinguishable, otherwise a helper that
+    always returned None would pass the profile-run case above."""
+    from vllm.v1.worker.gpu.super_chunk_plan import slice_count_of
+
+    assert slice_count_of({"layer": [object()] * 3}, "layer") != slice_count_of(
+        {"layer": object()}, "layer"
+    )

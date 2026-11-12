@@ -343,3 +343,21 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
         _num_computed_tokens_cache=None,
         _token_to_req_indices_cache=None,
     )
+
+
+def slice_count_of(attn_metadata, layer_name) -> int | None:
+    """How many slices this layer's metadata carries, or None for a plain step.
+
+    Two shapes reach a layer: a plain batch (one metadata per layer) and a
+    super-chunk step (a list per layer). A **profile run** has no batch at all --
+    `attn_metadata` is None while the KV cache is being sized -- and asking it
+    for a plan is how GLM-5.3's boot died with "'NoneType' object has no
+    attribute 'get'" (2026-11-13, mla.py:189). Every caller that wants to walk
+    slices goes through here instead of touching the dict itself.
+    """
+    if not isinstance(attn_metadata, dict):
+        return None
+    own = attn_metadata.get(layer_name)
+    if not isinstance(own, list):
+        return None
+    return len(own)

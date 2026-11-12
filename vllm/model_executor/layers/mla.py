@@ -186,9 +186,13 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         # reading the last slice's rows. Recursing under the sliced context
         # makes the count check below see a plain step.
         ctx = get_forward_context()
-        own = ctx.attn_metadata.get(self.mla_attn.layer_name)
-        count = len(own) if isinstance(own, list) else None
+        # A profile run has no batch (attn_metadata is None); slice_count_of
+        # answers "plain step" for that, which is what the warm-up needs.
+        from vllm.v1.worker.gpu.super_chunk_plan import slice_count_of
+
+        count = slice_count_of(ctx.attn_metadata, self.mla_attn.layer_name)
         if count is not None:
+            own = ctx.attn_metadata[self.mla_attn.layer_name]
             out = hidden_states.new_empty(hidden_states.shape)
             offset = 0
             for index in range(count):

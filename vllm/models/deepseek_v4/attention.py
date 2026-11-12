@@ -753,6 +753,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 slice_token_count,
             )
 
+            # forward_mqa writes into the padded out buffer, so q has to carry
+            # the padded head width here too: the non-sliced paths pad through
+            # _pad_q_heads, and this branch used to hand over the raw width
+            # (TP2: 32 local heads against a 64-head buffer -> the same
+            # "output buffer shape must match q shape" assertion).
+            q = self._pad_q_heads(q)
             ctx = get_forward_context()
             offset = 0
             for index, _slice in enumerate(own):
