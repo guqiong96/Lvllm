@@ -590,20 +590,29 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
             # now for the page-locked table, in place of the lazy placeholder
             # handed back at construction, so CUDA's UVA helper never has to
             # make a private pinned copy of it.
-            self.weight.data = torch.empty(
-                self.part_num_embeddings,
-                self.dim,
-                dtype=torch.float8_e4m3fn,
-                device="cpu",
-                pin_memory=True,
-            )
-            self.weight_scale_inv.data = torch.empty(
-                self.part_num_embeddings,
-                self.dim // self.block_size,
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            )
+            # Page-locked host memory takes the *calling thread's* memory
+            # policy, and lk_moe's worker threads bind to one node: a 189 GiB
+            # table built from such a thread was OOM-killed on a box with 549 GB
+            # free (2026-11-12, "constraint=CONSTRAINT_MEMORY_POLICY,
+            # nodemask=2"). Spread it over every node, which is what
+            # LK_NUMA_INTERLEAVE=1 asks for anyway.
+            from vllm.utils.numa_utils import interleaved_host_policy
+
+            with interleaved_host_policy():
+                self.weight.data = torch.empty(
+                    self.part_num_embeddings,
+                    self.dim,
+                    dtype=torch.float8_e4m3fn,
+                    device="cpu",
+                    pin_memory=True,
+                )
+                self.weight_scale_inv.data = torch.empty(
+                    self.part_num_embeddings,
+                    self.dim // self.block_size,
+                    dtype=torch.uint8,
+                    device="cpu",
+                    pin_memory=True,
+                )
             self._host_table_deferred = False
             self._views = None
             self._view_src = None

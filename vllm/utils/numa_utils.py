@@ -695,3 +695,86 @@ def _mp_set_executable(executable: str, debug_str: str):
             f"expected {executable}, got {multiprocessing.spawn.get_executable()}"
         )
         multiprocessing.spawn.set_executable(old_executable)
+
+
+# ---------------------------------------------------------------------------
+# Memory policy for large host allocations
+# ---------------------------------------------------------------------------
+# lk_moe's worker threads bind themselves to a single node (MPOL_BIND) so their
+# expert reads stay local, and a new thread inherits its creator's policy. A
+# large host buffer allocated from such a thread therefore lands on that one
+# node: measured 2026-11-12, DeepSeek-V4.1's 189 GiB page-locked Engram table was
+# OOM-killed with "oom-kill: constraint=CONSTRAINT_MEMORY_POLICY, nodemask=2"
+# while the box still had 549 GB free. Spreading the pages over every node is
+# what the recipe already asks for (LK_NUMA_INTERLEAVE=1 -> numactl
+# --interleave=all); the thread-local binding just wins for these allocations.
+
+
+class _Bitmask(ctypes.Structure):
+    """libnuma's ``struct bitmask`` (maskp + size), as libnuma.h declares it."""
+
+    _fields_ = [
+        ("maskp", ctypes.POINTER(ctypes.c_ulong)),
+        ("size", ctypes.c_ulong),
+    ]
+
+
+def _libnuma():  # noqa: ANN202 - ctypes handle
+    """The process's libnuma, with the prototypes used below, or None."""
+    if os.name != "posix":
+        return None
+    import ctypes.util
+
+    name = ctypes.util.find_library("numa")
+    if not name:
+        return None
+    try:
+        lib = ctypes.CDLL(name)
+        lib.numa_allocate_nodemask.restype = ctypes.POINTER(_Bitmask)
+        lib.numa_bitmask_setall.argtypes = [ctypes.POINTER(_Bitmask)]
+        lib.numa_set_interleave_mask.argtypes = [ctypes.POINTER(_Bitmask)]
+        lib.numa_set_localalloc.argtypes = []
+        # libnuma renamed the free call; bind whichever this build exports.
+        lib.numa_free_nodemask = getattr(
+            lib, "numa_bitmask_free", None
+        ) or getattr(lib, "numa_free_nodemask", None)
+        if lib.numa_free_nodemask is not None:
+            lib.numa_free_nodemask.argtypes = [ctypes.POINTER(_Bitmask)]
+        return lib
+    except (OSError, AttributeError):
+        return None
+
+
+@contextmanager
+def interleaved_host_policy():
+    """Allocate inside this block with pages spread over every NUMA node.
+
+    Uses libnuma's own switch (``numa_set_interleave_mask``) rather than raw
+    ``set_mempolicy``: the raw call takes the bitmask *array*, not the struct,
+    and passing the struct segfaults (it did, on the first attempt). No-op when
+    libnuma is missing, so a caller always gets its buffer. The thread's previous
+    policy is not readable, so this restores libnuma's local allocation -- the
+    default a thread that never bound itself would have had.
+    """
+    lib = _libnuma()
+    if lib is None:
+        yield False
+        return
+    mask = lib.numa_allocate_nodemask()
+    if not mask:
+        yield False
+        return
+    try:
+        lib.numa_bitmask_setall(mask)
+        lib.numa_set_interleave_mask(mask)
+    except Exception:  # noqa: BLE001 - a placement hint must never fail a load
+        lib.numa_free_nodemask(mask)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            lib.numa_set_localalloc()
+        finally:
+            lib.numa_free_nodemask(mask)
