@@ -8,9 +8,9 @@
 #   --max-num-batched-tokens  <- --chunked-prefill-size
 #   --gpu-memory-utilization  <- --mem-fraction-static
 #   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-# --max-model-len -1 asks vLLM to fit the context to the KV cache it can
-# allocate (the same limit SGLang's pool capacity imposes); SGLang has no
-# flag for it because it never declares a context longer than the pool.
+# --max-model-len is the reference's --max-total-tokens: vLLM's auto-fit (-1)
+# asks for the model's native max, which does not fit at this mem fraction
+# (2026-11-12: DeepSeek-V4-Flash 0731 and DeepSeek-V4.1 both refused to start).
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_mtp_tp2_3090.log
@@ -51,7 +51,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len -1 \
+  --max-model-len 524288 \
   --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
