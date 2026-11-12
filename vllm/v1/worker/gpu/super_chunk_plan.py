@@ -72,6 +72,10 @@ class SuperChunkPlan:
     def __iter__(self):
         return iter(self.bounds)
 
+    def __getitem__(self, item):
+        """Slices and indices work like the bounds tuple they mirror."""
+        return self.bounds[item]
+
     def __len__(self) -> int:
         return len(self.bounds)
 
@@ -166,6 +170,37 @@ def plan_from_num_scheduled_tokens(
     bounds = compute_token_bounds(num_tokens, inner, num_scheduled_tokens, cut_align)
 
     return SuperChunkPlan(inner=inner, num_tokens=num_tokens, bounds=bounds)
+
+
+def mamba_slice_bounds(plan, common_attn_metadata, kv_cache_spec):
+    """Token bounds for one Mamba group's slices.
+
+    A Mamba group rows on its own grid only because of the prefill-checkpoint
+    rule: the state an internal checkpoint exports must sit on a block boundary
+    that is at least one block in from the step start and strictly inside the
+    chunk, which a 1024-token window over a 1600-token block never satisfies.
+    Whole blocks, two per slice, is the smallest grid that does.
+
+    That rule only applies when the spec can export checkpoints at all. When it
+    cannot (`num_prefill_checkpoint_blocks == 0`, e.g. every Triton/FLA GDN
+    prefill -- `_checkpoint_alignment` is set only for the flashinfer backend),
+    slicing on the 2-block grid buys nothing and breaks the chain: the next
+    slice arrives with `init=True` and resumes from a state nothing wrote.
+    Measured 2026-11-12 on Qwen3.8 / 2x3090: the second 3200-row slice came out
+    all-NaN while the first was clean, and every prompt over one slice failed
+    (bugs/2026-11-12_superchunk-last-slice-nan-logits.md).
+
+    So: block grid when checkpoints can be exported, the common plan otherwise.
+    """
+    blocks = getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) or 0
+    if blocks <= 0:
+        return plan
+    lengths = common_attn_metadata.query_start_loc_cpu.diff().tolist()
+    return compute_token_bounds(
+        common_attn_metadata.num_actual_tokens,
+        2 * kv_cache_spec.block_size,
+        lengths,
+    )
 
 
 def _narrow_dcp_seq_lens(cm, per_token):

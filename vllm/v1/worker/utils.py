@@ -389,21 +389,13 @@ class AttentionGroup:
 
             builder = self.get_metadata_builder(ubatch_idx)
             if isinstance(self.kv_cache_spec, MambaSpec):
-                # Mamba prefill checkpoints are defined per step: the state is
-                # exported at a block boundary that lies at least one block in
-                # from the step start and strictly inside the chunk. Sliding a
-                # 1024-token window over a 1600-token block never satisfies
-                # that, so this group slices on its own grid: whole blocks,
-                # two per slice (W > block is what makes the checkpoint valid).
-                from vllm.v1.worker.gpu.super_chunk_plan import (
-                    compute_token_bounds,
-                )
+                # Block grid only when this spec can export prefill checkpoints;
+                # otherwise the 2-block slicing would have the next slice resume
+                # from a state nothing wrote (all-NaN slice, 2026-11-12).
+                from vllm.v1.worker.gpu.super_chunk_plan import mamba_slice_bounds
 
-                lengths = common_attn_metadata.query_start_loc_cpu.diff().tolist()
-                mamba_bounds = compute_token_bounds(
-                    common_attn_metadata.num_actual_tokens,
-                    2 * self.kv_cache_spec.block_size,
-                    lengths,
+                mamba_bounds = mamba_slice_bounds(
+                    plan, common_attn_metadata, self.kv_cache_spec
                 )
             else:
                 mamba_bounds = plan
