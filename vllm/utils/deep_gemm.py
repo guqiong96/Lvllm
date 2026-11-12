@@ -8,6 +8,7 @@ Users of vLLM should always import **only** these wrappers.
 import contextlib
 import functools
 import importlib
+import inspect
 import os
 import shutil
 from collections.abc import Callable
@@ -255,6 +256,47 @@ _get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor_impl: (
 
 
 @functools.cache
+def _takes_keyword(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts ``name`` as a keyword, or takes arbitrary ones."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        # Builtins and C callables expose no signature; assume current.
+        return True
+    param = params.get(name)
+    if param is None:
+        return any(p.kind is p.VAR_KEYWORD for p in params.values())
+    return param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+
+
+def _adapt_logits_dtype_support(fn):
+    """Keep ``logits_dtype`` working on an older DeepGEMM.
+
+    The MQA-logits kernels gained a ``logits_dtype`` argument after the
+    DeepGEMM this checkout uses was built: its ``fp8_fp4_(paged_)mqa_logits``
+    have one output dtype and reject the keyword. Measured 2026-11-12 on
+    DeepSeek-V4-Flash 0731, whose first prefill died with
+    "'fp8_fp4_paged_mqa_logits() got an unexpected keyword argument
+    'logits_dtype'". Dropping the keyword and casting the result is
+    equivalent: the top-k selector only reads the score bits.
+
+    The shim that forwards to those kernels lives under
+    ``vllm/third_party/deep_gemm/``, which ``.gitignore`` excludes, so the
+    adaptation has to live here to be part of the tree.
+    """
+    if fn is None or _takes_keyword(fn, "logits_dtype"):
+        return fn
+
+    def adapted(*args, logits_dtype=None, **kwargs):
+        out = fn(*args, **kwargs)
+        if logits_dtype is None or out.dtype == logits_dtype:
+            return out
+        return out.to(logits_dtype)
+
+    adapted.__name__ = getattr(fn, "__name__", "mqa_logits")
+    return adapted
+
+
 def _import_deep_gemm():
     """Import the deep_gemm module.
 
@@ -375,9 +417,14 @@ def _lazy_init() -> None:
     ) or getattr(_dg, "fp8_m_grouped_gemm_nt_masked", None)
     _grouped_fp4_impl = getattr(_dg, "m_grouped_fp8_fp4_gemm_nt_contiguous", None)
     # DeepGEMM exposes fp8_fp4_*_mqa_logits as the canonical symbols that
-    # handle both the FP8 and FP4 Q/K paths via a tuple-typed `q`.
-    _fp8_fp4_mqa_logits_impl = getattr(_dg, "fp8_fp4_mqa_logits", None)
-    _fp8_fp4_paged_mqa_logits_impl = getattr(_dg, "fp8_fp4_paged_mqa_logits", None)
+    # handle both the FP8 and FP4 Q/K paths via a tuple-typed `q`. Kernels
+    # installed before `logits_dtype` existed are adapted, see the helper.
+    _fp8_fp4_mqa_logits_impl = _adapt_logits_dtype_support(
+        getattr(_dg, "fp8_fp4_mqa_logits", None)
+    )
+    _fp8_fp4_paged_mqa_logits_impl = _adapt_logits_dtype_support(
+        getattr(_dg, "fp8_fp4_paged_mqa_logits", None)
+    )
     _get_paged_mqa_logits_metadata_impl = getattr(
         _dg, "get_paged_mqa_logits_metadata", None
     )
