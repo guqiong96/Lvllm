@@ -280,7 +280,7 @@ def super_chunk_slice_width(attn_metadata, index: int) -> int:
         raise ValueError("super-chunk slice width asked of a non-dict metadata")
     for value in attn_metadata.values():
         if isinstance(value, list):
-            return value[index].num_actual_tokens
+            return slice_token_count(value[index])
     raise ValueError("super-chunk slice width asked of a plain step")
 
 
@@ -298,6 +298,36 @@ def super_chunk_slice_count(attn_metadata) -> int | None:
         if isinstance(value, list):
             return len(value)
     return None
+
+
+def slice_token_count(metadata: Any) -> int:
+    """Rows one slice's metadata covers.
+
+    Metadata types do not agree on the attribute: the attention ones carry
+    ``num_actual_tokens``, DeepSeek-SWA counts by phase, and the indexer keeps
+    the offsets. The slice machinery has to read all of them -- measured
+    2026-11-12 on DeepSeek-V4-Flash 0731, which surfaced one type at a time
+    ("'DeepseekSparseSWAMetadata' ... no attribute 'num_actual_tokens'", then
+    the V32 indexer's).
+    """
+    count = getattr(metadata, "num_actual_tokens", None)
+    if count is not None:
+        return int(count)
+    starts = getattr(metadata, "query_start_loc", None)
+    if starts is not None:
+        return int(starts[-1])
+    slots = getattr(metadata, "slot_mapping", None)
+    if slots is not None:
+        return int(slots.shape[0])
+    decodes = getattr(metadata, "num_decode_tokens", None)
+    prefills = getattr(metadata, "num_prefill_tokens", None)
+    if decodes is not None and prefills is not None:
+        return int(decodes) + int(prefills)
+    raise AttributeError(
+        f"{type(metadata).__name__} does not report how many rows it covers; "
+        "add num_actual_tokens (or one of query_start_loc / slot_mapping / "
+        "num_decode_tokens+num_prefill_tokens)"
+    )
 
 
 def slice_forward_context(
@@ -327,7 +357,7 @@ def slice_forward_context(
         value = metadata.get(name)
         if not isinstance(value, list):
             continue
-        current = [m.num_actual_tokens for m in value]
+        current = [slice_token_count(m) for m in value]
         if pattern is None:
             pattern = current
         elif current != pattern:
@@ -343,7 +373,7 @@ def slice_forward_context(
         name
         for name, value in metadata.items()
         if isinstance(value, list)
-        and [m.num_actual_tokens for m in value] == pattern
+        and [slice_token_count(m) for m in value] == pattern
     ]
     sliced = dict(metadata)
     for name in selected:
@@ -380,7 +410,7 @@ def super_chunk_slice_width(attn_metadata, index: int) -> int:
         raise ValueError("super-chunk slice width asked of a non-dict metadata")
     for value in attn_metadata.values():
         if isinstance(value, list):
-            return value[index].num_actual_tokens
+            return slice_token_count(value[index])
     raise ValueError("super-chunk slice width asked of a plain step")
 
 
@@ -400,6 +430,7 @@ def super_chunk_slice_count(attn_metadata) -> int | None:
     return None
 
 
+@contextmanager
 def override_forward_context(forward_context: ForwardContext | None):
     """A context manager that overrides the current forward context.
     This is used to override the forward context for a specific

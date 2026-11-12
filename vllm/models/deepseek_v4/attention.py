@@ -740,6 +740,48 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         positions: torch.Tensor,
         out: "torch.Tensor | QuantizedActivation",
     ) -> None:
+        raw = get_forward_context().attn_metadata
+        own = raw.get(self.swa_cache_layer.prefix) if isinstance(raw, dict) else None
+        if isinstance(own, list):
+            # Super-chunk step: the SWA metadata is one entry per slice, and
+            # this stage is per row (indexer, MQA and the KV insert), so walk
+            # the slices with their own metadata instead of reading attributes
+            # off the list. Measured 2026-11-12 on DeepSeek-V4-Flash 0731.
+            from vllm.forward_context import (
+                override_forward_context,
+                slice_forward_context,
+                slice_token_count,
+            )
+
+            ctx = get_forward_context()
+            offset = 0
+            for index, _slice in enumerate(own):
+                lo, hi = offset, offset + slice_token_count(_slice)
+                q_quant = None
+                if self.indexer is not None and index_q is not None:
+                    vals = index_q[lo:hi]
+                    if index_q_scale is not None:
+                        q_quant = (vals, index_q_scale[lo:hi])
+                    else:
+                        q_quant = vals
+                with override_forward_context(
+                    slice_forward_context(
+                        ctx, index, [self.swa_cache_layer.prefix]
+                    )
+                ):
+                    if q_quant is not None:
+                        self.indexer.indexer_op(
+                            hidden_states[lo:hi],
+                            q_quant,
+                            None,
+                            index_weights[lo:hi],
+                        )
+                    self.forward_mqa(
+                        q[lo:hi], kv[lo:hi], positions[lo:hi], out[lo:hi]
+                    )
+                offset = hi
+            return
+
         if self.indexer is not None and index_q is not None:
             assert index_weights is not None
             q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
@@ -763,6 +805,32 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
         ),
     ) -> torch.Tensor:
+        if isinstance(attn_metadata, dict):
+            _own = attn_metadata.get(self.swa_cache_layer.prefix)
+            if isinstance(_own, list):
+                # Super-chunk step: one metadata per slice, and the insert is a
+                # per-row operation (q/kv/positions/slot_mapping), so walk the
+                # slices in order and write into the same q buffer.
+                from vllm.forward_context import (
+                    override_forward_context,
+                    slice_forward_context,
+                    slice_token_count,
+                )
+
+                ctx = get_forward_context()
+                offset = 0
+                for index, _slice in enumerate(_own):
+                    lo, hi = offset, offset + slice_token_count(_slice)
+                    with override_forward_context(
+                        slice_forward_context(
+                            ctx, index, [self.swa_cache_layer.prefix]
+                        )
+                    ):
+                        self._fused_qnorm_rope_kv_insert(
+                            q[lo:hi], kv[lo:hi], positions[lo:hi], _slice
+                        )
+                    offset = hi
+                return q
         if not isinstance(attn_metadata, dict):
             # Profile run: kernel doesn't fire; produce a padded tensor so
             # downstream FlashMLA gets the right shape.
@@ -1107,34 +1175,184 @@ class DeepseekV4Indexer(nn.Module):
         qr_scale: torch.Tensor | None = None,
         skip_compressor: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        compressor = self.compressor
-
         attn_metadata = get_forward_context().attn_metadata
-        if isinstance(attn_metadata, dict):
+        own = (
+            attn_metadata.get(self.k_cache.prefix)
+            if isinstance(attn_metadata, dict)
+            else None
+        )
+        if isinstance(own, list):
+            return self._forward_over_slices(
+                own,
+                hidden_states,
+                qr,
+                compressed_kv_score,
+                indexer_weights,
+                positions,
+                rotary_emb,
+                qr_scale,
+                skip_compressor,
+            )
+
+        if isinstance(attn_metadata, dict) and self._takes_short_context(
+            cast(Any, attn_metadata[self.k_cache.prefix])
+        ):
             indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
-            if (
-                indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                # candidates num smaller than topk, every candidate is selected
-                # but we still need to build k cache
-                if not skip_compressor:
-                    compressor(compressed_kv_score, positions, rotary_emb)
-                assert self.topk_indices_buffer is not None
-                num_tokens = (
-                    indexer_metadata.num_decode_tokens
-                    + indexer_metadata.num_prefill_tokens
+            # candidates num smaller than topk, every candidate is selected
+            # but we still need to build k cache
+            if not skip_compressor:
+                self.compressor(compressed_kv_score, positions, rotary_emb)
+            assert self.topk_indices_buffer is not None
+            num_tokens = (
+                indexer_metadata.num_decode_tokens
+                + indexer_metadata.num_prefill_tokens
+            )
+            if num_tokens > 0:
+                fill_short_context_topk_indices[(num_tokens,)](
+                    self.topk_indices_buffer,
+                    positions,
+                    TOP_K=self.topk_tokens,
+                    COMPRESS_RATIO=self.compress_ratio,
+                    PADDED_TOP_K=triton.next_power_of_2(self.topk_tokens),
+                    num_warps=8,
                 )
-                if num_tokens > 0:
-                    fill_short_context_topk_indices[(num_tokens,)](
-                        self.topk_indices_buffer,
-                        positions,
-                        TOP_K=self.topk_tokens,
-                        COMPRESS_RATIO=self.compress_ratio,
-                        PADDED_TOP_K=triton.next_power_of_2(self.topk_tokens),
-                        num_warps=8,
+            return None, None, None
+
+        return self._forward_full(
+            hidden_states,
+            qr,
+            compressed_kv_score,
+            indexer_weights,
+            positions,
+            rotary_emb,
+            qr_scale,
+            skip_compressor,
+        )
+
+    def _takes_short_context(self, indexer_metadata: Any) -> bool:
+        """Whether every candidate fits in the top-k, making selection a no-op."""
+        return (
+            indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def _forward_over_slices(
+        self,
+        slices: list[Any],
+        hidden_states: torch.Tensor,
+        qr: torch.Tensor,
+        compressed_kv_score: torch.Tensor | None,
+        indexer_weights: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+        qr_scale: torch.Tensor | None,
+        skip_compressor: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Run the indexer once per super-chunk slice and stitch the results.
+
+        A super-chunk step hands the whole batch to one forward while storing
+        one metadata per slice, so every stage that reads metadata has to walk
+        the slices itself. Measured 2026-11-12 on DeepSeek-V4-Flash 0731: the
+        first prefill died here with "'list' object has no attribute
+        'max_seq_len'".
+
+        The per-slice results are copied into full-width buffers instead of
+        being concatenated: the point of slicing is to keep the intermediate
+        tensors one slice wide, and ``torch.cat`` would allocate the
+        full-width tensor anyway.
+
+        The short-context shortcut is deliberately not taken here: it is a
+        batch-wide decision (whether *all* candidates fit in the top-k), and a
+        slice's own ``max_seq_len`` cannot answer it for the batch. Scoring the
+        slices properly is always correct, only slower on short batches.
+        """
+        from vllm.forward_context import (
+            override_forward_context,
+            slice_forward_context,
+            slice_token_count,
+        )
+
+        context = get_forward_context()
+        outs: list[
+            tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        ] = []
+        offset = 0
+        for index, metadata in enumerate(slices):
+            # Each slice's metadata describes its own rows, while the forward
+            # holds the whole batch, so the tensors are cut with a running
+            # offset.
+            lo, hi = offset, offset + slice_token_count(metadata)
+            with override_forward_context(
+                slice_forward_context(context, index, [self.k_cache.prefix])
+            ):
+                outs.append(
+                    self._forward_full(
+                        hidden_states[lo:hi],
+                        qr[lo:hi],
+                        None if compressed_kv_score is None else compressed_kv_score[lo:hi],
+                        indexer_weights[lo:hi],
+                        positions[lo:hi],
+                        rotary_emb,
+                        None if qr_scale is None else qr_scale[lo:hi],
+                        skip_compressor,
                     )
-                return None, None, None
+                )
+            offset = hi
+        return self._stitch(outs, offset)
+
+    @staticmethod
+    def _stitch(
+        outs: list[
+            tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        ],
+        total: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Copy per-slice indexer outputs into full-width buffers."""
+        if outs[0][0] is None:
+            assert all(out[0] is None for out in outs), (
+                "the indexer took the short-context shortcut for only some "
+                "slices of one batch; the batch-wide decision has to be made "
+                "before slicing"
+            )
+            return None, None, None
+
+        def full(template: torch.Tensor) -> torch.Tensor:
+            return torch.empty(
+                (total, *template.shape[1:]),
+                dtype=template.dtype,
+                device=template.device,
+            )
+
+        q, q_scale, weights = outs[0]
+        assert q is not None and weights is not None
+        q_out = full(q)
+        scale_out = None if q_scale is None else full(q_scale)
+        weights_out = full(weights)
+        offset = 0
+        for q_i, scale_i, weights_i in outs:
+            assert q_i is not None and weights_i is not None
+            rows = q_i.shape[0]
+            q_out[offset : offset + rows].copy_(q_i)
+            if scale_out is not None:
+                assert scale_i is not None
+                scale_out[offset : offset + rows].copy_(scale_i)
+            weights_out[offset : offset + rows].copy_(weights_i)
+            offset += rows
+        assert offset == total, f"slice outputs cover {offset} rows, expected {total}"
+        return q_out, scale_out, weights_out
+
+    def _forward_full(
+        self,
+        hidden_states: torch.Tensor,
+        qr: torch.Tensor,
+        compressed_kv_score: torch.Tensor | None,
+        indexer_weights: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+        qr_scale: torch.Tensor | None,
+        skip_compressor: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        compressor = self.compressor
 
         def wq_b_and_q_quant():
             q = self._wq_b_proj(qr, qr_scale)

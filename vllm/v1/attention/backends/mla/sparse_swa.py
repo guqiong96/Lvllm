@@ -229,6 +229,19 @@ class DeepseekSparseSWAMetadata:
     num_prefills: int = 0
     num_decode_tokens: int = 0
     num_prefill_tokens: int = 0
+
+    @property
+    def num_actual_tokens(self) -> int:
+        """Rows this metadata covers.
+
+        Every component that walks a super-chunk forward (and
+        ``slice_forward_context`` itself) reads this on each metadata
+        type; this one knows its counts by phase. Measured 2026-11-12 on
+        DeepSeek-V4-Flash 0731: without it the first prefill died with
+        "'DeepseekSparseSWAMetadata' object has no attribute
+        'num_actual_tokens'".
+        """
+        return int(self.num_decode_tokens) + int(self.num_prefill_tokens)
     max_decode_query_len: int = 1
     flashinfer_decode_topk_lens: torch.Tensor | None = None
     flashinfer_decode_seq_lens: torch.Tensor | None = None
