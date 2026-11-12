@@ -49,8 +49,64 @@ DeepSeek-V4.x, **MTP** for Qwen3.8. `—` = not applicable. Full hardware tables
 |-------|-------------------------|--------------------|--------------------------------|
 | DeepSeek-V4.1-Flash | 25 / 32–37 | 27 / 26–40 | 22 / 24–34 |
 | DeepSeek-V4-Flash (0731) | 28 / up to 44.8 | 30.6–31.1 / 36–43 | 30.5–33.6 / 38–43.5 |
+| Qwen3.6-35B-A3B | — | 137.9 / 248.8 | — |
 | Qwen3.8-Flash-Next | — | 45 / — | 40.3–40.6 / up to 78 |
 | GLM-5.3-Flash | 20.8 / — | 22–23 / — | 22.4 / — |
+
+### 2× RTX 5060 Ti (SM120, TP2)
+
+Same layout as the lsglang table: prefill at 32K / 128K / 256K prompt length, then
+greedy decode with a 2048-token output. `—` = not measured. Rows marked † deviate
+from the lsglang recipe and say why.
+
+| Model | GPU | Prefill 32K | Prefill 128K | Prefill 256K | Decode | Spec. decode | Command |
+|-------|-----|-------------|--------------|--------------|--------|--------------|---------|
+| [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 5060 Ti x2 | **5952 t/s** | — | — | **182 t/s** † | — | [NEXTN](commands/serve_qwen36_mtp_tp2_5060ti.sh) |
+| [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | 5060 Ti x2 | **2070 t/s** | **2120 t/s** | **2047 t/s** | **42.5 t/s** ‡ | — | [plain](commands/serve_qwen38_tp2_5060ti.sh) |
+
+‡ measured with `LK_GPU_PREFILL_SUB_M=16384`: at the recipe's 32768 the profile
+peak (2.83 GiB against 1.48 GiB at 16384) leaves the 262144-token context 0.93 GiB
+short. Prefill 32K/128K/256K and decode with a 2048-token output, 2026-11-11;
+quality gate on the reference corpus: median ppl 5.697 against lsglang's 5.573.
+
+† decode measured with a 164-token prompt and a full 2048-token output
+(`ignore_eos`), 2026-11-11. The reference row for this model publishes the 32K
+prefill only (5332 t/s); ours is +11.6% on the same shape. Quality gate on the
+reference corpus: median ppl 8.164 against lsglang's 8.108.
+
+### 2× RTX 3090 (SM86, TP2)
+
+Same layout as the tables above: prefill at 32K / 128K / 256K prompt length, then
+greedy decode with a 2048-token output. `—` = not measured yet. Every number is
+from the mirror in `commands/` against its lsglang reference recipe.
+
+| Model | GPU | Prefill 32K | Prefill 128K | Prefill 256K | Decode | Spec. decode | Command |
+|-------|-----|-------------|--------------|--------------|--------|--------------|---------|
+| [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 3090 x2 | **5433 t/s** | **4367 t/s** | **2986 t/s** | **137.9 t/s** | — | [plain](commands/serve_qwen36_tp2_3090.sh) |
+| [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 3090 x2 | **5206 t/s** | **4140 t/s** | **2788 t/s** | — | **248.8 t/s** | [NEXTN](commands/serve_qwen36_mtp_tp2_3090.sh) |
+
+Quality gate on the reference corpus, same day: plain median ppl **8.134** against
+lsglang's 8.108; NEXTN **8.171**. Decode is a 2048-token greedy run
+(`ignore_eos`) on a short prompt, delta against a 128-token run. KV pools:
+1,317,087 tokens (plain) and 1,152,000 (NEXTN) at `--gpu-memory-utilization 0.90`.
+
+The other 3090 mirrors are not in the table yet because each is blocked by a
+defect with its own root cause, not by a recipe drift:
+
+- `serve_0731_tp2_3090.sh` / `..._dspark...`: the q head padding fix and the
+  context budget landed, but the run that followed was pathological (298 s for a
+  4-token completion), so its numbers are not publishable.
+- `serve_dsv41_tp2_3090.sh` and its four variants: the boot OOM is fixed, and the
+  gate passes at median ppl 5.025 (lsglang 5.217) with the GPU-prefill tier
+  disabled -- but with the tier on, the first long prompt faults inside lk_moe's
+  cutlass prefill, and tier-off costs 8x prefill (112 t/s at 32K vs ~900).
+- `serve_glm53_tp2_3090.sh`: the profile run OOMs while sizing the KV cache, so
+  the reported "available KV" (0.98 GiB against 3.06 GiB needed) is an artifact;
+  the reference fits the same 262,144-token context at the same memory fraction.
+- `serve_qwen38_tp2_3090.sh` / `..._mtp...`: long prompts return NaN logprobs
+  from the recurrent (GDN) path when a prefill step is sliced; see
+  `bugs/2026-11-12_superchunk-last-slice-nan-logits.md` in the ops tree.
+- `serve_glm53_tp4_3090.sh` needs four GPUs; only the 3090 pair is free here.
 
 ### Reference hardware
 
