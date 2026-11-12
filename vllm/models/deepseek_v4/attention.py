@@ -893,7 +893,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.eps,
                 block_size,
             )
-            return q
+            return self._pad_q_heads(q)
 
         # per-tensor fp8 (torch.float8_e4m3fn)
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
@@ -910,7 +910,28 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.eps,
             block_size,
         )
-        return q_fp8
+        return self._pad_q_heads(q_fp8)
+
+    def _pad_q_heads(self, q: torch.Tensor) -> torch.Tensor:
+        """Pad the Q head axis to ``padded_heads``.
+
+        ``forward_mqa`` asserts ``output.shape == q.shape`` and the output
+        buffer is sized by the padded head count, so every path that returns a
+        row-format q has to hand back the padded width. Only the fp8_ds_mla
+        fused insert does that itself (it allocates and returns the padded q);
+        the plain bf16 and per-tensor fp8 paths returned the row in element
+        dtype and left the padding to nobody. Measured 2026-11-12 on
+        DeepSeek-V4-Flash 0731 / 2x3090 (TP2, 32 local heads, padded 64): the
+        first request died with "output buffer shape [1024, 64, 512] must match
+        q shape [1024, 32, 512]".
+        """
+        if self.n_local_heads >= self.padded_heads:
+            return q
+        return F.pad(
+            q,
+            (0, 0, 0, self.padded_heads - self.n_local_heads),
+            value=0.0,
+        )
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
