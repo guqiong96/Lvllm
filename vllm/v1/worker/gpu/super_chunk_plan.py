@@ -32,6 +32,7 @@ import numpy as np
 
 __all__ = [
     "SuperChunkPlan",
+    "slice_row_ranges",
     "compute_token_bounds",
     "plan_from_num_scheduled_tokens",
 ]
@@ -194,6 +195,49 @@ def mamba_slice_bounds(plan, common_attn_metadata, kv_cache_spec):
     # the alignment cannot hold, and the state still threads slice to slice in the
     # request's own slot.
     return plan
+
+
+def slice_row_ranges(widths, total, bounds=None):
+    """Row range of every slice, with the plan as the authority.
+
+    A walk that only checks the *sum* of the widths can still be misaligned: if
+    slice c comes up 9 rows short and a later slice 9 rows long, the total adds
+    up while every slice in between writes rows it never read, and the first 9
+    rows of slice c+1 keep whatever the output buffer held. That is what
+    qwen38_tp2_3090 showed (2026-11-13): exactly 9 non-finite rows starting at
+    row 1024, the first row of the second slice, with every module of the
+    preceding layer clean.
+
+    So the plan's bounds win, and a slice whose metadata disagrees is reported
+    with its index instead of being laid out from the wrong number.
+    """
+    widths = [int(w) for w in widths]
+    if bounds is not None:
+        plan_widths = [int(hi) - int(lo) for lo, hi in bounds]
+        if plan_widths != widths:
+            bad = next(
+                (i for i, (plan_w, got) in enumerate(zip(plan_widths, widths))
+                 if plan_w != got),
+                min(len(plan_widths), len(widths)),
+            )
+            raise ValueError(
+                f"super-chunk slice {bad} carries {widths[bad]} rows but the "
+                f"plan cuts it {plan_widths[bad]} wide "
+                f"(plan {plan_widths}, metadata {widths})"
+            )
+        return [(int(lo), int(hi)) for lo, hi in bounds]
+    ranges = []
+    offset = 0
+    for width in widths:
+        ranges.append((offset, offset + width))
+        offset += width
+    if offset != int(total):
+        raise ValueError(
+            f"super-chunk slices cover {offset} rows but the batch has "
+            f"{int(total)}"
+        )
+    return ranges
+
 
 def _narrow_dcp_seq_lens(cm, per_token):
     """DCP local sequence lengths, or a loud refusal.

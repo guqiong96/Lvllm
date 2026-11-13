@@ -661,6 +661,44 @@ class Qwen4ExpModel(nn.Module):
                 ngram_context=ngram_context,
             )
             if _LAYER_PROBE[0] is not None and hidden_states.shape[0] >= 3000:
+                import torch as _t2
+
+                def _seg_of(name, value):
+                    if value is None:
+                        return f"{name}=None"
+                    if isinstance(value, (tuple, list)):
+                        return f"{name}=seq[{len(value)}]"
+                    if not _t2.is_tensor(value):
+                        return f"{name}={type(value).__name__}"
+                    if value.ndim < 2:
+                        return f"{name}=t{tuple(value.shape)}"
+                    seg = (
+                        value[1024:1033]
+                        if value.shape[0] > 1033
+                        else None
+                    )
+                    return (
+                        f"{name}=t{tuple(value.shape)}@%x"
+                        % (value.data_ptr() % (1 << 40))
+                        + (
+                            ""
+                            if seg is None
+                            else f",seg={bool(_t2.isfinite(seg).all())}"
+                        )
+                    )
+
+                print(
+                    f"[loop-probe] after layer {layer_idx} "
+                    + " ".join(
+                        _seg_of(n, v)
+                        for n, v in (
+                            ("hid", hidden_states),
+                            ("blk", block_output),
+                            ("inj", injection),
+                        )
+                    ),
+                    flush=True,
+                )
                 # Which layer first leaves a row of a wide step non-finite.
                 # A step can be 3200 rows (two Mamba blocks) while the model's
                 # inner width is 1024, and qwen38_tp2_3090 shows rows past 1024

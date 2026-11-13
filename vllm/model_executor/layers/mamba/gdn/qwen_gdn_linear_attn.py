@@ -1315,7 +1315,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         raw = get_forward_context().attn_metadata
         metas = raw.get(self.prefix) if isinstance(raw, dict) else None
         if _PROBE and hidden_states.shape[0] >= 256:
-            _gdn_probe(f"{self.prefix}:layer_in", hidden_states, axis=0)
+            import torch as _t3
+
+            _seg = hidden_states[1024:1033] if hidden_states.shape[0] > 1033 else None
+            print(
+                f"[gin-probe] {self.prefix} ptr={hidden_states.data_ptr()} "
+                f"rows={hidden_states.shape[0]} "
+                f"seg1024_finite={None if _seg is None else bool(_t3.isfinite(_seg).all())}",
+                flush=True,
+            )
         if isinstance(metas, list):
             return self._forward_super_chunk(hidden_states, metas)
         return self._forward_method(hidden_states)
@@ -1333,15 +1341,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         metadata. Slices run in order, so the recurrent state written by slice
         c is the state slice c+1 starts from.
         """
-        total = sum(m.num_actual_tokens for m in metas)
-        if hidden_states.shape[0] != total:
-            raise ValueError(
-                f"super-chunk GDN got {hidden_states.shape[0]} rows but the "
-                f"plan covers {total} tokens over {len(metas)} slices"
-            )
+        from vllm.v1.worker.gpu.super_chunk_plan import slice_row_ranges
+
         ctx = get_forward_context()
+        # The plan owns the row ranges. Trusting each slice's own
+        # `num_actual_tokens` let a walk stay aligned on the total while being
+        # off by 9 rows per slice, which writes rows nobody read.
+        ranges = slice_row_ranges(
+            [m.num_actual_tokens for m in metas],
+            hidden_states.shape[0],
+            getattr(ctx, "super_chunk_plan", None),
+        )
         out = torch.empty_like(hidden_states)
-        offset = 0
         # Debug (VLLM_DEBUG_NAN_STAGES): a slice whose kernel left rows
         # unwritten shows up as NaN inside out[lo:hi] while the rows before it
         # are fine. Print the slice index, its row range and the first bad row,
@@ -1351,9 +1362,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if _seen is None:
             _seen = set()
             self._dbg_seen = _seen
-        for index, m in enumerate(metas):
-            n = m.num_actual_tokens
-            lo, hi = offset, offset + n
+        for index, (m, (lo, hi)) in enumerate(zip(metas, ranges)):
+            n = hi - lo
             with override_forward_context(slice_forward_context(ctx, index, [self.prefix])):
                 out[lo:hi] = self._forward_method(hidden_states[lo:hi])
             if probe:

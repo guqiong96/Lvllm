@@ -199,18 +199,15 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             # was told about and leaves the rest of the buffer holding whatever
             # is there, which downstream reads as garbage -- the 2026-11-13
             # qwen38_tp2_3090 "nan" that no module ever reported.
-            covered = sum(int(m.num_actual_tokens) for m in own)
-            if covered != hidden_states.shape[0]:
-                raise ValueError(
-                    f"super-chunk MLA slices cover {covered} rows but the buffer "
-                    f"has {hidden_states.shape[0]}: the layer would leave "
-                    f"{hidden_states.shape[0] - covered} rows unwritten"
-                )
+            from vllm.v1.worker.gpu.super_chunk_plan import slice_row_ranges
+
+            ranges = slice_row_ranges(
+                [m.num_actual_tokens for m in own],
+                hidden_states.shape[0],
+                getattr(ctx, "super_chunk_plan", None),
+            )
             out = hidden_states.new_empty(hidden_states.shape)
-            offset = 0
-            for index in range(count):
-                width = own[index].num_actual_tokens
-                lo, hi = offset, offset + width
+            for index, (lo, hi) in enumerate(ranges):
                 with override_forward_context(
                     slice_forward_context(ctx, index, [self.mla_attn.layer_name])
                 ):
@@ -221,7 +218,6 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                         if llama_4_scaling is not None
                         else None,
                     )
-                offset = hi
             return out
 
         q_c = None

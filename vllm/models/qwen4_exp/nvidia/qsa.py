@@ -759,11 +759,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.indexer.raw_key_cache.prefix,
                 self.indexer.compressed_key_cache.prefix,
             ]
+            from vllm.v1.worker.gpu.super_chunk_plan import slice_row_ranges
+
+            # Same authority as the GDN walk: the plan owns the row ranges.
+            ranges = slice_row_ranges(
+                [child.num_actual_tokens for child in children],
+                hidden_states.shape[0],
+                getattr(ctx, "super_chunk_plan", None),
+            )
             outs = []
-            offset = 0
-            for index, child in enumerate(children):
-                width = child.num_actual_tokens
-                lo, hi = offset, offset + width
+            for index, (child, (lo, hi)) in enumerate(zip(children, ranges)):
                 with override_forward_context(
                     slice_forward_context(ctx, index, prefixes)
                 ):
@@ -772,7 +777,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                             0, positions[lo:hi], hidden_states[lo:hi]
                         )
                     )
-                offset = hi
             import torch as _torch
 
             return _torch.cat(outs, dim=0)

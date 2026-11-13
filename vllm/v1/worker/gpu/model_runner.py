@@ -218,7 +218,7 @@ def _install_nan_stage_probe(model) -> None:
     """
     import torch as _torch
 
-    budget = [8]
+    budget = [96]
     seen: set[str] = set()
     _shapes_seen: set[str] = set()
     keys = (
@@ -247,7 +247,7 @@ def _install_nan_stage_probe(model) -> None:
             # rows than it was given leaves the rest of the full-width buffer
             # unwritten, which is how qwen38_tp2_3090's prompt-logprobs saw NaN
             # from row 1024 on while no module reported a non-finite value.
-            if os.environ.get("VLLM_DEBUG_NAN_SHAPES") and cls_name not in _shapes_seen:
+            if os.environ.get("VLLM_DEBUG_NAN_SHAPES"):
                 src = inputs[0] if inputs else None
                 dst = output[0] if isinstance(output, tuple) else output
                 if (
@@ -259,12 +259,14 @@ def _install_nan_stage_probe(model) -> None:
                     # the trace documents a real prompt instead.
                     and 600 <= src.shape[0] <= 8192
                 ):
-                    _shapes_seen.add(cls_name)
-                    print(
-                        f"[shape] {cls_name} {mod_name} "
-                        f"in={tuple(src.shape)} out={tuple(dst.shape)}",
-                        flush=True,
-                    )
+                    _key = (cls_name, int(src.shape[0]), int(dst.shape[0]))
+                    if _key not in _shapes_seen:
+                        _shapes_seen.add(_key)
+                        print(
+                            f"[shape] {cls_name} {mod_name} "
+                            f"in={tuple(src.shape)} out={tuple(dst.shape)}",
+                            flush=True,
+                        )
             if budget[0] <= 0 or cls_name in seen:
                 return
             # isfinite().any() synchronizes and allocates, which invalidates an

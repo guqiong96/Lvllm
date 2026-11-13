@@ -857,11 +857,15 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         forward context; each pass re-enters them under that slice's metadata,
         so the KV written by slice c is the context slice c+1 sees.
         """
+        from vllm.v1.worker.gpu.super_chunk_plan import slice_row_ranges
+
+        ranges = slice_row_ranges(
+            [m.num_actual_tokens for m in own],
+            hidden_states.shape[0],
+            getattr(ctx, "super_chunk_plan", None),
+        )
         out = hidden_states.new_empty(hidden_states.shape)
-        offset = 0
-        for index in range(len(own)):
-            width = own[index].num_actual_tokens
-            lo, hi = offset, offset + width
+        for index, (lo, hi) in enumerate(ranges):
             with override_forward_context(
                 slice_forward_context(ctx, index, [self.prefix])
             ):

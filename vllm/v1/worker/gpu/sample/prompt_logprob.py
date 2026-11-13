@@ -251,6 +251,23 @@ class PromptLogprobsWorker:
             )
 
             prompt_logprobs_list = self.in_progress_prompt_logprobs[req_id]
+            if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
+                # Which steps actually contribute rows, and where they land.
+                print(
+                    f"[plp-step] {req_id} computed={int(computed_prefill[i])} "
+                    f"scheduled={int(input_batch.num_scheduled_tokens[i])} "
+                    f"prompt_len={int(prompt_lens[i])} "
+                    f"start={int(prompt_logprob_start[i])} "
+                    f"chunked={req_is_prompt_chunked} "
+                    f"rows=[{start_idx},{end_idx}) "
+                    f"pieces_before={len(prompt_logprobs_list)} "
+                    f"emit={logprobs is not None}",
+                    flush=True,
+                )
+            if os.environ.get("VLLM_DEBUG_NAN_OUTPUT") and logprobs is not None:
+                _f = torch.isfinite(logprobs.logprobs)
+                print(f"[plp-piece] {req_id} logprobs={tuple(logprobs.logprobs.shape)} "
+                      f"finite_rows={int(_f.any(dim=-1).sum())}", flush=True)
             if logprobs is not None and (req_is_prompt_chunked or prompt_logprobs_list):
                 prompt_logprobs_list.append(logprobs)
             if req_is_prompt_chunked:
@@ -349,7 +366,7 @@ def compute_prompt_logprobs_with_chunking(
     for start_idx in range(0, num_tokens, chunk_rows):
         end_idx = start_idx + chunk_rows
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
-        prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
+        prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx].contiguous())
         if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
             # Prompt logprobs never go through the sampler, so the sampler-side
             # probe cannot see them: this is where a long prompt's rows are
@@ -384,6 +401,19 @@ def compute_prompt_logprobs_with_chunking(
             result = compute_topk_scores(
                 logits, requested_num, prompt_token_ids[rows], logits_mode=logits_mode
             )
+            if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
+                _lp = result.logprobs
+                _ids = prompt_token_ids[rows]
+                _last = _lp.shape[-1] - 1
+                print(
+                    f"[plp-blk] start={start_idx} n={num_logits} "
+                    f"logits_finite={bool(torch.isfinite(logits).all())} "
+                    f"lp_finite_rows={int(torch.isfinite(_lp).any(dim=-1).sum())} "
+                    f"ids_min={int(_ids.min())} ids_max={int(_ids.max())} "
+                    f"gathered_last_finite="
+                    f"{int(torch.isfinite(_lp[:, _last]).sum())}",
+                    flush=True,
+                )
             # Return token_ids as int32 to reduce peak memory usage.
             if num_logits == num_tokens:
                 logprob_token_ids = result.logprob_token_ids.to(torch.int32)
@@ -400,6 +430,18 @@ def compute_prompt_logprobs_with_chunking(
             # Free each block's results before ranking the next.
             del result
         del prompt_logits, logits
+    if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
+        assert scores is not None
+        _fin = torch.isfinite(scores)
+        _per = [
+            int(_fin[lo:lo + 512].any(dim=-1).sum())
+            for lo in range(0, scores.shape[0], 512)
+        ]
+        print(
+            f"[plp-out] scores={tuple(scores.shape)} num_tokens={num_tokens} "
+            f"finite_rows_per_512={_per}",
+            flush=True,
+        )
 
     assert token_ids is not None and scores is not None and ranks is not None
     return token_ids, scores, ranks
