@@ -177,34 +177,23 @@ def plan_from_num_scheduled_tokens(
 def mamba_slice_bounds(plan, common_attn_metadata, kv_cache_spec):
     """Token bounds for one Mamba group's slices.
 
-    A Mamba group rows on its own grid only because of the prefill-checkpoint
-    rule: the state an internal checkpoint exports must sit on a block boundary
-    that is at least one block in from the step start and strictly inside the
-    chunk, which a 1024-token window over a 1600-token block never satisfies.
-    Whole blocks, two per slice, is the smallest grid that does.
-
-    That rule only applies when the spec can export checkpoints at all. When it
-    cannot (`num_prefill_checkpoint_blocks == 0`, e.g. every Triton/FLA GDN
-    prefill -- `_checkpoint_alignment` is set only for the flashinfer backend),
-    slicing on the 2-block grid buys nothing and breaks the chain: the next
-    slice arrives with `init=True` and resumes from a state nothing wrote.
-    Measured 2026-11-12 on Qwen3.8 / 2x3090: the second 3200-row slice came out
-    all-NaN while the first was clean, and every prompt over one slice failed
-    (bugs/2026-11-12_superchunk-last-slice-nan-logits.md).
-
-    So: block grid when checkpoints can be exported, the common plan otherwise.
+    Same grid as every other component: ``plan``, i.e. windows of ``inner``
+    (the native chunk-size parameter). sglang splits the two concerns the same
+    way -- the loop unit is the kernel's own chunk size, while the radix
+    checkpoint lives on a separate cache grid and is simply not exported when a
+    window cannot host one.
     """
-    blocks = getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) or 0
-    if blocks <= 0:
-        # No exporter to feed: the block grid would only widen the kernel call.
-        return plan
-    lengths = common_attn_metadata.query_start_loc_cpu.diff().tolist()
-    return compute_token_bounds(
-        common_attn_metadata.num_actual_tokens,
-        2 * kv_cache_spec.block_size,
-        lengths,
-    )
-
+    # The loop unit is `inner` for every component -- that is the whole point of
+    # a super-chunk: lk_moe sees the full SUB_M batch while everything else
+    # materializes one inner-sized window at a time. The prefill-checkpoint rule
+    # (whole blocks, two per slice) is about *exporting* a state, not about how
+    # wide a kernel call may be; letting it widen the loop did exactly that and
+    # put a 2-block (3200-row) GDN call in place of three 1024-row ones.
+    #
+    # Exporting is not lost: MambaPrefillCheckpointBuilder declines per slice when
+    # the alignment cannot hold, and the state still threads slice to slice in the
+    # request's own slot.
+    return plan
 
 def _narrow_dcp_seq_lens(cm, per_token):
     """DCP local sequence lengths, or a loud refusal.
