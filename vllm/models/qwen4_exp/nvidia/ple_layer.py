@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GPU-resident Qwen4Exp position-learning enhancement layers."""
 
+import os
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -493,6 +494,91 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 )
             offset = hi
 
+    def _windowed_pass(
+        self,
+        hidden_states: torch.Tensor,
+        embeddings: torch.Tensor,
+        block_rows: int,
+    ) -> bool:
+        """Convolve block by block and write the result back in place.
+
+        Prefix for block b is the `state_len` rows right before it, taken from
+        the stream itself; the step's first block uses the conv state slot the
+        pool already holds. The state slot is rewritten from the block's own
+        tail each time, so the last block leaves the step's final state -- the
+        same value the dense pass would leave.
+
+        Only the single-request step is handled; a mixed step falls back to the
+        whole-step call (see `forward`).
+        """
+        raw = get_forward_context().attn_metadata
+        metas = raw.get(self.prefix) if isinstance(raw, dict) else None
+        if isinstance(metas, list):
+            return False
+        meta = raw.get(self.prefix) if isinstance(raw, dict) else None
+        if not isinstance(meta, PleShortConvAttentionMetadata):
+            return False
+        qsl = meta.query_start_loc_p
+        state_indices = meta.state_indices_tensor_p
+        has_init = meta.has_initial_states_p
+        if qsl is None or state_indices is None or has_init is None:
+            return False
+        if qsl.numel() != 2 or state_indices.numel() != 1:
+            return False
+
+        conv_state = self.kv_cache[0]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        state_capacity = self.conv_state_len + self.num_spec_tokens
+        conv_state = conv_state[..., -state_capacity:]
+        weights = self.conv1d.weight.squeeze(1).to(dtype=hidden_states.dtype)
+        slot = state_indices[:1]
+        num_tokens = hidden_states.shape[0]
+        state_len = self.conv_state_len
+
+        for lo in range(0, num_tokens, block_rows):
+            hi = min(lo + block_rows, num_tokens)
+            sl = slice(lo, hi)
+            gated = torch.empty_like(hidden_states[sl])
+            conv_in = torch.empty_like(hidden_states[sl])
+            kv, _ = self.kv_proj(embeddings[sl])
+            key, value = kv.split(self.kv_proj.output_sizes, dim=-1)
+            ple_gate(
+                key,
+                value,
+                hidden_states[sl],
+                self.norm_key.weight,
+                self.norm_query.weight,
+                self.norm_conv.weight,
+                self.norm_key.eps,
+                gated_out=gated,
+                normed_out=conv_in,
+            )
+            if lo == 0:
+                init = has_init[:1]
+            else:
+                # The window's prefix, written into the slot the kernel reads.
+                conv_state[slot, :, -state_len:].copy_(
+                    conv_in[lo - state_len : lo].transpose(0, 1)
+                )
+                init = torch.ones(1, dtype=torch.bool, device=hidden_states.device)
+            ple_conv(
+                inputs=conv_in,
+                residual=gated,
+                conv_state=conv_state,
+                conv_weights=weights,
+                state_indices=slot,
+                outer_residual=hidden_states[sl],
+                mode="prefill",
+                dilation=self.short_conv_dilation,
+                query_start_loc=torch.tensor(
+                    [0, hi - lo], dtype=torch.int32, device=hidden_states.device
+                ),
+                has_initial_states=init,
+            )
+            hidden_states[sl].copy_(gated)
+        return True
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -527,6 +613,22 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         # outputs stay CAP-sized.
         num_tokens = hidden_states.shape[0]
         block_rows = int(self._ple_gate_block_rows) if self._ple_gate_block_rows else 0
+        # Whole-token windowed pass (reference split): every block convolves
+        # itself inside a window prefixed by the previous `state_len` rows, and
+        # the gated result is written straight back into the residual. That is
+        # what keeps the two CAP-wide buffers from existing at all -- peak is
+        # the residual plus one block. SGLang: "Each pass convolves one
+        # token-axis block per row, prefixed by a gather of the state_len tokens
+        # right before the window ... outputs and the final state match the
+        # single dense conv column for column" (engram/qwen4_exp _forward_rows).
+        if (
+            block_rows
+            and num_tokens > block_rows
+            and not self.use_sequence_parallel
+            and os.environ.get("LVLLM_PLE_WHOLE_WINDOW", "1") == "1"
+            and self._windowed_pass(hidden_states, embeddings, block_rows)
+        ):
+            return hidden_states
         gated_output = torch.empty_like(hidden_states)
         conv_input = torch.empty_like(hidden_states)
         if block_rows and num_tokens > block_rows:
