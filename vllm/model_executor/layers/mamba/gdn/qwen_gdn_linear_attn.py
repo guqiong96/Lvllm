@@ -1327,7 +1327,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if isinstance(metas, list):
             return self._forward_super_chunk(hidden_states, metas)
         return self._forward_method(hidden_states)
-        return self._forward_method(hidden_states)
 
     def _forward_super_chunk(
         self,

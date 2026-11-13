@@ -596,6 +596,17 @@ class Qwen4ExpModel(nn.Module):
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
+            if os.environ.get("VLLM_DEBUG_NAN_LAYERS") and hidden_states.shape[0] >= 3000:
+                import torch as _t0
+
+                _seg = hidden_states[1024:1033]
+                print(
+                    f"[embed-probe] rows={hidden_states.shape[0]} "
+                    f"ids_max={int(input_ids.max())} ids_min={int(input_ids.min())} "
+                    f"seg1024_finite={bool(_t0.isfinite(_seg).all())} "
+                    f"emb_amax={float(hidden_states.abs().max()):.4g}",
+                    flush=True,
+                )
             if self.use_hc_sequence_parallel:
                 if (
                     self.use_sequence_parallel

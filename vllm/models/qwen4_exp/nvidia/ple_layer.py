@@ -468,6 +468,18 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         if not isinstance(metas, list):
             self._short_conv(inputs, residual, outer_residual)
             return
+        ctx_wide = get_forward_context()
+        parent_wide = getattr(ctx_wide, "super_chunk_parent", None)
+        if parent_wide is not None and self.prefix in parent_wide:
+            # Whole step in one pass, on the parent metadata -- the same call a
+            # plain step makes. A convolution over the residual stream reads
+            # neighbouring rows, so it is not a row-local kernel and the
+            # reference keeps such components on the parent ForwardBatch.
+            with override_forward_context(
+                replace(ctx_wide, attn_metadata=parent_wide)
+            ):
+                self._short_conv(inputs, residual, outer_residual)
+            return
         ctx = get_forward_context()
         offset = 0
         for index, m in enumerate(metas):

@@ -451,7 +451,18 @@ class AttentionGroup:
                     )
                 )
                 row_offset += narrowed.num_reqs
-            return metas
+            # Build the whole-step metadata too and hand it over as the parent.
+            # A component that must see the whole batch (a recurrent layer, a
+            # convolution over the residual stream) asks for it through
+            # `super_chunk_parent`; without this entry those components silently
+            # fell back to the slice walk, which is why making them "run whole"
+            # changed nothing (qwen38_tp2_3090, 2026-11-13).
+            parent = builder.build(
+                common_prefix_len,
+                self._with_kernel_block_table(common_attn_metadata, ubatch_idx),
+                **kwargs,
+            )
+            return SuperChunkChildren(metas, parent)
         return self.get_metadata_builder(ubatch_idx).build(
             common_prefix_len,
             self._with_kernel_block_table(common_attn_metadata, ubatch_idx),

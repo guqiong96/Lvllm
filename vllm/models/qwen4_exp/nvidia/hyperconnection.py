@@ -22,8 +22,6 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
-import os
-
 import torch
 from torch import nn
 
@@ -90,9 +88,7 @@ class GatedResidual(nn.Module):
         # norm/gate plumbing: SGLang hyperconnection._hc_block_rows parity.
         _cfg = get_current_vllm_config_or_none()
         self._hc_block_rows = (
-            0
-            if os.environ.get("LVLLM_HC_SINGLE_PASS")
-            else (int(_cfg.scheduler_config.max_num_batched_tokens) if _cfg else 0)
+            int(_cfg.scheduler_config.max_num_batched_tokens) if _cfg else 0
         )
         if not getattr(GatedResidual, "_hc_block_rows_logged", False):
             GatedResidual._hc_block_rows_logged = True

@@ -366,7 +366,7 @@ def compute_prompt_logprobs_with_chunking(
     for start_idx in range(0, num_tokens, chunk_rows):
         end_idx = start_idx + chunk_rows
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
-        prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx].contiguous())
+        prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
             # Prompt logprobs never go through the sampler, so the sampler-side
             # probe cannot see them: this is where a long prompt's rows are
