@@ -391,6 +391,44 @@ class DeepseekCompressor(nn.Module):
         if not isinstance(attn_metadata, dict):
             return
 
+        own = attn_metadata.get(self.state_cache.prefix)
+        if isinstance(own, list):
+            # Super-chunk step: one metadata per slice, so the window is
+            # compressed slice by slice under its own context. Reading
+            # slot_mapping off the list is what failed with "'list' object has
+            # no attribute 'slot_mapping'" on DeepSeek-V4-Flash 0731
+            # (2026-11-12/13); every other stage of this model already walks
+            # the slices the same way.
+            from vllm.forward_context import (
+                override_forward_context,
+                slice_forward_context,
+                slice_token_count,
+            )
+
+            offset = 0
+            for index, _slice in enumerate(own):
+                lo, hi = offset, offset + slice_token_count(_slice)
+                with override_forward_context(
+                    slice_forward_context(forward_context, index, [self.state_cache.prefix])
+                ):
+                    self._forward_slice(
+                        kv[lo:hi], score[lo:hi], positions[lo:hi], rotary_emb
+                    )
+                offset = hi
+            return
+
+        self._forward_slice(kv, score, positions, rotary_emb)
+
+    def _forward_slice(
+        self,
+        kv: torch.Tensor,
+        score: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> None:
+        """One slice of ``forward``: compresses the rows it is given using the
+        metadata the current forward context carries."""
+        attn_metadata = get_forward_context().attn_metadata
         state_metadata = cast(
             CompressorMetadata, attn_metadata[self.state_cache.prefix]
         )
