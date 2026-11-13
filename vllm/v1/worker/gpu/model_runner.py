@@ -200,6 +200,8 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
 
+_OUT_PROBE_LEFT = [200]
+
 
 def _install_nan_stage_probe(model) -> None:
     """One-shot debug: name the first stage whose output goes non-finite.
@@ -218,9 +220,17 @@ def _install_nan_stage_probe(model) -> None:
 
     budget = [8]
     seen: set[str] = set()
+    _shapes_seen: set[str] = set()
     keys = (
         "embed",
         "norm",
+        # lm_head sits between the last hooked module and the logits: hooking it
+        # is what separates "the hidden row went bad" from "the sampler read a
+        # row nobody wrote" (2026-11-13, qwen38_tp2_3090: logits all-NaN on the
+        # row right after 3200 computed tokens).
+        "lm_head",
+        "lmhead",
+        "logits",
         "gdn",
         "mamba",
         "linearattention",
@@ -233,6 +243,28 @@ def _install_nan_stage_probe(model) -> None:
 
     def make_hook(cls_name: str, mod_name: str):
         def hook(module, inputs, output):
+            # Shape trace (VLLM_DEBUG_NAN_SHAPES): a module that returns fewer
+            # rows than it was given leaves the rest of the full-width buffer
+            # unwritten, which is how qwen38_tp2_3090's prompt-logprobs saw NaN
+            # from row 1024 on while no module reported a non-finite value.
+            if os.environ.get("VLLM_DEBUG_NAN_SHAPES") and cls_name not in _shapes_seen:
+                src = inputs[0] if inputs else None
+                dst = output[0] if isinstance(output, tuple) else output
+                if (
+                    _torch.is_tensor(src)
+                    and _torch.is_tensor(dst)
+                    and src.ndim >= 2
+                    and dst.ndim >= 2
+                    # Skip the profile and its warm-ups (full SUB_M width), so
+                    # the trace documents a real prompt instead.
+                    and 600 <= src.shape[0] <= 8192
+                ):
+                    _shapes_seen.add(cls_name)
+                    print(
+                        f"[shape] {cls_name} {mod_name} "
+                        f"in={tuple(src.shape)} out={tuple(dst.shape)}",
+                        flush=True,
+                    )
             if budget[0] <= 0 or cls_name in seen:
                 return
             # isfinite().any() synchronizes and allocates, which invalidates an
@@ -292,6 +324,55 @@ def _install_nan_stage_probe(model) -> None:
 
 
 from vllm.v1.worker.gpu.super_chunk_plan import SuperChunkBundle
+
+
+def _sc_slice_attn_metadata(ctx, index: int):
+    """This step's metadata narrowed to one plan slice.
+
+    The runner-level walk below runs the whole model per slice, which is how the
+    reference (SGLang) keeps every kernel inside its own chunk: components do not
+    each need their own slicing path, and no buffer is ever handed a row range
+    wider than the engine's inner width. The per-slice narrowing already exists
+    for the components that do slice themselves -- it is the same view.
+    """
+    from vllm.forward_context import slice_forward_context
+
+    attn_metadata = ctx.attn_metadata
+    if not isinstance(attn_metadata, dict):
+        return attn_metadata
+    names = [
+        name
+        for name, value in attn_metadata.items()
+        if isinstance(value, list) and len(value) > index
+    ]
+    if not names:
+        return attn_metadata
+    return slice_forward_context(ctx, index, names).attn_metadata
+
+
+def _sc_slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int):
+    """The token-axis inputs of one slice.
+
+    Only the leading token axis is cut: positions, ids and embeds are
+    per-token; everything else (weights, caches) is shared. ``total`` is the
+    padded width so a slice that runs past the real tokens is not requested.
+    """
+    out = dict(model_inputs)
+    hi = min(hi, total)
+    for key in ("input_ids", "positions", "inputs_embeds"):
+        value = out.get(key)
+        if not (isinstance(value, torch.Tensor) and value.ndim >= 1):
+            continue
+        if value.ndim == 1 and value.shape[0] == total:
+            out[key] = value[lo:hi]
+        elif value.shape[0] == total:
+            out[key] = value[lo:hi]
+        elif value.ndim >= 2 and value.shape[-1] == total:
+            # M-RoPE keeps positions as (3, num_tokens): the token axis is last.
+            out[key] = value[..., lo:hi]
+        else:
+            out[key] = value
+    return out
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -1166,6 +1247,49 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        if (
+            os.environ.get("VLLM_DEBUG_NAN_OUTPUT")
+            and _OUT_PROBE_LEFT[0] > 0
+            # The profile and its warm-ups carry the full SUB_M width (65536);
+            # they would burn the budget before a real prompt ever lands.
+            and input_batch.num_tokens <= 8192
+        ):
+            # Separates "the model never wrote the row the sampler reads" from
+            # "the row is fine and lm_head produced NaN": the sampler only ever
+            # sees logits, so the check has to happen at this selection.
+            # Measured need: qwen38_tp2_3090 returns 400 nan for a >=3520-token
+            # prompt once the process has served anything, with `computed=3200`
+            # (2 x mamba block) on the failing step.
+            import torch as _t
+
+            if not _t.cuda.is_current_stream_capturing():
+                # Magnitude first: an overflow inside lm_head turns a finite row
+                # into +inf logits, and log_softmax then yields NaN for every
+                # entry -- which is what the sampler reports.
+                with _t.no_grad():
+                    _amax = sample_hidden_states.detach().float().abs().amax(dim=-1)
+                    print(
+                        f"[out-mag] sampled={tuple(sample_hidden_states.shape)} "
+                        f"dtype={sample_hidden_states.dtype} "
+                        f"amax={[round(float(v), 4) for v in _amax[:4].tolist()]} "
+                        f"median={round(float(_amax.median()), 4)} "
+                        f"num_tokens={input_batch.num_tokens} "
+                        f"queue={input_batch.num_scheduled_tokens[:4].tolist()}",
+                        flush=True,
+                    )
+                _bad = ~_t.isfinite(sample_hidden_states)
+                if bool(_bad.any()):
+                    _OUT_PROBE_LEFT[0] -= 1
+                    print(
+                        f"[out-probe] sampled={tuple(sample_hidden_states.shape)} "
+                        f"bad_rows={_bad.any(dim=-1).nonzero().flatten()[:4].tolist()} "
+                        f"logits_indices={input_batch.logits_indices[:8].tolist()} "
+                        f"num_tokens={input_batch.num_tokens} "
+                        f"hidden={tuple(hidden_states.shape)} "
+                        f"hidden_bad={int((~_t.isfinite(hidden_states)).sum())} "
+                        f"queue={input_batch.num_scheduled_tokens[:4].tolist()}",
+                        flush=True,
+                    )
         return hidden_states, sample_hidden_states
 
     @torch.inference_mode()
@@ -2380,14 +2504,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.ubatch_runner.run(
                         self.model, model_inputs, ubatch_state
                     )
-                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
-                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
-                    # PIECEWISE after the cudagraph manager exists.
-                    assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
-                    )
                 elif (
                     super_chunk_plan is not None
                     and os.environ.get("LVLLM_SC_SLICE_FORWARD", "0") not in ("", "0")
@@ -2396,11 +2512,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # token-axis buffer a layer materializes then spans inner
                     # rows, which is what the design promises and what keeps
                     # the profile peak down (the reference runs the same way).
+                    from vllm.forward_context import get_forward_context
+
                     total = input_batch.num_tokens_after_padding
+                    outer_ctx = get_forward_context()
                     parts = []
                     for i, (lo, hi) in enumerate(super_chunk_plan):
                         with set_forward_context(
-                            _sc_slice_attn_metadata(attn_metadata, i),
+                            _sc_slice_attn_metadata(outer_ctx, i),
                             self.vllm_config,
                             num_tokens=hi - lo,
                             cudagraph_runtime_mode=batch_desc.cg_mode,
@@ -2426,6 +2545,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             )
                     model_output = (
                         parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+                    )
+                elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
+                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
+                    # PIECEWISE after the cudagraph manager exists.
+                    assert self.cudagraph_manager is not None
+                    model_output = self.cudagraph_manager.run_pw_graph(
+                        self.model, model_inputs
                     )
                 else:
                     # Eager (NONE): call the raw model directly.

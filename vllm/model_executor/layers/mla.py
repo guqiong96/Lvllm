@@ -193,6 +193,19 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         count = slice_count_of(ctx.attn_metadata, self.mla_attn.layer_name)
         if count is not None:
             own = ctx.attn_metadata[self.mla_attn.layer_name]
+            # SGLang's logprob path keeps one invariant that this walk needs too:
+            # the rows the slices account for must be exactly the rows of the
+            # buffer. When they disagree the loop below writes only the slices it
+            # was told about and leaves the rest of the buffer holding whatever
+            # is there, which downstream reads as garbage -- the 2026-11-13
+            # qwen38_tp2_3090 "nan" that no module ever reported.
+            covered = sum(int(m.num_actual_tokens) for m in own)
+            if covered != hidden_states.shape[0]:
+                raise ValueError(
+                    f"super-chunk MLA slices cover {covered} rows but the buffer "
+                    f"has {hidden_states.shape[0]}: the layer would leave "
+                    f"{hidden_states.shape[0] - covered} rows unwritten"
+                )
             out = hidden_states.new_empty(hidden_states.shape)
             offset = 0
             for index in range(count):

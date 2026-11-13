@@ -3,6 +3,8 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import os
+
 import numpy as np
 import torch
 
@@ -159,6 +161,18 @@ class PromptLogprobsWorker:
         if not np.any(needs_prompt_logprobs):
             # Common case: No request asks for prompt logprobs.
             return {}
+
+        if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
+            import torch as _t
+
+            if not _t.cuda.is_current_stream_capturing():
+                print(
+                    f"[plp-total] hidden_total={tuple(hidden_states.shape)} "
+                    f"num_tokens={input_batch.num_tokens} "
+                    f"queue={input_batch.num_scheduled_tokens[:4].tolist()} "
+                    f"prompt_lens={prompt_lens[:4].tolist()}",
+                    flush=True,
+                )
 
         num_prompt_logprobs = self.num_prompt_logprobs[idx_mapping_np]
         prompt_logprob_start = self.prompt_logprob_start[idx_mapping_np]
@@ -319,7 +333,14 @@ def compute_prompt_logprobs_with_chunking(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # Since materializing the full prompt logits can take too much memory,
     # we compute it in chunks.
-    num_tokens = prompt_token_ids.shape[0]
+    #
+    # Never score past the rows this forward actually produced. A super-chunk
+    # step can hand a buffer narrower than the prompt (the target's per-slice
+    # width) while the row list covers the whole prompt; indexing the rest reads
+    # rows nobody wrote, which is a 400 "nan" for any prompt wide enough to
+    # reach past the buffer. Measured 2026-11-13 on Qwen3.8 / 2x3090: the first
+    # non-finite row was exactly 1024, the buffer's width, not the prompt's.
+    num_tokens = min(prompt_token_ids.shape[0], prompt_hidden_states.shape[0])
     token_ids: torch.Tensor | None = None
     scores: torch.Tensor | None = None
     ranks: torch.Tensor | None = None
@@ -329,6 +350,27 @@ def compute_prompt_logprobs_with_chunking(
         end_idx = start_idx + chunk_rows
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
+        if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
+            # Prompt logprobs never go through the sampler, so the sampler-side
+            # probe cannot see them: this is where a long prompt's rows are
+            # materialized. A chunk whose logits are not finite explains the
+            # API's 400 "nan" with no module ever reporting one
+            # (qwen38_tp2_3090, 2026-11-13).
+            import torch as _t
+
+            if not _t.cuda.is_current_stream_capturing():
+                _bad = ~_t.isfinite(prompt_logits)
+                with _t.no_grad():
+                    _h = prompt_hidden_states[start_idx:end_idx]
+                    _hamax = _h.detach().float().abs().amax(dim=-1)
+                print(
+                    f"[plp-chunk] rows=[{start_idx},{end_idx}) "
+                    f"hidden={tuple(_h.shape)} amax_first={round(float(_hamax[0]), 4)} "
+                    f"amax_max={round(float(_hamax.max()), 4)} "
+                    f"logits_bad={int(_bad.sum())} "
+                    f"bad_rows={_bad.any(dim=-1).nonzero().flatten()[:4].tolist()}",
+                    flush=True,
+                )
         requested_num = (
             prompt_logits.shape[-1]
             if num_prompt_logprobs == -1

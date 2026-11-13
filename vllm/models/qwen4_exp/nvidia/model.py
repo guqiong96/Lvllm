@@ -5,6 +5,7 @@
 from collections.abc import Iterable
 from itertools import islice
 
+import os
 import torch
 from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
@@ -91,6 +92,9 @@ from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
 
 logger = init_logger(__name__)
+
+# None = probe off; 0 = armed; -1 = already reported.
+_LAYER_PROBE = [0 if os.environ.get("VLLM_DEBUG_NAN_LAYERS") else None]
 
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
@@ -656,6 +660,24 @@ class Qwen4ExpModel(nn.Module):
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
             )
+            if _LAYER_PROBE[0] is not None and hidden_states.shape[0] >= 3000:
+                # Which layer first leaves a row of a wide step non-finite.
+                # A step can be 3200 rows (two Mamba blocks) while the model's
+                # inner width is 1024, and qwen38_tp2_3090 shows rows past 1024
+                # going NaN there -- this names the layer, not the symptom.
+                import torch as _t
+
+                if not _t.cuda.is_current_stream_capturing():
+                    bad = ~_t.isfinite(hidden_states)
+                    if bool(bad.any()):
+                        _LAYER_PROBE[0] = -1
+                        rows = bad.any(dim=-1).nonzero().flatten()[:4].tolist()
+                        print(
+                            f"[layer-probe] first bad after layer {layer_idx} "
+                            f"rows={hidden_states.shape[0]} bad_rows={rows} "
+                            f"n_bad={int(bad.sum())}",
+                            flush=True,
+                        )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
             ):

@@ -793,6 +793,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             query = key = value = gate = None
 
+        # Same invariant as MLA's walk (see mla.py): the slices must account for
+        # exactly the rows in `hidden_states`, otherwise the loop writes part of
+        # the buffer and the rest is read as garbage downstream.
+        covered = sum(int(c.num_actual_tokens) for c in children)
+        if covered != num_tokens:
+            raise ValueError(
+                f"super-chunk QSA slices cover {covered} rows but the batch has "
+                f"{num_tokens}: {num_tokens - covered} rows would stay unwritten"
+            )
+
         attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
         with override_forward_context(
             replace(ctx, attn_metadata=ctx.super_chunk_parent)
