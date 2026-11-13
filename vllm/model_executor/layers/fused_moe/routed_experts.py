@@ -1799,14 +1799,6 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.hidden_size = self.hidden_size
         self.lk_moe_config.intermediate_size = self.intermediate_size_per_partition
         self.lk_moe_config.max_batch_size = self.max_num_batched_tokens
-        # The tier books `alloc_slots = gpu_prefill_sub_m(max_batch_size,
-        # super_batch_size) * topk + 7E`, and that helper takes the SMALLER of
-        # the two. Leaving super_batch_size at its 4096 default therefore
-        # shrinks the prefill slot space to 4096 rows while the scheduler
-        # admits up to the CAP (12288 here): a 8000-token step needs 8000*6 =
-        # 48,000 slot rows against 27,264 booked and writes past the arena
-        # (dsv41 @ 2x3090, 2026-11-14). Both knobs describe the same CAP.
-        self.lk_moe_config.super_batch_size = self.max_num_batched_tokens
         self.lk_moe_config.max_num_seqs = self.max_num_seqs
         self.lk_moe_config.stride = 32
         self.lk_moe_config.group_min_len = 10
@@ -1896,14 +1888,6 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.hidden_size = self.hidden_size
         self.lk_moe_config.intermediate_size = self.intermediate_size_per_partition
         self.lk_moe_config.max_batch_size = self.max_num_batched_tokens
-        # The tier books `alloc_slots = gpu_prefill_sub_m(max_batch_size,
-        # super_batch_size) * topk + 7E`, and that helper takes the SMALLER of
-        # the two. Leaving super_batch_size at its 4096 default therefore
-        # shrinks the prefill slot space to 4096 rows while the scheduler
-        # admits up to the CAP (12288 here): a 8000-token step needs 8000*6 =
-        # 48,000 slot rows against 27,264 booked and writes past the arena
-        # (dsv41 @ 2x3090, 2026-11-14). Both knobs describe the same CAP.
-        self.lk_moe_config.super_batch_size = self.max_num_batched_tokens
         self.lk_moe_config.max_num_seqs = self.max_num_seqs
         self.lk_moe_config.stride = 32
         self.lk_moe_config.group_min_len = 10
@@ -1964,14 +1948,6 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.hidden_size = self.hidden_size
         self.lk_moe_config.intermediate_size = self.intermediate_size_per_partition
         self.lk_moe_config.max_batch_size = self.max_num_batched_tokens
-        # The tier books `alloc_slots = gpu_prefill_sub_m(max_batch_size,
-        # super_batch_size) * topk + 7E`, and that helper takes the SMALLER of
-        # the two. Leaving super_batch_size at its 4096 default therefore
-        # shrinks the prefill slot space to 4096 rows while the scheduler
-        # admits up to the CAP (12288 here): a 8000-token step needs 8000*6 =
-        # 48,000 slot rows against 27,264 booked and writes past the arena
-        # (dsv41 @ 2x3090, 2026-11-14). Both knobs describe the same CAP.
-        self.lk_moe_config.super_batch_size = self.max_num_batched_tokens
         self.lk_moe_config.max_num_seqs = self.max_num_seqs
         self.lk_moe_config.stride = 32
         self.lk_moe_config.group_min_len = 10
@@ -2050,14 +2026,6 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.hidden_size = self.hidden_size
         self.lk_moe_config.intermediate_size = self.intermediate_size_per_partition
         self.lk_moe_config.max_batch_size = self.max_num_batched_tokens
-        # The tier books `alloc_slots = gpu_prefill_sub_m(max_batch_size,
-        # super_batch_size) * topk + 7E`, and that helper takes the SMALLER of
-        # the two. Leaving super_batch_size at its 4096 default therefore
-        # shrinks the prefill slot space to 4096 rows while the scheduler
-        # admits up to the CAP (12288 here): a 8000-token step needs 8000*6 =
-        # 48,000 slot rows against 27,264 booked and writes past the arena
-        # (dsv41 @ 2x3090, 2026-11-14). Both knobs describe the same CAP.
-        self.lk_moe_config.super_batch_size = self.max_num_batched_tokens
         self.lk_moe_config.max_num_seqs = self.max_num_seqs
         self.lk_moe_config.stride = 32
         self.lk_moe_config.group_min_len = 10
@@ -2135,14 +2103,6 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.hidden_size = self.hidden_size
         self.lk_moe_config.intermediate_size = self.intermediate_size_per_partition
         self.lk_moe_config.max_batch_size = self.max_num_batched_tokens
-        # The tier books `alloc_slots = gpu_prefill_sub_m(max_batch_size,
-        # super_batch_size) * topk + 7E`, and that helper takes the SMALLER of
-        # the two. Leaving super_batch_size at its 4096 default therefore
-        # shrinks the prefill slot space to 4096 rows while the scheduler
-        # admits up to the CAP (12288 here): a 8000-token step needs 8000*6 =
-        # 48,000 slot rows against 27,264 booked and writes past the arena
-        # (dsv41 @ 2x3090, 2026-11-14). Both knobs describe the same CAP.
-        self.lk_moe_config.super_batch_size = self.max_num_batched_tokens
         self.lk_moe_config.max_num_seqs = self.max_num_seqs
         self.lk_moe_config.stride = 32
         self.lk_moe_config.group_min_len = 10
