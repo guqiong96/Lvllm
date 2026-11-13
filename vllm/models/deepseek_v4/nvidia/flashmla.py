@@ -359,10 +359,25 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         combined_topk = round_up(top_k + self.window_size + self.max_image_tokens, 128)
         for chunk_start, chunk_end, chunk_N, chunk_M in chunk_plan:
             chunk_size = chunk_end - chunk_start
+            # Same reason as deepseek_v41/nvidia/flashmla.py: the plan's
+            # `chunk_M` is a CPU upper bound, while the kernels use the exact
+            # per-request gather length, and a bound one window too small lets
+            # the SWA gather write past the workspace.
+            chunk_M = chunk_N + int(gather_lens[chunk_start:chunk_end].max())
+            # One row per token of THIS chunk, not per inner-sized batch: a
+            # super-chunk forward carries thousands of tokens and the buffer
+            # below is written per token (see the v4.1 twin).
+            query_start = (
+                query_start_loc_cpu[num_decodes + chunk_start] - prefill_token_base
+            )
+            query_end = (
+                query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
+            )
+            chunk_tokens = int(query_end - query_start)
             workspace = workspace_manager.get_simultaneous(
                 ((chunk_size, chunk_M, q.shape[-1]), torch.bfloat16),
-                ((self.max_num_batched_tokens, combined_topk), torch.int32),
-                ((self.max_num_batched_tokens,), torch.int32),
+                ((chunk_tokens, combined_topk), torch.int32),
+                ((chunk_tokens,), torch.int32),
             )
             kv, combined_indices_out, combined_lens_out = workspace
             if not swa_only:
@@ -392,14 +407,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
 
             # Combine the topk indices and SWA indices for gathered KV cache
-            query_start = (
-                query_start_loc_cpu[num_decodes + chunk_start] - prefill_token_base
-            )
-            query_end = (
-                query_start_loc_cpu[num_decodes + chunk_end] - prefill_token_base
-            )
-            combined_indices_out = combined_indices_out[: query_end - query_start]
-            combined_lens_out = combined_lens_out[: query_end - query_start]
+            combined_indices_out = combined_indices_out[:chunk_tokens]
+            combined_lens_out = combined_lens_out[:chunk_tokens]
 
             combined_indices, combined_lens = combine_topk_swa_indices(
                 topk_indices[query_start:query_end],

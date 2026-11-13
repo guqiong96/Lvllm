@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, cast
 
+import os
 import torch
 from transformers import DeepseekV4Config
 
@@ -306,8 +307,10 @@ class DeepseekSparseSWAMetadata:
             + self.prefill_max_num_batched_tokens
         )
         prefix_lens_cpu = self.prefill_seq_lens_cpu - self.prefill_query_lens_cpu
-        gather_lens_cpu = self.prefill_query_lens_cpu + torch.clamp(
-            prefix_lens_cpu, min=0, max=self.prefill_window_size - 1
+        gather_lens_cpu = torch.minimum(
+            self.prefill_query_lens_cpu
+            + torch.clamp(prefix_lens_cpu, min=0, max=self.prefill_window_size - 1),
+            self.prefill_seq_lens_cpu,
         )
         compressed_lens_cpu = (
             torch.div(
@@ -396,7 +399,13 @@ class ComputePrefillMetadataKernel(
         # Context below replay_start has no window KV (SWA bounded replay).
         replay_start = tl.load(replay_start_ptr + num_decodes + safe_offset, mask=mask)
         visible_prefix = tl.maximum(prefix_len - replay_start, 0)
-        gather_len = query_len + tl.minimum(visible_prefix, window_size - 1)
+        # A gather cannot reach before the sequence starts: clamp to seq_len.
+        # Measured 8512 for an 8000-token prompt (512 past the start), which
+        # made the gather kernel read block ids before row 0 and fault
+        # (dsv41 @ 2x3090, 2026-11-14).
+        gather_len = tl.minimum(
+            query_len + tl.minimum(visible_prefix, window_size - 1), seq_len
+        )
 
         tl.store(prefill_gather_lens_ptr + offset, gather_len, mask=mask)
 
@@ -1007,6 +1016,24 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
 
             result["prefill_seq_lens"] = seq_lens[num_decodes:]
             result["prefill_seq_lens_cpu"] = seq_lens_cpu[num_decodes:]
+            if os.environ.get("VLLM_DEBUG_NAN_STAGES"):
+                # What the gather length is actually computed from. The probe
+                # read 8512 for an 8000-token prompt, so one of these inputs
+                # disagrees with the CPU side that sizes the workspace.
+                import torch as _tg
+
+                _q = (
+                    query_start_loc_cpu[num_decodes + 1 : num_decodes + num_prefills + 1]
+                    - query_start_loc_cpu[num_decodes : num_decodes + num_prefills]
+                )
+                print(
+                    f"[swa-lens] window={self.window_size} "
+                    f"seq={seq_lens_cpu[num_decodes:].tolist()[:4]} "
+                    f"query={_q.tolist()[:4]} "
+                    f"replay={replay_start[num_decodes:].tolist()[:4]} "
+                    f"gather={pfx_gather_lens.tolist()[:4]}",
+                    flush=True,
+                )
             result["prefill_gather_lens"] = pfx_gather_lens
             result["prefill_query_lens_cpu"] = (
                 query_start_loc_cpu[num_decodes + 1 : num_decodes + num_prefills + 1]
