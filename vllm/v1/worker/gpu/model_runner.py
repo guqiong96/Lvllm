@@ -201,6 +201,96 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+def _install_nan_stage_probe(model) -> None:
+    """One-shot debug: name the first stage whose output goes non-finite.
+
+    Qwen3.8 on 2x3090 produced all-NaN logits for the *tail* prefill chunk when
+    a super-chunk step carried a wide front chunk (bugs/
+    2026-11-12_superchunk-last-slice-nan-logits.md). The three candidates --
+    attention, the recurrent (mamba/GDN) path, and the MoE -- need completely
+    different fixes, and the sampler only sees the final hidden state. Hook the
+    module outputs and report the first non-finite one per module class, with
+    the row index, so the answer is one line in the log instead of a bisect.
+
+    Gated by VLLM_DEBUG_NAN_STAGES; safe to leave inert (no hooks installed).
+    """
+    import torch as _torch
+
+    budget = [8]
+    seen: set[str] = set()
+    keys = (
+        "embed",
+        "norm",
+        "gdn",
+        "mamba",
+        "linearattention",
+        "linearttention",
+        "moe",
+        "expert",
+        "indexer",
+        "attention",
+    )
+
+    def make_hook(cls_name: str, mod_name: str):
+        def hook(module, inputs, output):
+            if budget[0] <= 0 or cls_name in seen:
+                return
+            # isfinite().any() synchronizes and allocates, which invalidates an
+            # in-flight CUDA graph capture (cudaErrorStreamCaptureInvalidated).
+            if _torch.cuda.is_available() and _torch.cuda.is_current_stream_capturing():
+                return
+            tensor = output[0] if isinstance(output, tuple) else output
+            if not _torch.is_tensor(tensor) or not tensor.is_floating_point():
+                return
+            # isfinite() has no fp8 kernel; cast those (the quantized embedding
+            # emits fp8) instead of letting the probe kill the boot.
+            if tensor.dtype not in (_torch.float32, _torch.float16, _torch.bfloat16, _torch.float64):
+                tensor = tensor.to(_torch.float32)
+            if tensor.numel() == 0:
+                return
+            bad = ~_torch.isfinite(tensor)
+            if not bool(bad.any()):
+                return
+            seen.add(cls_name)
+            budget[0] -= 1
+            rows = bad.any(dim=-1).nonzero().flatten()[:8].tolist()
+            print(
+                f"[nan-stage] {cls_name} {mod_name} out={tuple(tensor.shape)} "
+                f"dtype={tensor.dtype} bad={int(bad.sum())} rows={rows}",
+                flush=True,
+            )
+            # The NaN is a symptom; the question is whether the rows that go
+            # bad already arrived with an abnormal magnitude (upstream never
+            # wrote them, they hold allocator garbage) or arrived sane and the
+            # block overflowed them here. Print the block's INPUT row amax for
+            # a few rows around the first bad one plus the whole-batch median,
+            # which separates those two cases in one line.
+            src = inputs[0] if inputs else None
+            if _torch.is_tensor(src) and src.is_floating_point() and src.ndim >= 2:
+                with _torch.no_grad():
+                    amax = src.detach().float().abs().amax(dim=-1)
+                    if amax.numel() == tensor.shape[0]:
+                        first = rows[0] if rows else 0
+                        lo = max(0, first - 2)
+                        window = amax[lo : first + 3].tolist()
+                        print(
+                            f"[nan-stage-in] {cls_name} in={tuple(src.shape)} "
+                            f"first_bad_row={first} rows[{lo}..{first + 2}]="
+                            f"{[round(v, 4) for v in window]} "
+                            f"median_amax={round(float(amax.median()), 4)} "
+                            f"row0_amax={round(float(amax[0]), 4)}",
+                            flush=True,
+                        )
+
+        return hook
+
+    for mod_name, module in model.named_modules():
+        cls_name = type(module).__name__
+        if any(k in cls_name.lower() for k in keys) or module is model:
+            module.register_forward_hook(make_hook(cls_name, mod_name))
+
+
+
 from vllm.v1.worker.gpu.super_chunk_plan import SuperChunkBundle
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -441,6 +531,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
                 )
+
+            if os.environ.get("VLLM_DEBUG_NAN_STAGES"):
+                _install_nan_stage_probe(self.model)
 
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
@@ -946,7 +1039,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_tokens = max(num_tokens, self.decode_query_len)
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
-        elif self.speculator is not None:
+        elif self.speculator is not None and not is_profile:
+            # Shrink the dummy only when it is not the memory profile. The draft
+            # prefill materializes [tokens, hidden] in fp32 inside its RMSNorm,
+            # so its peak scales with the token count: measuring a smaller batch
+            # than serving runs left the KV cache sized as if the draft peak were
+            # ~1.2 GiB smaller, and the first real 32K prefill then OOMed
+            # (Qwen3.8 + MTP, 2x3090, 2026-11-13: "Tried to allocate 1.22 GiB" in
+            # mtp.py -> rms_norm). The profile must see what serving will do.
             assert self.speculative_config is not None
             num_reqs = min(
                 num_reqs, self.max_num_tokens // self.speculator.num_query_per_req
@@ -1729,6 +1829,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.super_chunk_inner,
             self.super_chunk_cut_align,
         )
+        if os.environ.get("VLLM_DEBUG_NAN_STAGES") and not getattr(self, "_dbg_plan", False):
+            self._dbg_plan = True
+            print(
+                f"[super-chunk] num_tokens={input_batch.num_tokens} "
+                f"inner={self.super_chunk_inner} align={self.super_chunk_cut_align} "
+                f"bounds={plan.bounds[:6]}{'...' if len(plan.bounds) > 6 else ''} "
+                f"n_slices={len(plan.bounds)}",
+                flush=True,
+            )
         if not plan.active:
             # A batch wider than inner must have at least two slices; one slice
             # here would run every component at the full admitted width while
