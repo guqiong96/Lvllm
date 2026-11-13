@@ -532,8 +532,25 @@ class Qwen4ExpModel(nn.Module):
             and get_pp_group().is_last_rank
         )
         if needs_mtp_hidden:
+            # Width is a super-chunk step, not one scheduler chunk: lk_moe admits
+            # up to LK_GPU_PREFILL_SUB_M tokens per forward and the runner's
+            # buffers all follow max(max_num_batched_tokens, SUB_M). Sizing this
+            # one from max_num_batched_tokens alone made the MTP copy fail on the
+            # first profile run: "The size of tensor a (1024) must match the size
+            # of tensor b (32768)" (Qwen3.8 + MTP on 2x3090, 2026-11-13).
+            # get_super_chunk_size() is derived (it is 0 unless the GPU-prefill
+            # tier is enabled) and reads 0 at model-construction time, which is
+            # exactly why this buffer stayed at one scheduler chunk while the
+            # runner's buffers were already SUB_M wide. Take the knob directly.
+            from vllm.utils import lk_moe_env
+
+            _sub_m = int(lk_moe_env.envs.LK_GPU_PREFILL_SUB_M.get() or 0)
             self._mtp_hidden_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                max(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    _sub_m,
+                    lk_moe_env.get_super_chunk_size(),
+                ),
                 config.hc_count * config.hidden_size,
                 dtype=vllm_config.model_config.dtype,
             )

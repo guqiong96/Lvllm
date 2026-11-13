@@ -8,7 +8,10 @@
 #   --max-num-batched-tokens  <- --chunked-prefill-size
 #   --gpu-memory-utilization  <- --mem-fraction-static
 #   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-# --max-model-len is the reference's --max-total-tokens: vLLM's auto-fit (-1)
+# --max-model-len is min(the reference's --max-total-tokens, the model's own
+# max_position_embeddings): vLLM rejects a context above the model's limit, and
+# Qwen3.8 declares 262144 positions while the reference pools 524288 tokens.
+# vLLM's auto-fit (-1)
 # asks for the model's native max, which does not fit at this mem fraction
 # (2026-11-12: DeepSeek-V4-Flash 0731 and DeepSeek-V4.1 both refused to start).
 
@@ -51,7 +54,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 524288 \
+  --max-model-len 262144 \
   --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

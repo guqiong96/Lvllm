@@ -743,9 +743,39 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             if isinstance(ctx.attn_metadata, dict)
             else None
         )
-        if ctx.super_chunk_parent is None or not isinstance(children, list):
+        if not isinstance(children, list):
             # Profiling / no plan: the plain path owns the behaviour.
             return self._forward_attn(0, positions, hidden_states)
+        if ctx.super_chunk_parent is None:
+            # A sliced step whose bundle carries no parent (the group's builder
+            # has no registered child view, so the runner built one metadata per
+            # slice without a whole-step copy). There is no shared prepare to run
+            # at full width here, so walk the children and give each its own:
+            # falling through to the plain path left the *list* in the forward
+            # context and died with "'SuperChunkChildren' object has no
+            # attribute 'num_actual_tokens'" (Qwen3.8 + MTP, 2026-11-13).
+            prefixes = [
+                self.layer_name,
+                self.indexer.raw_key_cache.prefix,
+                self.indexer.compressed_key_cache.prefix,
+            ]
+            outs = []
+            offset = 0
+            for index, child in enumerate(children):
+                width = child.num_actual_tokens
+                lo, hi = offset, offset + width
+                with override_forward_context(
+                    slice_forward_context(ctx, index, prefixes)
+                ):
+                    outs.append(
+                        self._forward_attn(
+                            0, positions[lo:hi], hidden_states[lo:hi]
+                        )
+                    )
+                offset = hi
+            import torch as _torch
+
+            return _torch.cat(outs, dim=0)
 
         qkv, _ = self.qkv_proj(hidden_states)
         if self.fuse_indexer_projection:
