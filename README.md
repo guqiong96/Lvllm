@@ -84,11 +84,20 @@ from the mirror in `commands/` against its lsglang reference recipe.
 |-------|-----|-------------|--------------|--------------|--------|--------------|---------|
 | [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 3090 x2 | **5433 t/s** | **4367 t/s** | **2986 t/s** | **137.9 t/s** | — | [plain](commands/serve_qwen36_tp2_3090.sh) |
 | [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 3090 x2 | **5206 t/s** | **4140 t/s** | **2788 t/s** | — | **248.8 t/s** | [NEXTN](commands/serve_qwen36_mtp_tp2_3090.sh) |
+| [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | 3090 x2 | **1764 t/s** | — § | — § | — | **95.0 t/s** | [NEXTN](commands/serve_qwen38_mtp_tp2_3090.sh) |
 
-Quality gate on the reference corpus, same day: plain median ppl **8.134** against
-lsglang's 8.108; NEXTN **8.171**. Decode is a 2048-token greedy run
+Quality gate on the reference corpus, same day: Qwen3.6 plain median ppl **8.134**
+against lsglang's 8.108, its NEXTN **8.171**; Qwen3.8 NEXTN **5.637** against
+lsglang's 5.573. Decode is a 2048-token greedy run
 (`ignore_eos`) on a short prompt, delta against a 128-token run. KV pools:
-1,317,087 tokens (plain) and 1,152,000 (NEXTN) at `--gpu-memory-utilization 0.90`.
+1,317,087 tokens (plain) and 1,152,000 (NEXTN) at `--gpu-memory-utilization 0.90`;
+402,426 for Qwen3.8 NEXTN at the reference's 0.95.
+
+§ 128K and 256K prompts OOM on this model while a 32K one passes: the MTP draft's
+prefill peak scales with the step width, and behind the 262144-token KV pool only
+about 600 MiB of transient room is left (`Tried to allocate 1.22 GiB`). The
+recipe is at the reference's memory fraction, so the gap is vLLM's prefill
+accounting, not a recipe drift; it is tracked in the ops journal.
 
 The other 3090 mirrors are not in the table yet because each is blocked by a
 defect with its own root cause, not by a recipe drift:
