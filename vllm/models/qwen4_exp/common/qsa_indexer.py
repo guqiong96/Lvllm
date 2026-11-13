@@ -162,6 +162,33 @@ def circular_qsa_slot_mapping(
     return slots
 
 
+_COMP_DUMP_LEFT = 12
+
+
+def _comp_dump(tag, n, block_table, logical_positions, slot_mapping, ratio):
+    global _COMP_DUMP_LEFT
+    if _COMP_DUMP_LEFT <= 0 or n < 512:
+        return
+    _COMP_DUMP_LEFT -= 1
+    import logging
+
+    pos = logical_positions[:n]
+    boundaries = int(((pos + 1).remainder(ratio) == 0).sum().item())
+    written = int((slot_mapping >= 0).sum().item())
+    logging.getLogger(__name__).warning(
+        "[comp] %s n=%d ratio=%d ring_block0=%s boundaries=%d written=%d "
+        "slots_head=%s slots_tail=%s",
+        tag,
+        n,
+        ratio,
+        block_table[0, 0].item() if block_table.numel() else -1,
+        boundaries,
+        written,
+        slot_mapping[:4].tolist(),
+        slot_mapping[-4:].tolist(),
+    )
+
+
 def compressed_qsa_slot_mapping(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
@@ -390,6 +417,60 @@ def _build_qsa_metadata_kernel(
             tl.extra.cuda.gdc_launch_dependents()
 
 
+_QSA_WRITE_DUMP_LEFT = 40
+
+
+def _qsa_write_dump(
+    num_tokens: int,
+    num_reqs: int,
+    compress_ratio: int,
+    circular_buffer_size: int,
+    logical_positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    query_start_loc_cpu: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> None:
+    """One-shot view of what a QSA metadata build actually writes."""
+    global _QSA_WRITE_DUMP_LEFT
+    if _QSA_WRITE_DUMP_LEFT <= 0:
+        return
+    _QSA_WRITE_DUMP_LEFT -= 1
+    try:
+        pos = logical_positions[:num_tokens]
+        mapped = pos >= 0
+        boundaries = int((((pos + 1) % compress_ratio == 0) & mapped).sum().item())
+        written = int((slot_mapping[:num_tokens] >= 0).sum().item())
+        head = slot_mapping[:4].tolist()
+        tail = slot_mapping[num_tokens - 4 : num_tokens].tolist()
+        qsl = query_start_loc_cpu[: num_reqs + 1].tolist()
+        seq = seq_lens[:num_reqs].tolist()
+        pmax = int(pos.max().item()) if num_tokens else -1
+        pmin = int(pos[mapped].min().item()) if mapped.any() else -1
+    except Exception as exc:  # noqa: BLE001 - diagnostic only
+        import logging
+
+        logging.getLogger(__name__).warning("[qsa-write] dump failed: %r", exc)
+        return
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "[qsa-write] n=%d reqs=%d ratio=%d ring=%d pos=[%d..%d] "
+        "boundaries=%d written=%d head=%s tail=%s qsl=%s seq=%s",
+        num_tokens,
+        num_reqs,
+        compress_ratio,
+        circular_buffer_size,
+        pmin,
+        pmax,
+        boundaries,
+        written,
+        head,
+        tail,
+        qsl,
+        seq,
+    )
+
+
 def build_qsa_metadata_triton(
     common_attn_metadata: CommonAttentionMetadata,
     token_to_req_buffer: torch.Tensor,
@@ -465,6 +546,16 @@ def build_qsa_metadata_triton(
     )
     if circular_buffer_size == 0 and compress_ratio == 1:
         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+    _qsa_write_dump(
+        num_tokens,
+        num_reqs,
+        compress_ratio,
+        circular_buffer_size,
+        logical_positions,
+        slot_mapping,
+        common_attn_metadata.query_start_loc_cpu,
+        common_attn_metadata.seq_lens,
+    )
     return token_to_req, logical_positions, visible_blocks, slot_mapping
 
 
@@ -532,6 +623,14 @@ def _build_qsa_metadata_torch(
         slot_mapping.masked_fill_(
             common_attn_metadata.slot_mapping[:num_tokens] < 0, -1
         )
+    _comp_dump(
+        "qsa",
+        num_tokens,
+        common_attn_metadata.block_table_tensor,
+        logical_positions,
+        slot_mapping,
+        compress_ratio,
+    )
     if k_work_metadata_buffer is not None:
         query_lens = (
             common_attn_metadata.query_start_loc[1:]

@@ -9,6 +9,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -42,8 +43,52 @@ from vllm.v1.worker.replayssm_utils import initialize_replayssm_ring_trackers
 from vllm.v1.worker.utils import AttentionGroup
 
 
+_MAMBA_ALIGN_DUMP_LEFT = 60
+
+
+def _mamba_align_dump(
+    input_batch: InputBatch,
+    state_idx: torch.Tensor,
+    src_col: torch.Tensor,
+    src_off: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    num_reqs: int,
+) -> None:
+    """One-shot view of the align-mode state migration for this step."""
+    global _MAMBA_ALIGN_DUMP_LEFT
+    if _MAMBA_ALIGN_DUMP_LEFT <= 0:
+        return
+    _MAMBA_ALIGN_DUMP_LEFT -= 1
+    try:
+        slots = input_batch.idx_mapping[:num_reqs].tolist()
+        dst = state_idx[slots].tolist()
+        src = src_col[slots].tolist()
+        off = src_off[slots].tolist()
+        computed = num_computed_tokens[slots].tolist()
+        sched = input_batch.num_scheduled_tokens[: input_batch.num_reqs].tolist()
+        prefilling = input_batch.is_prefilling_np[: input_batch.num_reqs].tolist()
+    except Exception as exc:  # noqa: BLE001 - diagnostic only
+        logger.warning("[mamba-align] dump failed: %r", exc)
+        return
+    logger.warning(
+        "[mamba-align] slots=%s dst_col=%s src_col=%s src_off=%s computed=%s "
+        "scheduled=%s prefilling=%s",
+        slots,
+        dst,
+        src,
+        off,
+        computed,
+        sched,
+        prefilling,
+    )
+
+
+logger = init_logger(__name__)
+
+
 @dataclass
 class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
+    """Attention metadata shared by every Mamba-hybrid model state."""
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
@@ -240,6 +285,14 @@ class MambaHybridModelState(DefaultModelState):
             BLOCK_SIZE=block,
             MAMBA_BLOCK_SIZE=mamba_spec.block_size,
         )
+        _mamba_align_dump(
+            input_batch,
+            self._mamba_state_idx_gpu,
+            self._mamba_src_col_gpu,
+            self._mamba_src_off_gpu,
+            num_computed_tokens,
+            num_reqs,
+        )
 
         if replayssm is not None:
             replayssm.reset_new_slots(
@@ -255,6 +308,13 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
+        for i in range(num_reqs):
+            slot = int(input_batch.idx_mapping[i])
+            ctx.verify_state_copy(
+                slot,
+                int(self._mamba_src_col_gpu[slot]),
+                int(self._mamba_state_idx_gpu[slot]),
+            )
 
     def prepare_attn(
         self,

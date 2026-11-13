@@ -10,6 +10,7 @@ import torch
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
@@ -33,6 +34,57 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
 FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
+
+logger = init_logger(__name__)
+
+
+_GDN_STATE_DUMP_LEFT = 60
+
+
+def _gdn_state_dump(
+    m,
+    block_table_tensor: torch.Tensor,
+    context_lens: torch.Tensor,
+    query_lens_cpu: torch.Tensor,
+    num_prefills: int,
+    num_decodes: int,
+) -> None:
+    """One-shot per-slice view of the recurrent state a prefill slice uses."""
+    global _GDN_STATE_DUMP_LEFT
+    if _GDN_STATE_DUMP_LEFT <= 0:
+        return
+    _GDN_STATE_DUMP_LEFT -= 1
+    n = int(m.num_reqs)
+    try:
+        slots = block_table_tensor[:n, 0].tolist()
+        init = (context_lens[:n] > 0).tolist()
+        ctx = context_lens[:n].tolist()
+        qlen = query_lens_cpu[:n].tolist()
+        seq = m.seq_lens[:n].tolist() if m.seq_lens is not None else None
+        upper = (
+            m.seq_lens_cpu_upper_bound[:n].tolist()
+            if m.seq_lens_cpu_upper_bound is not None
+            else None
+        )
+        req_idx = m.req_idx[:n].tolist() if m.req_idx is not None else None
+    except Exception as exc:  # noqa: BLE001 - diagnostic only
+        logger.warning("[gdn-state] dump failed: %r", exc)
+        return
+    logger.warning(
+        "[gdn-state] n=%d p=%d d=%d req_idx=%s slot=%s init=%s ctx=%s qlen=%s "
+        "seq=%s upper=%s prefilling=%s",
+        int(m.num_actual_tokens),
+        num_prefills,
+        num_decodes,
+        req_idx,
+        slots,
+        init,
+        ctx,
+        qlen,
+        seq,
+        upper,
+        None if m.is_prefilling is None else m.is_prefilling[:n].tolist(),
+    )
 
 
 def plan_flashinfer_checkpoints(
@@ -583,6 +635,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if num_prefills > 0:
             context_lens_tensor = m.compute_num_computed_tokens()
             has_initial_state = context_lens_tensor > 0
+            _gdn_state_dump(
+                m,
+                block_table_tensor,
+                context_lens_tensor,
+                query_lens_cpu,
+                num_prefills,
+                num_decodes,
+            )
             if spec_sequence_masks_cpu is not None:
                 has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
                 assert non_spec_query_start_loc_cpu is not None

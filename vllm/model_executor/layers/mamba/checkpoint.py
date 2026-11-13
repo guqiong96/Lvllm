@@ -81,6 +81,54 @@ def _gather_checkpoint_state_indices(
     )
 
 
+_CKPT_DUMP_LEFT = 40
+_CKPT_WHY_LEFT = 10
+
+
+def _ckpt_why(tag, m, cache_config, spec, extra=None):
+    global _CKPT_WHY_LEFT
+    if _CKPT_WHY_LEFT <= 0:
+        return
+    _CKPT_WHY_LEFT -= 1
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "[ckpt-why] %s n=%d reqs=%d hash=%s align_tok=%s ckpt_align=%s "
+        "ckpt_blocks=%d extra=%s",
+        tag,
+        m.num_actual_tokens,
+        m.num_reqs,
+        cache_config.hash_block_size,
+        cache_config.cache_hit_alignment_tokens,
+        spec.prefill_checkpoint_alignment,
+        spec.num_prefill_checkpoint_blocks,
+        extra,
+    )
+
+
+def _ckpt_dump(tag: str, m, request_rows, query_lens, seq_lens, offsets, cols, state_idx):
+    global _CKPT_DUMP_LEFT
+    if _CKPT_DUMP_LEFT <= 0:
+        return
+    _CKPT_DUMP_LEFT -= 1
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "[ckpt] %s n=%d rows=%s qlen=%s seq=%s pid=%d step_start=%s "
+        "offsets=%s cols=%s state_idx=%s",
+        tag,
+        m.num_actual_tokens,
+        request_rows,
+        query_lens,
+        seq_lens,
+        m.num_reqs,
+        m.parent_query_starts,
+        offsets,
+        cols,
+        state_idx.tolist() if hasattr(state_idx, "tolist") else state_idx,
+    )
+
+
 @dataclass
 class MambaPrefillCheckpointMetadata:
     checkpoint_offsets: torch.Tensor
@@ -125,15 +173,18 @@ class MambaPrefillCheckpointBuilder:
         m: CommonAttentionMetadata,
         request_rows: list[int],
     ) -> MambaPrefillCheckpointMetadata | None:
-        if self.vllm_config.cache_config.mamba_cache_mode != "align":
+        cache_config = self.vllm_config.cache_config
+        if cache_config.mamba_cache_mode != "align":
+            _ckpt_why("mode", m, cache_config, self.kv_cache_spec)
             return None
         if self.kv_cache_spec.num_prefill_checkpoint_blocks == 0:
+            _ckpt_why("no-blocks", m, cache_config, self.kv_cache_spec)
             return None
-        cache_config = self.vllm_config.cache_config
         hash_block_size = cache_config.hash_block_size
         cache_hit_alignment_tokens = cache_config.cache_hit_alignment_tokens
         if hash_block_size is None or cache_hit_alignment_tokens is None:
             # Unresolved only for the minimal KV cache built for profiling.
+            _ckpt_why("unresolved", m, cache_config, self.kv_cache_spec)
             return None
         assert m.seq_lens_cpu_upper_bound is not None
         all_query_lens = m.query_start_loc_cpu.diff().tolist()
@@ -156,6 +207,14 @@ class MambaPrefillCheckpointBuilder:
             num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
         )
         if not any(checkpoint_offsets):
+            _ckpt_why(
+                "no-offsets", m, cache_config, self.kv_cache_spec,
+                extra=dict(
+                    rows=request_rows, qlen=query_lens,
+                    seq=[seq_lens[r] for r in request_rows],
+                    step=m.parent_query_starts,
+                ),
+            )
             return None
         checkpoint_offsets_tensor = async_tensor_h2d(
             checkpoint_offsets,
@@ -168,11 +227,22 @@ class MambaPrefillCheckpointBuilder:
         checkpoint_cols_tensor = async_tensor_h2d(
             checkpoint_cols, dtype=torch.int64, device=m.query_start_loc.device
         )
+        state_indices = _gather_checkpoint_state_indices(
+            m.block_table_tensor, request_rows_tensor, checkpoint_cols_tensor
+        )
+        _ckpt_dump(
+            "plan",
+            m,
+            request_rows,
+            query_lens,
+            [seq_lens[row] for row in request_rows],
+            checkpoint_offsets,
+            checkpoint_cols,
+            state_indices,
+        )
         return MambaPrefillCheckpointMetadata(
             checkpoint_offsets_tensor,
-            _gather_checkpoint_state_indices(
-                m.block_table_tensor, request_rows_tensor, checkpoint_cols_tensor
-            ),
+            state_indices,
             offsets=checkpoint_offsets,
             query_lens=query_lens,
             request_rows=request_rows_tensor,

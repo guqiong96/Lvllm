@@ -1280,6 +1280,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if isinstance(metas, list):
             return self._forward_super_chunk(hidden_states, metas)
         return self._forward_method(hidden_states)
+        return self._forward_method(hidden_states)
 
     def _forward_super_chunk(
         self,
@@ -1302,11 +1303,46 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         ctx = get_forward_context()
         out = torch.empty_like(hidden_states)
         offset = 0
+        # Debug (VLLM_DEBUG_NAN_STAGES): a slice whose kernel left rows
+        # unwritten shows up as NaN inside out[lo:hi] while the rows before it
+        # are fine. Print the slice index, its row range and the first bad row,
+        # so the failing slice can be compared with the one before it.
+        probe = bool(os.environ.get("VLLM_DEBUG_NAN_STAGES"))
+        _seen = getattr(self, "_dbg_seen", None)
+        if _seen is None:
+            _seen = set()
+            self._dbg_seen = _seen
         for index, m in enumerate(metas):
             n = m.num_actual_tokens
             lo, hi = offset, offset + n
             with override_forward_context(slice_forward_context(ctx, index, [self.prefix])):
                 out[lo:hi] = self._forward_method(hidden_states[lo:hi])
+            if probe:
+                import torch as _torch
+
+                if not _torch.cuda.is_current_stream_capturing() and index not in _seen:
+                    _seen.add(index)
+                    _cq = getattr(m, "prefill_query_start_loc_cpu", None)
+                    _st = getattr(m, "prefill_state_indices", None)
+                    print(
+                        f"[gdn-meta] index={index}/{len(metas)} n={n} "
+                        f"qsl={None if _cq is None else _cq.tolist()[:6]} "
+                        f"state_idx={None if _st is None else _st.tolist()[:6]}",
+                        flush=True,
+                    )
+                if not _torch.cuda.is_current_stream_capturing():
+                    bad = ~_torch.isfinite(out[lo:hi])
+                    if bool(bad.any()):
+                        first = int(bad.any(dim=-1).nonzero().flatten()[0])
+                        src_bad = ~_torch.isfinite(hidden_states[lo:hi])
+                        print(
+                            f"[gdn-slice] index={index}/{len(metas)} n={n} "
+                            f"rows=[{lo},{hi}) first_bad_row={lo + first} "
+                            f"n_bad={int(bad.sum())} "
+                            f"in_bad={int(src_bad.sum())} "
+                            f"in_first={int(src_bad.any(dim=-1).nonzero().flatten()[0]) if bool(src_bad.any()) else -1}",
+                            flush=True,
+                        )
             offset = hi
         return out
 
@@ -2137,6 +2173,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
             # Init cache
             ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+            if os.environ.get("VLLM_DEBUG_NAN_STAGES"):
+                import torch as _torch
+
+                if not _torch.cuda.is_current_stream_capturing():
+                    _st = ssm_state[prefill_state_indices]
+                    print(
+                        f"[gdn-store] init={prefill_has_initial_state.tolist()[:4]} "
+                        f"idx={prefill_state_indices.tolist()[:4]} "
+                        f"in_finite={bool(_torch.isfinite(initial_state).all())} "
+                        f"out_len={last_recurrent_state.shape} "
+                        f"stored_finite={bool(_torch.isfinite(_st).all())} "
+                        f"stored_bad={int((~_torch.isfinite(_st)).sum())}",
+                        flush=True,
+                    )
 
             if split_non_spec and prefill_in_place:
                 core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)

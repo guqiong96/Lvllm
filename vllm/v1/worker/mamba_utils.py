@@ -38,6 +38,8 @@ from vllm.v1.worker.replayssm_utils import (
 
 logger = init_logger(__name__)
 
+_STATE_VERIFY_LEFT = 24
+
 # 16 saturates HBM on H100/GB200 across the reqs=8..128 range in
 # microbenchmarks
 _TEMPORAL_TILES = 16
@@ -1040,6 +1042,7 @@ class MambaSpecDecodeGPUContext:
         aligned_index_block_tables: list[torch.Tensor],
     ) -> None:
         idx = 0
+        self._dbg_states = []
         assert len(block_tables) == self.num_groups, (
             f"expected {self.num_groups} block tables, got {len(block_tables)}"
         )
@@ -1074,6 +1077,10 @@ class MambaSpecDecodeGPUContext:
                     )
                 for state_type_idx, copy_func in enumerate(state_copy_funcs):
                     state = kv_caches[state_type_idx]
+                    self._dbg_states.append(
+                        (layer_name, state_type_idx, state, group_local_idx,
+                         copy_func is get_conv_copy_spec)
+                    )
                     # Base address
                     self.state_base_addrs[idx] = _reinterpret_u64_as_i64(
                         state.data_ptr()
@@ -1178,6 +1185,7 @@ class MambaSpecDecodeGPUContext:
             f"all mamba block tables must share stride(0), got {strides}"
         )
         self.block_table_stride_req = int(next(iter(strides)))
+        self._dbg_block_tables = list(block_tables)
         for i, (bt, aligned_bt) in enumerate(
             zip(block_tables, aligned_index_block_tables)
         ):
@@ -1193,6 +1201,33 @@ class MambaSpecDecodeGPUContext:
             )
 
         self.is_initialized = True
+
+    def verify_state_copy(
+        self, req_idx: int, src_col: int, dst_col: int
+    ) -> None:
+        """Debug: report whether the precopy actually moved every state."""
+        global _STATE_VERIFY_LEFT
+        if _STATE_VERIFY_LEFT <= 0 or src_col < 0 or src_col == dst_col:
+            return
+        _STATE_VERIFY_LEFT -= 1
+        rows = []
+        for layer_name, state_type, state, group, is_conv in self._dbg_states:
+            bt = self._dbg_block_tables[group]
+            src_b = int(bt[req_idx, src_col].item())
+            dst_b = int(bt[req_idx, dst_col].item())
+            d = state[dst_b]
+            s_ = state[src_b]
+            max_diff = float((d.float() - s_.float()).abs().max().item())
+            dst_nan = int(torch.isnan(d).sum().item())
+            rows.append(
+                f"{layer_name.split('.')[-2]}.{state_type}"
+                f"{'c' if is_conv else 's'}:{src_b}->{dst_b}"
+                f" dmax={max_diff:.3g} nan={dst_nan}"
+            )
+        logger.warning(
+            "[state-copy] req=%d src=%d dst=%d n=%d | %s",
+            req_idx, src_col, dst_col, len(rows), " ".join(rows[:6]),
+        )
 
     def compute_aligned_state_indices(
         self,

@@ -34,6 +34,11 @@ from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.utils.lk_moe_env import get_super_chunk_size
+
+# One-shot admission log: how much of a prompt the cache actually reused.
+_HIT_LOG_LEFT = [20]
+# One-shot log of the Mamba block-aligned prefill split decisions.
+_SPLIT_LOG_LEFT = [60]
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -929,9 +934,24 @@ class Scheduler(SchedulerInterface):
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
+                _requested = num_new_tokens
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+                if _SPLIT_LOG_LEFT[0] > 0 and request.num_prompt_tokens > 1000:
+                    _SPLIT_LOG_LEFT[0] -= 1
+                    logger.warning(
+                        "[split] req=%s start=%d want=%d got=%d block=%d "
+                        "prompt=%d tokens=%d junction=%s",
+                        request.request_id[-12:],
+                        request.num_computed_tokens,
+                        _requested,
+                        num_new_tokens,
+                        self.cache_config.block_size,
+                        request.num_prompt_tokens,
+                        request.num_tokens,
+                        request.shared_prefix_boundary,
+                    )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1361,6 +1381,19 @@ class Scheduler(SchedulerInterface):
                         connector_prefix_cache_hits = 0
                         num_computed_tokens = 0
                         load_kv_async = False
+
+                    if _HIT_LOG_LEFT[0] > 0:
+                        _HIT_LOG_LEFT[0] -= 1
+                        logger.warning(
+                            "[hit] req=%s prompt=%d hit=%d new_local=%d "
+                            "external=%d replay_window=%d",
+                            request.request_id,
+                            request.num_tokens,
+                            num_computed_tokens,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                            self.prefix_replay_tokens,
+                        )
 
                     # Include encoder inputs needed to replay the prefix tail.
                     ec_computed_tokens = num_computed_tokens

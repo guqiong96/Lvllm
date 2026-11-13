@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import torch
+
 import numpy as np
 
 __all__ = [
@@ -194,6 +196,7 @@ def mamba_slice_bounds(plan, common_attn_metadata, kv_cache_spec):
     """
     blocks = getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) or 0
     if blocks <= 0:
+        # No exporter to feed: the block grid would only widen the kernel call.
         return plan
     lengths = common_attn_metadata.query_start_loc_cpu.diff().tolist()
     return compute_token_bounds(
@@ -361,3 +364,52 @@ def slice_count_of(attn_metadata, layer_name) -> int | None:
     if not isinstance(own, list):
         return None
     return len(own)
+
+
+def slice_attn_metadata(ctx, index: int):
+    """This step's metadata narrowed to one plan slice.
+
+    The runner-level walk below runs the whole model per slice, which is how the
+    reference (SGLang) keeps every kernel inside its own chunk: components do not
+    each need their own slicing path, and no buffer is ever handed a row range
+    wider than the engine's inner width. The per-slice narrowing already exists
+    for the components that do slice themselves -- it is the same view.
+    """
+    from vllm.forward_context import slice_forward_context
+
+    attn_metadata = ctx.attn_metadata
+    if not isinstance(attn_metadata, dict):
+        return attn_metadata
+    names = [
+        name
+        for name, value in attn_metadata.items()
+        if isinstance(value, list) and len(value) > index
+    ]
+    if not names:
+        return attn_metadata
+    return slice_forward_context(ctx, index, names).attn_metadata
+
+
+def slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int):
+    """The token-axis inputs of one slice.
+
+    Only the leading token axis is cut: positions, ids and embeds are
+    per-token; everything else (weights, caches) is shared. ``total`` is the
+    padded width so a slice that runs past the real tokens is not requested.
+    """
+    out = dict(model_inputs)
+    hi = min(hi, total)
+    for key in ("input_ids", "positions", "inputs_embeds"):
+        value = out.get(key)
+        if not (isinstance(value, torch.Tensor) and value.ndim >= 1):
+            continue
+        if value.ndim == 1 and value.shape[0] == total:
+            out[key] = value[lo:hi]
+        elif value.shape[0] == total:
+            out[key] = value[lo:hi]
+        elif value.ndim >= 2 and value.shape[-1] == total:
+            # M-RoPE keeps positions as (3, num_tokens): the token axis is last.
+            out[key] = value[..., lo:hi]
+        else:
+            out[key] = value
+    return out

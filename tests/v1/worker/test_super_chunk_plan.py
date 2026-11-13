@@ -92,6 +92,15 @@ def test_cut_inside_a_request_snaps_to_its_own_ratio_grid():
         assert (lo - starts[owner]) % 4 == 0, (lo, starts[owner])
 
 
+def test_plan_supports_indexing_and_slicing():
+    # The plan is iterated and sliced across worker code; both must work so a
+    # helper never has to know it is not a plain list.
+    plan = plan_from_num_scheduled_tokens([900, 130], 512)
+    assert plan[0] == (0, 512)
+    assert plan[:2] == plan.bounds[:2]
+    assert list(plan)[-1] == plan.bounds[-1]
+
+
 def test_packing_that_does_not_add_up_raises():
     try:
         compute_token_bounds(100, 64, [40])

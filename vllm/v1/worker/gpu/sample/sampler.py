@@ -39,6 +39,9 @@ from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from vllm.v1.worker.gpu.states import RequestState
 
 
+_DBG_LEFT = [4]  # one-shot NaN probe budget
+
+
 class Sampler:
     def __init__(
         self,
@@ -145,6 +148,24 @@ class Sampler:
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.compute_nans else None
+
+        import os as _os
+
+        if _os.environ.get("VLLM_DEBUG_NAN_LOGITS") and _DBG_LEFT[0] > 0:
+            _bad = ~torch.isfinite(logits)
+            if bool(_bad.any()):
+                _DBG_LEFT[0] -= 1
+                _rows = _bad.any(dim=1).nonzero().flatten().tolist()
+                _first = _bad.nonzero()[:4].tolist()
+                print(
+                    f"[nan-probe] logits={tuple(logits.shape)} dtype={logits.dtype} "
+                    f"bad={int(_bad.sum())} rows_with_bad={_rows[:8]} "
+                    f"first_idx={_first} "
+                    f"finite_max={torch.nan_to_num(logits, nan=-1e30, posinf=-1e30).max().item():.4g} "
+                    f"queue_lens={input_batch.num_scheduled_tokens[:4].tolist()} "
+                    f"computed={input_batch.num_computed_prefill_tokens_np[:4].tolist()}",
+                    flush=True,
+                )
 
         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
 
