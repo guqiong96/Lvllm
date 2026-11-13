@@ -318,8 +318,20 @@ def _install_nan_stage_probe(model) -> None:
 
     for mod_name, module in model.named_modules():
         cls_name = type(module).__name__
-        if any(k in cls_name.lower() for k in keys) or module is model:
-            module.register_forward_hook(make_hook(cls_name, mod_name))
+        # A decoder layer itself is hooked too: its submodules can all be clean
+        # while the layer's output is not, because the residual add and the
+        # slice stitching happen outside them (qwen38_tp2_3090, 2026-11-13:
+        # layer 1's input had 9 non-finite rows starting exactly at the slice
+        # boundary while no layer-0 submodule reported anything).
+        is_layer = (
+            mod_name.count(".") == 3
+            and ".layers." in mod_name
+            and mod_name.rsplit(".", 1)[-1].isdigit()
+        )
+        if any(k in cls_name.lower() for k in keys) or module is model or is_layer:
+            module.register_forward_hook(
+                make_hook("DecoderLayer" if is_layer else cls_name, mod_name)
+            )
 
 
 

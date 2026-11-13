@@ -452,6 +452,43 @@ def fi_chunk_gated_delta_rule(
         return result.unsqueeze(0), None
 
 
+_PROBE = bool(os.environ.get("VLLM_DEBUG_NAN_STAGES"))
+_PROBE_LEFT = 40  # a slice chain x 48 layers would drown the log
+
+
+def _gdn_probe(tag: str, value, axis: int | None = 0) -> None:
+    """Per-stage finiteness of one GDN prefill call (VLLM_DEBUG_NAN_STAGES).
+
+    The service's long-prompt NaN starts somewhere in the prefill and only
+    surfaces at the logits, so each stage of one call is reported separately:
+    conv, the post-conv q/k/v/g, and the recurrent kernel's output. A run that
+    prints `conv_out amax=0` and then `core_out nonfinite=...` names the stage
+    that produced the damage.
+    """
+    global _PROBE_LEFT
+    if not isinstance(value, torch.Tensor) or value.numel() == 0:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    bad = int((~torch.isfinite(value)).sum())
+    if bad == 0:
+        if _PROBE_LEFT <= 0:
+            return
+        _PROBE_LEFT -= 1
+    amax = float(value.detach().abs().max())
+    rows = ""
+    if axis is not None and value.dim() > axis:
+        per_row = (~torch.isfinite(value.detach())).movedim(axis, 0).flatten(1).any(1)
+        idx = per_row.nonzero().flatten()
+        if idx.numel():
+            rows = f" bad_rows={idx[:4].tolist()}..{int(idx[-1])} rows={idx.numel()}"
+    print(
+        f"[gdn-stage] {tag} shape={tuple(value.shape)} amax={amax:.4g} "
+        f"nonfinite={bad}{rows}",
+        flush=True,
+    )
+
+
 @CustomOp.register("chunk_gated_delta_rule")
 class ChunkGatedDeltaRule(CustomOp):
     def __init__(self) -> None:
@@ -1277,6 +1314,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> torch.Tensor:
         raw = get_forward_context().attn_metadata
         metas = raw.get(self.prefix) if isinstance(raw, dict) else None
+        if _PROBE and hidden_states.shape[0] >= 256:
+            _gdn_probe(f"{self.prefix}:layer_in", hidden_states, axis=0)
         if isinstance(metas, list):
             return self._forward_super_chunk(hidden_states, metas)
         return self._forward_method(hidden_states)
@@ -1978,6 +2017,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+            if _PROBE and attn_metadata.num_actual_tokens >= 256:
+                _gdn_probe("conv_in", mixed_qkv_non_spec_T, axis=1)
             # - "cache_indices" updates the conv_state cache in positions
             #   pointed to by "state_indices_tensor"
             mixed_qkv_non_spec = causal_conv1d_fn(
@@ -1991,6 +2032,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 query_start_loc=non_spec_query_start_loc,
                 metadata=attn_metadata,
             ).transpose(0, 1)
+            if _PROBE and attn_metadata.num_actual_tokens >= 256:
+                _gdn_probe("conv_out", mixed_qkv_non_spec)
         elif attn_metadata.num_decodes > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec = causal_conv1d_update(
@@ -2060,6 +2103,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             value_non_spec = value_non_spec.unsqueeze(0)
             g_non_spec = g_non_spec.unsqueeze(0)
             beta_non_spec = beta_non_spec.unsqueeze(0)
+            if _PROBE and attn_metadata.num_actual_tokens >= 256:
+                _gdn_probe("q", query_non_spec, axis=1)
+                _gdn_probe("k", key_non_spec, axis=1)
+                _gdn_probe("v", value_non_spec, axis=1)
+                _gdn_probe("g", g_non_spec, axis=1)
+                _gdn_probe("beta", beta_non_spec, axis=1)
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
                 mixed_qkv_non_spec
@@ -2171,6 +2220,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     use_qk_l2norm_in_kernel=False,
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
                 )
+            if _PROBE and attn_metadata.num_actual_tokens >= 256:
+                _gdn_probe("core_out", core_attn_out_non_spec, axis=1)
+                _gdn_probe("initial_state", initial_state, axis=None)
             # Init cache
             ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
             if os.environ.get("VLLM_DEBUG_NAN_STAGES"):
