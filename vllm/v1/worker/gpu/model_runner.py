@@ -1906,7 +1906,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # reserved 2.83 GiB of transient for a path it never runs. Only a run
         # that will be captured is refused, because a FULL graph replays one
         # shape and cannot walk slices.
-        if not input_batch.has_prefill:
+        if dummy_run:
+            # `has_prefill` cannot be used for a dummy batch: the factory
+            # hard-codes it to False (input_batch.py:216), so the check below
+            # never fired for profiling and silently un-did this fix
+            # (bd99752dc7) -- the 2x5060Ti peak stayed at 2.83 GiB for SUB_M
+            # 32768 and dropped to 1.48 GiB at 16384, i.e. it tracked the wide
+            # row count, which a slice walk does not do. For a dummy batch the
+            # prefill test is the shape: a wide dummy has >1 token per request,
+            # a uniform-decode dummy has exactly one.
+            if input_batch.num_tokens <= input_batch.num_reqs:
+                return None
+        elif not input_batch.has_prefill:
             return None
         if dummy_run and capture_dummy:
             return None
