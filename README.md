@@ -107,14 +107,22 @@ defect with its own root cause, not by a recipe drift:
   4-token completion), so its numbers are not publishable.
 - `serve_dsv41_tp2_3090.sh` and its four variants: the boot OOM is fixed, and the
   gate passes at median ppl 5.025 (lsglang 5.217) with the GPU-prefill tier
-  disabled -- but with the tier on, the first long prompt faults inside lk_moe's
-  cutlass prefill, and tier-off costs 8x prefill (112 t/s at 32K vs ~900).
+  disabled -- but with the tier on, the first long prompt faults, and tier-off
+  costs 8x prefill (112 t/s at 32K vs ~900). The fault is localised to the MLA
+  prefill's SWA KV gather on an 8000-token chunk: per-stage synchronisations
+  report `mla.prefill.enter:8000` clean and `mla.kv_gather.done:8000` failed,
+  while every warmup width up to 1023 is clean. lk_moe's cutlass prefill only
+  sees it downstream -- its own entry sync already fails on that call.
 - `serve_glm53_tp2_3090.sh`: the profile run OOMs while sizing the KV cache, so
   the reported "available KV" (0.98 GiB against 3.06 GiB needed) is an artifact;
   the reference fits the same 262,144-token context at the same memory fraction.
-- `serve_qwen38_tp2_3090.sh` / `..._mtp...`: long prompts return NaN logprobs
-  from the recurrent (GDN) path when a prefill step is sliced; see
-  `bugs/2026-11-12_superchunk-last-slice-nan-logits.md` in the ops tree.
+- `serve_qwen38_tp2_3090.sh` / `..._mtp...`: the long-prompt defect is closed -- a
+  prompt whose prefill step is wider than the inner chunk used to return HTTP 400
+  with NaN `prompt_logprobs`, and now returns 200. A sliced step used to run the
+  PLE short convolution per slice; every attention group now exposes its
+  whole-step metadata and that convolution runs once on it, while GDN and QSA
+  stay sliced as the reference does. The gate reads median ppl 5.506 against
+  lsglang's 5.573. The plain mirror's speed numbers are still to be taken.
 - `serve_glm53_tp4_3090.sh` needs four GPUs; only the 3090 pair is free here.
 
 ### Reference hardware
