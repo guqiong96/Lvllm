@@ -2447,6 +2447,25 @@ class RoutedExperts(PluggableLayer):
                 hidden_states.is_contiguous(),
                 getattr(drv, "topk", "?"),
             )
+        if os.environ.get("LK_SYNC_STAGES", "0") == "1":
+            # Stage marker: everything queued before the MoE prefill must have
+            # finished. The last "[sync-stage] ok" line names the stage the
+            # asynchronous fault is *after* (see flashmla._sync_stage).
+            _seen = getattr(self, "_sync_seen", None)
+            if _seen is None:
+                _seen = set()
+                self._sync_seen = _seen
+            if "moe.prefill.enter" not in _seen:
+                _seen.add("moe.prefill.enter")
+                if not torch.cuda.is_current_stream_capturing():
+                    try:
+                        torch.cuda.synchronize()
+                        logger.info("[sync-stage] ok moe.prefill.enter %s rows=%d",
+                                    self.layer_name, int(hidden_states.shape[0]))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error("[sync-stage] FAIL moe.prefill.enter %s: %s",
+                                     self.layer_name, str(exc)[:120])
+                        raise
         _dump = os.environ.get("LK_DUMP_PREFILL")
         _rows = int(hidden_states.shape[0])
         _seen = getattr(self, "_dumped_rows", None)

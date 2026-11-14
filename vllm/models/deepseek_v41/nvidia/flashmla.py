@@ -93,6 +93,34 @@ class DeepseekSparseSWAFlashMLABackend(DeepseekSparseSWABackend):
         return DeepseekSparseSWAFlashMLAMetadataBuilder
 
 
+
+_SYNC_STAGES = os.environ.get("LK_SYNC_STAGES", "0") == "1"
+_SYNC_SEEN: set[str] = set()
+
+
+def _sync_stage(tag: str) -> None:
+    """Block until every kernel queued so far has finished, and say so.
+
+    An asynchronous illegal access only surfaces at the next sync/copy, so
+    "which API reported it" is not "which kernel did it" (2026-11-14: the MoE
+    call and the prompt-logprob recompute both looked guilty in turn). With
+    this, the last tag printed is the last stage that *completed*; the fault is
+    in the next one.
+    """
+    if not _SYNC_STAGES or tag in _SYNC_SEEN:
+        return
+    _SYNC_SEEN.add(tag)
+    import torch as _ts
+
+    if _ts.cuda.is_current_stream_capturing():
+        return
+    try:
+        _ts.cuda.synchronize()
+        print(f"[sync-stage] ok {tag}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[sync-stage] FAIL {tag}: {str(exc)[:120]}", flush=True)
+        raise
+
 class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
     """FlashMLA sparse MLA attention layer for DeepSeek V4.1 (CUDA)."""
 
@@ -349,6 +377,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         num_prefill_tokens = swa_metadata.num_prefill_tokens
         num_decodes = swa_metadata.num_decodes
         num_decode_tokens = swa_metadata.num_decode_tokens
+        _sync_stage("mla.prefill.enter")
 
         # Use pre-computed prefill metadata.
         seq_lens = swa_metadata.prefill_seq_lens
@@ -456,11 +485,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 block_size=swa_metadata.block_size,
                 offset=chunk_N,
             )
+            _sync_stage("mla.kv_gather.done")
 
             # Combine the topk indices and SWA indices for gathered KV cache
             combined_indices_out = combined_indices_out[:chunk_tokens]
             combined_lens_out = combined_lens_out[:chunk_tokens]
 
+            _sync_stage("mla.before_combine")
             combined_indices, combined_lens = combine_topk_swa_indices(
                 topk_indices[query_start:query_end],
                 query_start_loc[
