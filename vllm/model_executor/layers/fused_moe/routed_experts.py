@@ -2455,16 +2455,21 @@ class RoutedExperts(PluggableLayer):
             if _seen is None:
                 _seen = set()
                 self._sync_seen = _seen
-            if "moe.prefill.enter" not in _seen:
-                _seen.add("moe.prefill.enter")
+            # The one-shot key carries the row count on purpose: keyed by tag
+            # alone, the first call to claim "moe.prefill.enter" -- the profile
+            # run's bucket width -- silences every later call, and the run then
+            # reads as "all 80 MoE entries clean" while the wide call never
+            # printed at all.
+            _tag = f"moe.prefill.enter:{int(hidden_states.shape[0])}"
+            if _tag not in _seen:
+                _seen.add(_tag)
                 if not torch.cuda.is_current_stream_capturing():
                     try:
                         torch.cuda.synchronize()
-                        logger.info("[sync-stage] ok moe.prefill.enter %s rows=%d",
-                                    self.layer_name, int(hidden_states.shape[0]))
+                        logger.info("[sync-stage] ok %s %s", _tag, self.layer_name)
                     except Exception as exc:  # noqa: BLE001
-                        logger.error("[sync-stage] FAIL moe.prefill.enter %s: %s",
-                                     self.layer_name, str(exc)[:120])
+                        logger.error("[sync-stage] FAIL %s %s: %s",
+                                     _tag, self.layer_name, str(exc)[:120])
                         raise
         ev, gout = drv.prefill_gpu(hidden_states, topk_ids, topk_weights)
         torch.cuda.current_stream().wait_event(ev)
