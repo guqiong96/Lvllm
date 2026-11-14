@@ -139,6 +139,204 @@ def dummy(
     )
 
 
+def budget(
+    *,
+    rank: int,
+    total_consumed: int,
+    weights: int,
+    non_torch: int,
+    headroom: int,
+    cudagraphs: int,
+    requested: int,
+    kv: int,
+    live_baseline: float,
+    live_now: float,
+) -> None:
+    """Split ``total_consumed`` into the parts the boot identity can name.
+
+    ``residual`` here is an identity, not a guess: ``non_torch`` is defined as
+    the free-memory drop minus the torch-allocated growth, so
+
+        residual = total_consumed - weights - non_torch
+                 = (torch allocated growth) - weights
+
+    i.e. torch memory that is STILL ALLOCATED when the profile ends and that
+    ``weights_memory`` does not cover.  It comes straight out of the KV budget,
+    which is why a boot can offer far less KV than util appears to allow.
+    """
+    if not enabled():
+        return
+    if not _once(f"budget:{rank}"):
+        return
+    residual = total_consumed - weights - non_torch
+    print(
+        f"[vram] budget r{rank}: consumed={_gib(total_consumed)} = "
+        f"weights={_gib(weights)} + non_torch={_gib(non_torch)} "
+        f"+ residual={_gib(residual)}"
+        f"{'  <-- unattributed, charged against KV' if residual > _GiB // 4 else ''}",
+        flush=True,
+    )
+    print(
+        f"[vram] budget r{rank}: torch live {_gib(live_baseline)} -> {_gib(live_now)} "
+        f"(growth={_gib(live_now - live_baseline)}, weights={_gib(weights)}) "
+        f"| headroom={_gib(headroom)} graphs={_gib(cudagraphs)} kv={_gib(kv)} "
+        f"of budget={_gib(requested)}",
+        flush=True,
+    )
+
+
+def owners(runner: object, *, min_mib: int = 64, top: int = 14) -> None:
+    """Name the biggest live tensors and who holds them (one-shot).
+
+    An unattributed multi-GiB residual is always one of three things: a buffer
+    sized by a capacity (max_model_len / max_num_batched_tokens) rather than by
+    a step, weights loaded outside the measured load window, or memory that is
+    not torch-tracked at all.  Shape tells them apart -- ``[max_model_len, k]``
+    in fp32 is unmissable -- so this prints shape, dtype and the attribute path
+    that holds each large tensor.  Anything reachable only through gc gets
+    ``unowned``, which is itself the answer (raw cudaMalloc or a dead reference).
+    """
+    if not enabled():
+        return
+    if not _once("owners"):
+        return
+    try:
+        _owners_inner(runner, min_mib=min_mib, top=top)
+    except Exception as e:  # a debug site must never cost the boot it is measuring
+        print(f"[vram] owners: unavailable ({type(e).__name__}: {e})", flush=True)
+
+
+def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
+    import gc
+
+    import torch
+
+    floor = min_mib * 1024 * 1024
+    held: dict[int, str] = {}
+
+    def note(tensor: object, name: str) -> None:
+        ptr = getattr(tensor, "data_ptr", None)
+        if callable(ptr):
+            try:
+                # Only CUDA tensors may claim a name here.  The qwen3.8 PLE
+                # ngram table is a 23.84 GiB *pinned host* parameter
+                # (ngram_embedding.py logs weight_device=cpu, pinned=True);
+                # letting it register put that impossible number on a CUDA row.
+                if getattr(tensor, "is_cuda", False):
+                    held[ptr()] = name
+            except Exception:
+                pass
+
+    def walk(obj: object, prefix: str, depth: int) -> None:
+        if obj is None or depth > 3:
+            return
+        for key, value in list(getattr(obj, "__dict__", {}).items()):
+            name = f"{prefix}.{key}"
+            if isinstance(value, torch.Tensor):
+                note(value, name)
+            elif isinstance(value, (list, tuple)):
+                for i, item in enumerate(value):
+                    if isinstance(item, torch.Tensor):
+                        note(item, f"{name}[{i}]")
+            elif value is not None and not isinstance(
+                value, (str, int, float, bool, bytes, dict)
+            ) and hasattr(value, "__dict__"):
+                cls = type(value).__name__
+                if depth < 3 and any(
+                    tag in cls or tag in key
+                    for tag in ("Runner", "Proposer", "Drafter", "Speculat", "spec", "draft")
+                ):
+                    walk(value, name, depth + 1)
+
+    walk(runner, "runner", 0)
+    model = getattr(runner, "model", None)
+    if model is not None:
+        for method in ("named_parameters", "named_buffers"):
+            try:
+                for name, tensor in getattr(model, method)():
+                    note(tensor, f"model.{name}")
+            except Exception:
+                pass
+
+    buckets: dict[tuple, list] = {}
+    # Keyed by STORAGE, not by tensor: numel() x element_size() is not a VRAM
+    # measurement.  Views would be counted once per view, and a quantized or
+    # lazily-sharded parameter can report a size larger than the card -- the
+    # qwen3.8 PLE ngram table says (160000768, 160) fp8 = 23.84 GiB while the
+    # whole card is 15.52 and torch's own live counter says 10.65.  The
+    # allocator's storage size is the number that can be summed.
+    seen: set[int] = set()
+    virtual: dict[str, int] = {}
+    for obj in gc.get_objects():
+        try:
+            if not isinstance(obj, torch.Tensor) or obj.is_meta or not obj.is_cuda:
+                continue
+            # Order matters: is_meta/is_cuda are safe on FakeTensor and
+            # FunctionalTensor (left behind by torch.compile tracing), data_ptr
+            # is not -- it raises RuntimeError on them.  Read everything inside
+            # the try, and never let one odd object abort the walk.
+            storage = obj.untyped_storage()
+            skey = storage.data_ptr()
+            size = storage.size()
+            name = held.get(obj.data_ptr(), "unowned")
+            key = (tuple(obj.shape), str(obj.dtype), name, str(obj.device))
+        except Exception:
+            continue
+        if skey in seen:
+            continue
+        seen.add(skey)
+        if size < floor:
+            continue
+        row = buckets.setdefault(key, [0, 0])
+        row[0] += 1
+        row[1] += size
+        try:
+            reported = obj.numel() * obj.element_size()
+        except Exception:
+            reported = size
+        if reported > 2 * max(size, 1) and reported > floor:
+            # a view or a quantized/lazy parameter: it does not hold `reported`
+            virtual[name] = virtual.get(name, 0) + reported
+
+    print(
+        f"[vram] owners: live cuda tensors >= {min_mib} MiB, grouped by "
+        f"(shape, dtype, holder), top {top} of {len(buckets)} groups",
+        flush=True,
+    )
+    total = 0
+    for (shape, dtype, name, device), (count, size) in sorted(
+        buckets.items(), key=lambda kv: -kv[1][1]
+    )[:top]:
+        if size > _device_total():
+            # Cannot be resident: a host/pinned or lazily-materialised tensor
+            # that still reports a CUDA storage.  Naming it is useful; summing
+            # it is not.
+            print(
+                f"[vram] owner {name}: {count} x {shape} {dtype} on {device} "
+                f"reports {_gib(size)} > the device -- host/pinned, NOT summed",
+                flush=True,
+            )
+            continue
+        total += size
+        print(
+            f"[vram] owner {name}: {count} x {shape} {dtype} on {device} "
+            f"= {_gib(size)}",
+            flush=True,
+        )
+    print(
+        f"[vram] owner listed above: {_gib(total)} of "
+        f"{_gib(sum(v[1] for v in buckets.values()))} in {len(buckets)} groups "
+        f"(sizes are allocator storage bytes)",
+        flush=True,
+    )
+    for name, reported in sorted(virtual.items(), key=lambda kv: -kv[1])[:6]:
+        print(
+            f"[vram] owner {name}: reports {_gib(reported)} but is a view or a "
+            f"quantized/lazy parameter -- NOT VRAM, do not add it in",
+            flush=True,
+        )
+
+
 def gate(key: str, why: str) -> None:
     """One line per (key, why): which branch a memory-lean path took, and why.
 
@@ -184,3 +382,14 @@ def step(*, tokens: int, seq_max: int | None, tag: str = "") -> None:
         f"frag={res - alloc:.2f}",
         flush=True,
     )
+
+
+def _device_total() -> int:
+    import torch
+
+    try:
+        return torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).total_memory
+    except Exception:
+        return 1 << 62

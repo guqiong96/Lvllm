@@ -875,6 +875,21 @@ class Worker(WorkerBase):
             tail=unrequested_memory,
             free_now=free_gpu_memory,
         )
+        vram_ledger.budget(
+            rank=getattr(self, "rank", 0),
+            total_consumed=profile_result.total_consumed,
+            weights=profile_result.weights_memory,
+            non_torch=profile_result.non_torch_increase,
+            headroom=profile_result.transient_peak_headroom,
+            cudagraphs=cudagraph_memory_estimate_applied,
+            requested=self.requested_memory,
+            kv=self.available_kv_cache_memory_bytes,
+            live_baseline=profile_result.before_create.torch_allocated,
+            live_now=profile_result.after_profile.torch_allocated,
+        )
+        # Names the residual above. Costs one gc walk of the worker process, so
+        # it only runs under LK_VRAM_LEDGER=1.
+        vram_ledger.owners(self.model_runner)
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",
             format_gib(self.init_snapshot.free_memory),
