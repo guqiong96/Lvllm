@@ -6,7 +6,13 @@
 # (memory/shared/launch.md §2):
 #   --max-num-seqs            <- --max-running-requests
 #   --max-num-batched-tokens  <- --chunked-prefill-size
-#   --gpu-memory-utilization  <- --mem-fraction-static
+#   --gpu-memory-utilization  <- NOT --mem-fraction-static.  sglang's fraction is
+#     (weights + KV) / capacity, with activations and cuda graphs OUTSIDE it
+#     (srt/arg_groups/memory_hook.py:58-61); vLLM's is the whole-device budget with
+#     the activation reservation subtracted INSIDE it (utils/mem_utils.py:336 ->
+#     v1/worker/gpu_worker.py:858) and an idle (1 - util) tail on top.  The same
+#     number means less KV here.  Size it, don't copy it:
+#       util >= (weights + non_kv + act_head + KV_needed) / total
 #   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
 #
 # --max-model-len mirrors the reference's --max-total-tokens (262144): the
@@ -15,11 +21,21 @@
 # the qwen3.8 scripts instead offload QSA KV with --qsa-kv-offload-host-size 8),
 # LK_GPU_PREFILL_QUANT is the one precision knob (lsglang 1.7.5); it replaces
 # the retired LK_GPU_PREFILL_SM120_W4A4, which now aborts the boot.
+#
+# --gpu-memory-utilization 0.95 (was 0.80).  Measured per rank on 2x5060Ti, 2026-11-14:
+# weights 5.58 + non_kv 1.18 + act_head 2.83 + KV_needed 3.44 = 13.03 of 15.52 GiB, so the
+# floor is util 0.84.  At 0.80 the boot refused 262144 (KV 2.51 GiB < 3.44) while 2.60 GiB
+# sat idle outside the budget.  0.95 booted 262144 (KV 4.84 GiB / 308,056 tokens) and ran a
+# 250K prefill in 105.6 s (2367 t/s); real transient peak-minus-alloc 1.84 GiB.  Both halves
+# are needed: without the PLE windowed pass running under a plan, a 625 MiB contiguous
+# request OOMs the first wide step at 0.95 (4.00 GiB reserved-but-unallocated).
+# memory/topics/vram.md
 
 #
-# PORT defaults to the reference port; override it only when another
-# instance holds that port, and record the deviation (the script itself stays
-# byte-identical to launch/sglang_serve_qwen38_5060ti.sh otherwise).
+# The port is a literal, not an env-with-default: an overridable port hides which
+# instance actually owns it.  8072, not the reference's 8070, because 8070 is held
+# by the lsglang production instance on this box -- the same deviation
+# serve_dsv41_tp2_5060ti.sh and serve_0731_dspark_tp2_5060ti.sh already record.
 
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
@@ -55,13 +71,13 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --served-model-name Qwen3.8-Flash-Next-NVFP4 \
   --host 0.0.0.0 \
-  --port "${PORT:-8070}" \
+  --port 8072 \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
   --max-model-len 262144 \
-  --gpu-memory-utilization 0.80 \
+  --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "mode": "VLLM_COMPILE"}' \
