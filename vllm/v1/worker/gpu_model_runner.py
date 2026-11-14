@@ -109,7 +109,10 @@ from vllm.sampling_params import SamplingType
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
 from vllm.tracing import instrument
-from vllm.utils import length_from_prompt_token_ids_or_embeds
+from vllm.utils import (
+    length_from_prompt_token_ids_or_embeds,
+    vram_ledger,
+)
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
@@ -4038,6 +4041,27 @@ class GPUModelRunner(
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        if vram_ledger.enabled():
+            # One line per distinct step width: this peak, not the profile's, is
+            # what the memory budget's tail has to cover.
+            _seq_max = None
+            try:
+                _n = len(scheduler_output.num_scheduled_tokens)
+                _seq_max = int(
+                    (
+                        self.input_batch.num_computed_tokens_cpu[:_n]
+                        + np.fromiter(
+                            scheduler_output.num_scheduled_tokens.values(),
+                            dtype=np.int32,
+                            count=_n,
+                        )
+                    ).max()
+                )
+            except Exception:  # noqa: BLE001 - diagnostics must never break a step
+                pass
+            vram_ledger.step(
+                tokens=int(num_scheduled_tokens), seq_max=_seq_max
+            )
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
@@ -5599,6 +5623,14 @@ class GPUModelRunner(
             # The current dummy run only covers LM execution, so we can skip it.
             # mm encoder dummy run may need to add in the future.
             return torch.tensor([]), torch.tensor([])
+
+        vram_ledger.dummy(
+            tokens=num_tokens,
+            is_profile=is_profile,
+            uniform_decode=uniform_decode,
+            profile_seq_lens=profile_seq_lens,
+            note=f"force_attention={force_attention}",
+        )
 
         assert (
             cudagraph_runtime_mode is None

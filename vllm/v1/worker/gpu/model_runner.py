@@ -72,6 +72,7 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
+from vllm.utils import vram_ledger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.lk_moe_env import lk_prefill_frozen_chunk
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
@@ -1076,6 +1077,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             raise ValueError(
                 "skip_attn must only be True for initial memory profiling."
             )
+        vram_ledger.dummy(
+            tokens=num_tokens,
+            is_profile=is_profile,
+            uniform_decode=uniform_decode,
+            profile_seq_lens=None,
+            skip_attn=skip_attn,
+            context_len=context_len,
+            note=f"reqs={min(num_tokens, self.max_num_reqs)}",
+        )
 
         # Create a dummy scheduler output. Standalone AR speculation adds
         # one correction slot per request during prefill. The scheduler
@@ -1935,6 +1945,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.super_chunk_inner,
             self.super_chunk_cut_align,
         )
+        vram_ledger.plan(
+            rows=plan.num_tokens,
+            inner=plan.inner,
+            slices=len(plan),
+            dummy=dummy_run,
+        )
         if os.environ.get("VLLM_DEBUG_NAN_STAGES") and not getattr(self, "_dbg_plan", False):
             self._dbg_plan = True
             print(
@@ -2585,6 +2601,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert self.pp_handler is not None
             return self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
+            )
+        if vram_ledger.enabled() and not dummy_run:
+            # Post-forward, so `peak` here is this step's own high-water mark:
+            # the number the budget's tail has to cover. One line per width.
+            _seq_max = None
+            try:
+                _up = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+                if _up is not None:
+                    _seq_max = int(_up.max().item())
+            except Exception:  # noqa: BLE001 - diagnostics must never break a step
+                pass
+            vram_ledger.step(
+                tokens=int(input_batch.num_tokens),
+                seq_max=_seq_max,
+                tag=f"planned={self._super_chunk_plan is not None}",
             )
         return None
 

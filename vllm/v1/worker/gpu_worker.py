@@ -89,6 +89,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils import vram_ledger
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -860,6 +861,20 @@ class Worker(WorkerBase):
         )
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
+        vram_ledger.boot(
+            rank=getattr(self, "rank", 0),
+            total=self.init_snapshot.total_memory,
+            util=self.cache_config.resolved_gpu_memory_utilization,
+            budget=self.requested_memory,
+            weights=profile_result.weights_memory,
+            non_torch=profile_result.non_torch_increase,
+            transient_headroom=profile_result.transient_peak_headroom,
+            cudagraphs=cudagraph_memory_estimate,
+            graphs_applied=bool(cudagraph_memory_estimate_applied),
+            kv=self.available_kv_cache_memory_bytes,
+            tail=unrequested_memory,
+            free_now=free_gpu_memory,
+        )
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",
             format_gib(self.init_snapshot.free_memory),
