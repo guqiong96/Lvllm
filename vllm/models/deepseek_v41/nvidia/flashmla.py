@@ -377,7 +377,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         num_prefill_tokens = swa_metadata.num_prefill_tokens
         num_decodes = swa_metadata.num_decodes
         num_decode_tokens = swa_metadata.num_decode_tokens
-        _sync_stage("mla.prefill.enter")
+        _sync_stage(f"mla.prefill.enter:{num_prefill_tokens}")
 
         # Use pre-computed prefill metadata.
         seq_lens = swa_metadata.prefill_seq_lens
@@ -485,13 +485,13 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 block_size=swa_metadata.block_size,
                 offset=chunk_N,
             )
-            _sync_stage("mla.kv_gather.done")
+            _sync_stage(f"mla.kv_gather.done:{num_prefill_tokens}")
 
             # Combine the topk indices and SWA indices for gathered KV cache
             combined_indices_out = combined_indices_out[:chunk_tokens]
             combined_lens_out = combined_lens_out[:chunk_tokens]
 
-            _sync_stage("mla.before_combine")
+            _sync_stage(f"mla.before_combine:{num_prefill_tokens}")
             combined_indices, combined_lens = combine_topk_swa_indices(
                 topk_indices[query_start:query_end],
                 query_start_loc[
