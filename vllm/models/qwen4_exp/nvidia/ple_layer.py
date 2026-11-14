@@ -33,6 +33,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.utils.lk_moe_env import get_super_chunk_size
+from vllm.utils import vram_ledger
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
@@ -514,17 +515,46 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         raw = get_forward_context().attn_metadata
         metas = raw.get(self.prefix) if isinstance(raw, dict) else None
         if isinstance(metas, list):
-            return False
-        meta = raw.get(self.prefix) if isinstance(raw, dict) else None
+            # A planned step stores this group's metadata as a list of per-slice
+            # children (`SuperChunkChildren`). This pass reads the WHOLE-STEP
+            # fields and slices the row axis itself, so the entry it wants is
+            # the parent's -- the same lookup `_run_short_conv` makes right
+            # below, and the reason the lean path used to never run under a
+            # plan (two CAP-wide [rows, hc*H] buffers, 625 MiB each at 32000
+            # rows, plus the 625 MiB contiguous request that OOMed 250K twice
+            # on 2x5060Ti on 2026-11-14).
+            parent = getattr(get_forward_context(), "super_chunk_parent", None)
+            if parent is None or self.prefix not in parent:
+                vram_ledger.gate(
+                    "ple_windowed",
+                    f"plan has no parent entry for {self.prefix} "
+                    f"({len(metas)} slices): the CAP-wide path runs instead",
+                )
+                return False
+            metas = parent[self.prefix]
+            vram_ledger.gate(
+                "ple_windowed",
+                f"planned step: using the parent entry ({type(metas).__name__})",
+            )
+        meta = metas
         if not isinstance(meta, PleShortConvAttentionMetadata):
+            vram_ledger.gate("ple_windowed", f"metadata is {type(meta).__name__}")
             return False
         qsl = meta.query_start_loc_p
         state_indices = meta.state_indices_tensor_p
         has_init = meta.has_initial_states_p
         if qsl is None or state_indices is None or has_init is None:
+            vram_ledger.gate("ple_windowed", "parent fields are None")
             return False
         if qsl.numel() != 2 or state_indices.numel() != 1:
+            vram_ledger.gate(
+                "ple_windowed",
+                f"qsl={qsl.numel()} states={state_indices.numel()} (needs 2/1)",
+            )
             return False
+        vram_ledger.gate(
+            "ple_windowed", "RAN: block-windowed pass, no CAP-wide buffers"
+        )
 
         conv_state = self.kv_cache[0]
         if not is_conv_state_dim_first():
@@ -557,10 +587,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             if lo == 0:
                 init = has_init[:1]
             else:
-                # The window's prefix, written into the slot the kernel reads.
-                conv_state[slot, :, -state_len:].copy_(
-                    conv_in[lo - state_len : lo].transpose(0, 1)
-                )
+                # The prefix is already in the slot: the previous block left its
+                # own tail there (see the write after `ple_conv`). Indexing
+                # `conv_in` with absolute row offsets -- the old code -- cannot
+                # work: `conv_in` is BLOCK-local (`empty_like(hidden_states[sl])`),
+                # so with `block_rows` = the inner chunk it read rows of the
+                # current block, or none at all
+                # ("size of tensor a (9) must match tensor b (0) at dim 2",
+                # 2x5060Ti 2026-11-14). The pass was only ever correct for a
+                # one-block step, which `forward` never calls it for.
                 init = torch.ones(1, dtype=torch.bool, device=hidden_states.device)
             ple_conv(
                 inputs=conv_in,
@@ -576,6 +611,14 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 ),
                 has_initial_states=init,
             )
+            if hi < num_tokens:
+                # Leave THIS block's tail in the slot: it is the next window's
+                # prefix. Idempotent with what the kernel itself writes as the
+                # block's final state, and never done for the last block (that
+                # value must come from the kernel, spec slots included).
+                conv_state[slot, :, -state_len:].copy_(
+                    conv_in[-state_len:].transpose(0, 1)
+                )
             hidden_states[sl].copy_(gated)
         return True
 
