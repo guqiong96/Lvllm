@@ -257,6 +257,22 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
                     note(tensor, f"model.{name}")
             except Exception:
                 pass
+        # lk_moe hangs its expert buffers off layer objects as plain
+        # attributes, so they are neither parameters nor buffers and stayed
+        # "unowned" -- which is exactly where a multi-GiB resident cache hides.
+        # Every tensor attribute of every module gets its module path instead.
+        try:
+            for mod_name, module in model.named_modules():
+                for attr, value in list(getattr(module, "__dict__", {}).items()):
+                    path = f"model.{mod_name}.{attr}" if mod_name else f"model.{attr}"
+                    if isinstance(value, torch.Tensor):
+                        note(value, path)
+                    elif isinstance(value, (list, tuple)):
+                        for i, item in enumerate(value):
+                            if isinstance(item, torch.Tensor):
+                                note(item, f"{path}[{i}]")
+        except Exception:
+            pass
 
     buckets: dict[tuple, list] = {}
     # Keyed by STORAGE, not by tensor: numel() x element_size() is not a VRAM

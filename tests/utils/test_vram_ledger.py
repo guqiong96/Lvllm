@@ -169,3 +169,47 @@ def test_a_broken_runner_is_reported_not_raised(ledger_on, monkeypatch):
     with contextlib.redirect_stdout(out):
         vram_ledger.owners(object())
     assert "unavailable" in out.getvalue()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_tensors_held_only_as_module_attributes_are_named(ledger_on):
+    """lk_moe's expert buffers are plain attributes, not parameters or buffers.
+    Without the named_modules() scan they read as `unowned`, which is where a
+    resident multi-GiB cache would hide behind a clean-looking weight account."""
+
+    class _Experts(torch.nn.Module):
+        def __init__(self, buf):
+            super().__init__()
+            self.gpu_resident = buf  # plain attribute, no Parameter/buffer
+
+    class _Layer(torch.nn.Module):
+        def __init__(self, buf, pool):
+            super().__init__()
+            self.mlp = _Experts(buf)
+            self.pool = list(pool)
+
+    class _Net(torch.nn.Module):
+        def __init__(self, buf, pool):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_Layer(buf, pool)])
+
+    class _RunnerWithNet:
+        def __init__(self, model):
+            self.model = model
+
+    buf = torch.zeros(12 * MIB // 4, dtype=torch.float32, device="cuda")
+    pool = [torch.zeros(12 * MIB // 4, dtype=torch.float32, device="cuda")]
+    stray = torch.zeros(12 * MIB // 4, dtype=torch.float32, device="cuda")
+    net = _Net(buf, pool)
+    del buf, pool
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        vram_ledger.owners(_RunnerWithNet(net), min_mib=8)
+    text = out.getvalue()
+    assert "model.layers.0.mlp.gpu_resident" in text, text
+    assert "model.layers.0.pool[0]" in text, text
+    # Control: reachable-but-unattributed stays unowned, so the two lines above
+    # come from the attribute scan and not from naming everything.
+    assert "unowned" in text, text
+    del stray, net
