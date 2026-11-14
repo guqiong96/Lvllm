@@ -2447,6 +2447,45 @@ class RoutedExperts(PluggableLayer):
                 hidden_states.is_contiguous(),
                 getattr(drv, "topk", "?"),
             )
+        _dump = os.environ.get("LK_DUMP_PREFILL")
+        _rows = int(hidden_states.shape[0])
+        _seen = getattr(self, "_dumped_rows", None)
+        if _seen is None:
+            _seen = set()
+            self._dumped_rows = _seen
+        if _dump and _rows not in _seen:
+            # One-shot capture of a real prefill call, so the lk_moe harness can
+            # replay the *real* routing distribution instead of `i % E`
+            # (LK_TEST_IDS_FILE on that side). Raw little-endian files.
+            _seen.add(_rows)
+            try:
+                import numpy as _np
+
+                # One file set per (layer, width): a boot dumps both the
+                # profile call (bucket width) and the real request's call, and
+                # only the latter carries the real routing.
+                tag = _dump.format(layer=self.layer_name.replace(".", "_"))
+                tag = f"{tag}_r{_rows}"
+                if os.environ.get("LK_DUMP_PREFILL_HIDDEN", "0") == "1":
+                    # 20 MB per 1024 rows: off by default, /tmp fills fast.
+                    hidden_states.detach().to("cpu", torch.float32).numpy().astype(
+                        _np.float32
+                    ).tofile(tag + ".hidden.f32")
+                topk_ids.detach().to("cpu", torch.int32).numpy().astype(
+                    _np.int32
+                ).tofile(tag + ".ids.i32")
+                topk_weights.detach().to("cpu", torch.float32).numpy().astype(
+                    _np.float32
+                ).tofile(tag + ".w.f32")
+                logger.info(
+                    "[lk_moe] dumped prefill %s: hidden=%s ids=%s -> %s.*",
+                    self.layer_name,
+                    tuple(hidden_states.shape),
+                    tuple(topk_ids.shape),
+                    tag,
+                )
+            except Exception as exc:  # noqa: BLE001 - a debug dump must not
+                logger.warning("[lk_moe] prefill dump failed: %s", exc)
         ev, gout = drv.prefill_gpu(hidden_states, topk_ids, topk_weights)
         torch.cuda.current_stream().wait_event(ev)
         output = gout.to(hidden_states.dtype)
