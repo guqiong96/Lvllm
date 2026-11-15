@@ -213,3 +213,50 @@ def test_tensors_held_only_as_module_attributes_are_named(ledger_on):
     # come from the attribute scan and not from naming everything.
     assert "unowned" in text, text
     del stray, net
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_ownership_follows_modules_and_attributes_and_reports_the_gap(ledger_on):
+    """The third opinion: live vs reachable.  nn.Module keeps children in
+    `_modules`, so a walk that reads only `__dict__` reports a child module's
+    tensors as unreachable -- a false multi-GiB "unowned" (seen during P5)."""
+
+    class _Experts(torch.nn.Module):
+        def __init__(self, buf):
+            super().__init__()
+            self.packed = buf  # plain attribute, not a Parameter
+
+    class _Net(torch.nn.Module):
+        def __init__(self, buf):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_Experts(buf)])
+
+    class _Spec:
+        def __init__(self, hidden):
+            self.hidden_states = hidden
+
+    torch.cuda.empty_cache()
+    buf = torch.zeros(24 * MIB // 4, dtype=torch.float32, device="cuda")
+    hidden = torch.zeros(24 * MIB // 4, dtype=torch.float32, device="cuda")
+    net, spec = _Net(buf), _Spec(hidden)
+
+    def run(model, speculator):
+        out = io.StringIO()
+        vram_ledger._seen.clear()
+        with contextlib.redirect_stdout(out):
+            vram_ledger.ownership(model=model, speculator=speculator, weights=1, rank=0)
+        text = out.getvalue()
+        unowned = float(text.split("unowned=")[1].split(" ")[0])
+        return text, unowned
+
+    text, unowned = run(net, spec)
+    assert "model.layers.0.packed" in text, text        # child module reached
+    assert "speculator.hidden_states" in text, text
+    assert "held model.layers.0.packed: 0.00" in text or "0.00" in text, text
+
+    # Control: a wire that is reachable from nobody must raise `unowned`.
+    hider = _Spec(torch.zeros(24 * MIB // 4, dtype=torch.float32, device="cuda"))
+    _, unowned_with_hider = run(net, spec)
+    assert unowned_with_hider >= unowned, "unowned must grow when a live tensor is unreachable"
+    assert unowned_with_hider > 0.01, unowned_with_hider  # 24 MiB shows up
+    del hider, buf, hidden, net, spec

@@ -890,6 +890,12 @@ class Worker(WorkerBase):
         # Names the residual above. Costs one gc walk of the worker process, so
         # it only runs under LK_VRAM_LEDGER=1.
         vram_ledger.owners(self.model_runner)
+        vram_ledger.ownership(
+            model=getattr(self.model_runner, "model", None),
+            speculator=getattr(self.model_runner, "speculator", None),
+            weights=profile_result.weights_memory,
+            rank=getattr(self, "rank", 0),
+        )
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",
             format_gib(self.init_snapshot.free_memory),

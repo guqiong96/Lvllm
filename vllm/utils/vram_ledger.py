@@ -139,6 +139,84 @@ def dummy(
     )
 
 
+def ownership(*, model: object, speculator: object, weights: int, rank: int) -> None:
+    """Reachable vs live: is the residual the model tree's, or nobody's?
+
+    ``weights`` (model_memory_usage) is a free-memory delta taken while the
+    model is loaded; the profile residual is a torch-allocation delta - both end
+    up in ``total_consumed``, so they can double count and they can each miss.
+    Summing what the module tree actually holds, by allocator storage, is the
+    third opinion that says which.
+
+    Traversal needs both ``__dict__`` and ``_modules``: torch keeps children in
+    ``_modules``, so a walk that only reads ``__dict__`` reports child modules'
+    tensors as unreachable (measured: a false 0.62 GiB "unowned").
+    """
+    if not enabled():
+        return
+    if not _once(f"ownership:{rank}"):
+        return
+    try:
+        import gc
+
+        import torch
+
+        live = {}
+        for obj in gc.get_objects():
+            try:
+                if not isinstance(obj, torch.Tensor) or obj.is_meta or not obj.is_cuda:
+                    continue
+                st = obj.untyped_storage()
+                live[st.data_ptr()] = st.size()
+            except Exception:
+                continue
+
+        held: dict[int, tuple[str, int]] = {}
+        stack: list[tuple[object, str, int]] = []
+        for label, root in (("model", model), ("speculator", speculator)):
+            if root is not None:
+                stack.append((root, label, 0))
+        seen: set[int] = set()
+        while stack:
+            obj, path, depth = stack.pop()
+            if id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            attrs = dict(getattr(obj, "__dict__", {}))
+            children = getattr(obj, "_modules", None)
+            if isinstance(children, dict):
+                attrs.update({k: v for k, v in children.items() if v is not None})
+            for key, value in list(attrs.items()):
+                name = f"{path}.{key}"
+                items = value if isinstance(value, (list, tuple)) else [value]
+                for i, item in enumerate(items):
+                    sub = f"{name}[{i}]" if isinstance(value, (list, tuple)) else name
+                    if isinstance(item, torch.Tensor):
+                        try:
+                            if item.is_cuda and not item.is_meta:
+                                ptr = item.data_ptr()
+                                if ptr in live:
+                                    held[ptr] = (sub, live[ptr])
+                        except Exception:
+                            pass
+                    elif depth < 6 and hasattr(item, "__dict__"):
+                        stack.append((item, sub, depth + 1))
+
+        reachable = sum(size for _, size in held.values())
+        total_live = sum(live.values())
+        print(
+            f"[vram] ownership r{rank}: live={_gib(total_live)} "
+            f"reachable={_gib(reachable)} unowned={_gib(total_live - reachable)} "
+            f"| weights(model_memory_usage)={_gib(weights)}",
+            flush=True,
+        )
+        top = sorted(held.values(), key=lambda kv: -kv[1])[:8]
+        for name, size in top:
+            print(f"[vram] held {name}: {_gib(size)}", flush=True)
+    except Exception as e:
+        print(f"[vram] ownership: unavailable ({type(e).__name__}: {e})", flush=True)
+
+
 def budget(
     *,
     rank: int,
