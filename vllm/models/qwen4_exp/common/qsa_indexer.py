@@ -491,6 +491,11 @@ def build_qsa_metadata_triton(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build QSA indexer cache and optional pre-indexer work metadata."""
     num_tokens = common_attn_metadata.num_actual_tokens
+    # How many requests the metadata was built for: query_start_loc carries one
+    # boundary per request plus the leading zero.  The write dump below reports it,
+    # and upstream's rewrite of this function derives the request count inside the
+    # kernel instead, so the name has to be spelled out here for the dump's sake.
+    num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
     token_to_req = token_to_req_buffer[:num_tokens]
     logical_positions = logical_positions_buffer[:num_tokens]
     visible_blocks = visible_blocks_buffer[:num_tokens]
