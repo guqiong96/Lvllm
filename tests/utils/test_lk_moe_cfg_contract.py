@@ -196,3 +196,115 @@ class _SpeculativeConfig:
         self.draft_model_config = types.SimpleNamespace(
             hf_config=_DraftHf(n_draft_layers)
         )
+
+
+def test_the_moe_methods_lvllm_calls_exist_on_the_installed_build():
+    """The cfg fields are half the contract: every attribute lvllm reaches
+    through ``self.lk_moe`` has to exist on the wheel too.
+
+    This is the half that 2.9.0 broke silently -- it renamed
+    ``pool_gpu_report``/``pool_gpu_live`` to ``set_gpu_decode_live``/
+    ``gpu_decode_live``, and the names compile into the module, so the first
+    pool layer built raised AttributeError and every lk_moe layer in the boot
+    came up uninitialised.  Reading the source (rather than a list) means the
+    check cannot rot when a call site is added.
+    """
+    import importlib.util
+    import pathlib
+    import re
+
+    root = pathlib.Path(lk_moe_env.__file__).parent.parent
+    # "self.lk_moe.X" is the MOE object; a bare "lk_moe.X" is the package (a
+    # module-level helper or a submodule).  They are different surfaces.
+    site = re.compile(r"(self\.)?lk_moe\.([a-z_0-9]+)")
+    on_object, on_package = set(), set()
+    for part in ("model_executor", "utils", "v1"):
+        for py in (root / part).rglob("*.py"):
+            for m in site.finditer(py.read_text(encoding="utf-8", errors="replace")):
+                (on_object if m.group(1) else on_package).add(m.group(2))
+    missing = sorted(a for a in on_object if not hasattr(lk_moe.MOE_NVFP4, a))
+    assert not missing, (
+        f"lvllm calls self.lk_moe.{missing[0]} but lk_moe {lk_moe.__version__} has"
+        " no such member (renamed or removed?)"
+    )
+    gap = sorted(
+        a for a in on_package
+        if not hasattr(lk_moe, a) and importlib.util.find_spec(f"lk_moe.{a}") is None
+    )
+    assert not gap, f"lvllm imports lk_moe.{gap[0]}, which the package does not have"
+    # Control: the retired spellings must be gone.  If one were still present the
+    # loop above would only be proving the wheel is old.
+    for retired in ("pool_gpu_report", "pool_gpu_live", "gpu_prefill"):
+        assert not hasattr(lk_moe.MOE_NVFP4, retired), f"{retired} is back"
+
+
+class _NestedDraftHf:
+    """qwen4_exp's real shape: the geometry sits under text_config, and the MTP
+    block is either a sub-config or a plain dict, so hf_config itself has neither
+    field the simple case reads."""
+
+    def __init__(self, where="text", as_dict=False, layers=1):
+        mtp = {"num_hidden_layers": layers} if as_dict else _DraftHf_mtp(layers)
+        text = types.SimpleNamespace(
+            num_hidden_layers=48,
+            mtp_num_hidden_layers=layers if where in ("text", "both") else None,
+            mtp=mtp,
+        )
+        if where == "text_dict" or (where == "both" and as_dict):
+            text.mtp_num_hidden_layers = None
+        self.text_config = text
+
+
+class _DraftHf_mtp:
+    def __init__(self, layers):
+        self.num_hidden_layers = layers
+
+
+def _spec_with_draft(hf):
+    return types.SimpleNamespace(
+        method="mtp",
+        draft_model_config=types.SimpleNamespace(
+            hf_config=hf, hf_text_config=getattr(hf, "text_config", hf)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "where,as_dict",
+    [("text", False), ("mtp", False), ("mtp", True)],
+    ids=["text_config_field", "mtp_subconfig_object", "mtp_subconfig_dict"],
+)
+def test_the_draft_count_reads_every_place_the_real_configs_hide_it(
+    where, as_dict
+):
+    """hf_config alone is not enough: a multimodal-style checkpoint keeps the
+    text geometry -- and with it the MTP block -- under text_config.  Reading the
+    wrong level reports "no draft layers" and books a region one cell short,
+    which lk_moe then rejects at the draft's registration."""
+    hf = _NestedDraftHf("both" if where == "text" else where, as_dict)
+    lk_moe_env.record_spec_draft_pool_cells(_spec_with_draft(hf), DRAFT_ID)
+    assert lk_moe_env.get_pool_member_layers() == 1
+
+
+def test_a_draft_with_no_mtp_fields_declares_nothing(monkeypatch):
+    """Control for the case above, and the reason the count must not fall back to
+    num_hidden_layers: here the draft shares the TARGET's config, whose 48 layers
+    are the main stack.  Counting them would book 48 extra cells."""
+    hf = types.SimpleNamespace(num_hidden_layers=48)
+    lk_moe_env.record_spec_draft_pool_cells(_spec_with_draft(hf), DRAFT_ID)
+    assert lk_moe_env.get_pool_member_layers() == 0
+
+
+def test_the_census_covers_every_id_any_layer_can_claim():
+    """The invariant the boot violated, stated once: the cell count must be
+    greater than the largest id any layer is handed.  The region is sized when
+    the target model's first MoE layer is built, so this holds only if the draft
+    was declared -- not when it registers."""
+    for i in range(DRAFT_ID):
+        lk_moe_env.regist_lk_pool_member(MAIN.format(i=i), "main")
+    assert lk_moe_env.get_pool_member_layers() == DRAFT_ID
+    lk_moe_env.record_spec_draft_pool_cells(_SpeculativeConfig(), DRAFT_ID)
+    draft = DRAFT.format(i=DRAFT_ID)
+    lk_moe_env.regist_lk_pool_member(draft, "mtp")
+    claimed = max(lk_moe_env.lk_pool_id(n) for n in lk_moe_env._pool_ids)
+    assert lk_moe_env.get_pool_member_layers() > claimed

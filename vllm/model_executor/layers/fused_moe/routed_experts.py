@@ -1768,7 +1768,7 @@ class RoutedExperts(PluggableLayer):
                 if self.is_gpu_prefill_layer:
                     self._init_gpu_prefill_driver()
                 if self.is_pool_layer or self.is_gpu_prefill_layer:
-                    self.lk_moe.pool_gpu_report(False)
+                    self.lk_moe.set_gpu_decode_live(False)
                 if self.pool_decode:
                     self._init_pool_decode()
                 logger.info(f"Initialized lk_moe with {self.local_num_experts} experts for layer {self.layer_name} [" + 
@@ -2298,7 +2298,7 @@ class RoutedExperts(PluggableLayer):
             H=H, I=I, k=k, NB_GATEUP=NB_GATEUP, NB_DOWN=NB_DOWN,
             NGK=NGK, KS=KS, ITERS=ITERS, **caps,
         )
-        self.lk_moe.pool_gpu_report(True)
+        self.lk_moe.set_gpu_decode_live(True)
         logger.info(
             "lk_moe pool decode: layer %s H=%d I=%d k=%d cap=%d format=%s "
             "scale_group=%d stride_n=%d rows=%d",
@@ -2419,12 +2419,12 @@ class RoutedExperts(PluggableLayer):
                    and real_tokens <= RoutedExperts._pool_decode_cap)
 
         if covered:
-            self.lk_moe.pool_gpu_report(True)
+            self.lk_moe.set_gpu_decode_live(True)
             self._pool_decode_launch(hidden_states, topk_ids, topk_weights,
                                      real_tokens=real_tokens,
                                      rows_per_token=rows_per_token)
         else:
-            self.lk_moe.pool_gpu_report(False)
+            self.lk_moe.set_gpu_decode_live(False)
 
         stream_ptr = torch.cuda.current_stream().cuda_stream
         self.lk_moe.cpu_decode(
@@ -2654,21 +2654,5 @@ class RoutedExperts(PluggableLayer):
         )
         logger.info("[lk_moe] W4A4 armed for layer %s", self.layer_name)
 
-    def _legacy_gpu_prefill(self, hidden_states, topk_weights, topk_ids):
-        output = torch.empty_like(hidden_states) 
-        self.lk_moe.gpu_prefill(
-            hidden_states.data_ptr(),
-            output.data_ptr(),
-            topk_ids.data_ptr(),
-            topk_weights.data_ptr(),
-            hidden_states.size(0),
-            topk_ids.size(1),
-            torch.cuda.current_stream().cuda_stream,
-        ) 
-        if self.check_nan_in_output:
-            bad_mask = torch.isnan(output) | torch.isinf(output)
-            if bad_mask.any():
-                output.masked_fill_(bad_mask, 0.0)
-        return output
 # Mark the RoutedExperts weight_loader as supporting MoE-specific parameters
 RoutedExperts.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]

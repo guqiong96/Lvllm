@@ -840,6 +840,18 @@ _spec_draft_moe_layers: int = 0
 _pool_registry_warned: list[bool] = [False]
 
 
+_warned_once: set[str] = set()
+
+
+def _warn_once(key: str, fmt: str, *args: Any) -> None:
+    """Warn once per (site, argument set): a wiring gap that repeats on every
+    layer must not repeat in the log either."""
+    if key in _warned_once:
+        return
+    _warned_once.add(key)
+    logger.warning(fmt, *args)
+
+
 def is_main_layer(model_type: str) -> bool:
     return model_type == "main"
 
@@ -873,6 +885,18 @@ def regist_lk_pool_member(layer_name: str, model_type: str) -> None:
     (_pool_main_layers if is_main_layer(model_type) else _pool_draft_layers).append(
         lid
     )
+    if is_draft_layer(model_type) and _spec_draft_moe_layers == 0:
+        # A draft that joins without being declared books a cell the region does
+        # not have: the target model is loaded, and so sizes the region, before
+        # any draft layer exists.  lk_moe throws at the claim; say it here, where
+        # the two sides still have names attached.
+        _warn_once(
+            "draft-undeclared",
+            "lk_moe pool: draft layer %r is joining the pool but no draft cells "
+            "were declared (record_spec_draft_pool_cells found nothing); the "
+            "region sized for the main stack alone will reject this claim",
+            lid,
+        )
 
 
 def lk_pool_id(layer_name: str) -> int:
@@ -904,6 +928,43 @@ def get_pool_member_layers() -> int:
     )
 
 
+def _draft_moe_layer_count(draft_model_config: Any) -> int:
+    """How many MoE layers the draft builds (0 = nothing to declare).
+
+    The field is spelled differently per model family and it is not always on
+    the top-level config: a multimodal-style checkpoint keeps the text geometry
+    (and with it the MTP block) under `text_config`, so reading `hf_config`
+    alone reads "no draft layers" and books a region that is one cell short --
+    which lk_moe then refuses at the draft's registration with
+    "pool index N outside [0,N) of the counted members".
+    """
+    hf = getattr(draft_model_config, "hf_text_config", None)
+    if hf is None:
+        hf = getattr(draft_model_config, "hf_config", None)
+    if hf is None:
+        return 0
+
+    def field(obj: Any, key: str) -> int:
+        # A nested sub-config can arrive as an object or as a plain dict.
+        value = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    mtp = getattr(hf, "mtp", None) if not isinstance(hf, dict) else hf.get("mtp")
+    for obj in (hf, mtp):
+        if obj is None:
+            continue
+        for key in ("num_nextn_predict_layers", "mtp_num_hidden_layers"):
+            n = field(obj, key)
+            if n > 0:
+                return n
+    # Some configs carry the MTP geometry as its own sub-config, where the
+    # stack's depth is just that config's num_hidden_layers.
+    return field(mtp, "num_hidden_layers") if mtp is not None else 0
+
+
 def record_spec_draft_pool_cells(
     speculative_config: Any, num_main_layers: int
 ) -> None:
@@ -919,15 +980,30 @@ def record_spec_draft_pool_cells(
     if speculative_config is None or not is_lk_pool_enabled():
         return
     draft_model_config = getattr(speculative_config, "draft_model_config", None)
-    hf = getattr(draft_model_config, "hf_config", None)
-    if hf is None:
+    if draft_model_config is None:
         return
-    n = int(
-        getattr(hf, "num_nextn_predict_layers", 0)
-        or getattr(hf, "mtp_num_hidden_layers", 0)
-        or 0
-    )
+    n = _draft_moe_layer_count(draft_model_config)
     if n <= 0:
+        # An MTP/NextN draft that reports no layers is how a one-cell-short
+        # region gets booked, and the failure lands later, as a throw from the
+        # region.  Say which config was read.
+        if getattr(speculative_config, "method", "") in (
+            "mtp",
+            "eagle",
+            "eagle3",
+            "nextn",
+            "dflash",
+            "dspark",
+        ):
+            _warn_once(
+                "draft-count-missing",
+                "lk_moe pool: speculative method=%s but no draft MoE layer count "
+                "was found on %s (looked for num_nextn_predict_layers / "
+                "mtp_num_hidden_layers on hf_text_config and its mtp block); the "
+                "region is being sized without the draft",
+                speculative_config.method,
+                type(draft_model_config.hf_config).__name__,
+            )
         return
     record_spec_draft_moe_layers(
         sum(
