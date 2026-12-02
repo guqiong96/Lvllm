@@ -19,6 +19,11 @@
 # context a request may occupy. The reference reaches it with a host KV tier,
 # not with device memory (hicache-ratio 4 keeps host pages = 4 x device pages;
 # the qwen3.8 scripts instead offload QSA KV with --qsa-kv-offload-host-size 8),
+# LK_GPU_PREFILL_ENGINE=cutlass, taken verbatim from the base recipe: the flashinfer
+# SM12x tier combines its top-k rows with an unguarded fp32 atomic_add, so a prompt
+# is not byte-reproducible across launches (33 of 1024 rows moved at top_k 10); cutlass
+# combines in a fixed order.  The env chain takes no comment lines -- a line ending in
+# `\` joins the next one, and a `#` on such a line silently truncates the command.
 # LK_GPU_PREFILL_QUANT is the one precision knob (lsglang 1.7.5); it replaces
 # the retired LK_GPU_PREFILL_SM120_W4A4, which now aborts the boot.
 #
@@ -52,9 +57,8 @@ LK_MOE_HYBRID_ENABLED=1 \
 LK_THREADS=48 \
 OMP_NUM_THREADS=1 \
 LK_THREAD_BINDING=NUMA_NODE \
-LK_GPU_PREFETCH_WINDOW=1 \
 LK_GPU_PREFILL_MIN_TOKENS=1024 \
-LK_GPU_PREFILL_ENGINE=flashinfer \
+LK_GPU_PREFILL_ENGINE=cutlass \
 LK_GPU_PREFILL_QUANT=w4a4 \
 LK_GPU_PREFILL_SUB_M=32768 \
 LK_GPU_PREFILL_D_SLOTS=16384 \
