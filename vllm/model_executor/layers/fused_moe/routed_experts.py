@@ -2553,7 +2553,12 @@ class RoutedExperts(PluggableLayer):
         if _GPU_PREFILL_CHECK:
             problems, detail = gpu_prefill_arg_problems(
                 hidden_states, topk_weights, topk_ids, getattr(drv, "topk", 0))
-            key = (self.layer_name, detail)
+            # Keyed by shape, not by the whole line: allocation addresses change
+            # every call, so including them says it again thousands of times and
+            # buries the one line that matters.  A problem is always reported,
+            # however often it recurs.
+            key = (self.layer_name, int(hidden_states.size(0)),
+                   tuple(topk_ids.shape), str(topk_ids.dtype))
             if problems or key not in _GPU_PREFILL_CHECK_LOGGED:
                 _GPU_PREFILL_CHECK_LOGGED.add(key)
                 # Checked before the call, not after: the fault CUDA reports comes
