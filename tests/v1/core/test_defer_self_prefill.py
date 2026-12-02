@@ -17,8 +17,11 @@ still in flight; after settle the window tail (64) frees and chunk 2 fits.
 import pytest
 import torch
 
-from tests.v1.core.utils import create_requests, create_scheduler
-from vllm.v1.kv_cache_interface import SlidingWindowSpec
+from tests.v1.core.utils import (
+    create_requests,
+    create_scheduler,
+    new_sliding_window_layer,
+)
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -32,12 +35,12 @@ NUM_BLOCKS = 330
 
 
 def _make_scheduler():
-    spec = SlidingWindowSpec(
+    layer = new_sliding_window_layer(
+        sliding_window=WINDOW,
         block_size=BLOCK,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
-        sliding_window=WINDOW,
     )
     return create_scheduler(
         async_scheduling=True,
@@ -45,7 +48,7 @@ def _make_scheduler():
         block_size=BLOCK,
         max_num_batched_tokens=CHUNK,
         max_model_len=PROMPT,
-        kv_cache_spec=spec,
+        kv_cache_layer_config=layer,
     )
 
 

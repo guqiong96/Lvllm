@@ -6151,18 +6151,18 @@ def test_can_fit_full_sequence_fine_grained_swa_falls_through_to_chunk():
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["layer_full"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=full_block_size,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
                 ),
             ),
-            KVCacheGroupSpec(
+            new_kv_cache_group(
                 ["layer_swa"],
-                SlidingWindowSpec(
+                _swa_layer(
                     block_size=swa_block_size,
                     num_kv_heads=1,
                     head_size=1,
