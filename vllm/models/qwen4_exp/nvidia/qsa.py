@@ -1185,6 +1185,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.impl.forward(
             self,
             query,
+            main_kv_cache,
+            main_metadata,
             output,
             token_to_req=indexer_metadata.token_to_req,
             use_prefill_config=main_metadata.max_query_len > self._max_decode_query_len,
