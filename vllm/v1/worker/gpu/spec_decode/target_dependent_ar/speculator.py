@@ -7,7 +7,9 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from contextlib import nullcontext
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.utils.lk_moe_env import lk_prefill_frozen_chunk
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -278,6 +280,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        prefill_rows: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_buffers: InputBatch | InputBuffers = self.input_buffers
         is_padding = None
@@ -286,15 +289,23 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 self.input_buffers, num_tokens
             )
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
-        with set_forward_context(
-            attn_metadata,
-            self.vllm_config,
-            num_tokens=num_tokens,
-            cudagraph_runtime_mode=cudagraph_runtime_mode,
-            num_tokens_across_dp=num_tokens_across_dp,
-            slot_mapping=slot_mappings,
-            batch_descriptor=batch_descriptor,
-            is_padding=is_padding,
+        # The cutlass GPU-prefill tier keeps a chunk's staging rows alive only
+        # while a window is open, and the main model's window is closed by the
+        # time the drafter runs, so this forward needs one of its own. Same rule
+        # GPUModelRunner follows: prefill rows, or a captured (dummy) forward.
+        frozen_chunk = prefill_rows or cudagraph_runtime_mode is not CUDAGraphMode.NONE
+        with (
+            lk_prefill_frozen_chunk() if frozen_chunk else nullcontext(),
+            set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                num_tokens_across_dp=num_tokens_across_dp,
+                slot_mapping=slot_mappings,
+                batch_descriptor=batch_descriptor,
+                is_padding=is_padding,
+            ),
         ):
             inputs_embeds = None
             if self.supports_mm_inputs:
@@ -362,6 +373,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            prefill_rows=True,
         )
         if self.pcp_manager is not None:
             last_hidden_states, hidden_states = self.pcp_manager.restore_draft_prefill(
