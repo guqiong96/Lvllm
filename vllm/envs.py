@@ -2774,49 +2774,26 @@ def is_lk_moe_mtp_layer(layer_name: str) -> bool:
     return layer_name.startswith("mtp.")
     
 def is_lk_moe_gpu_prefill_layer(layer_name: str) -> bool:
-    return is_lk_moe_use_gpu_prefill() and not is_lk_moe_gpu_resident_layer(layer_name) and not is_lk_moe_mtp_layer(layer_name)
+    # No model_type special case (see vllm/utils/lk_moe_env.py: the tier is per
+    # gate, lk_moe separates roles with cfg.role_draft).
+    return is_lk_moe_use_gpu_prefill() and not is_lk_moe_gpu_resident_layer(layer_name)
     
 def is_lk_moe_cpu_layer(layer_name: str)-> bool:
 
-    return is_lk_moe_feature_enabled() and not is_lk_moe_gpu_resident_layer(layer_name) and not is_lk_moe_gpu_prefill_layer(layer_name) and not is_lk_moe_mtp_layer(layer_name)
+    return is_lk_moe_feature_enabled() and not is_lk_moe_gpu_resident_layer(layer_name) and not is_lk_moe_gpu_prefill_layer(layer_name)
     
 def is_lk_moe_gpu_resident_layer(layer_name: str) -> bool:
-    
-    if not is_lk_moe_feature_enabled():
-        return True
-    
-    if is_lk_moe_mtp_layer(layer_name):
-        return True
-    
-    layer_id = extract_layer_index(layer_name)
-    
-  
-    disabled_layers_env = environment_variables.get("LVLLM_GPU_RESIDENT_MOE_LAYERS", "")()
-    if not disabled_layers_env:
-        return False   
-    
-    disabled_layers_env = disabled_layers_env.strip()
-    
-    disabled_layers = set()
-    for part in disabled_layers_env.split(','):
-        part = part.strip()
-        if not part:
-            continue
-        
-        if '-' in part:
-            try:
-                start, end = map(int, part.split('-')) 
-                if start <= end:
-                    disabled_layers.update(range(start, end + 1))
-            except ValueError: 
-                continue
-        else:
-            try:
-                disabled_layers.add(int(part))
-            except ValueError: 
-                continue
-     
-    return layer_id in disabled_layers
+    # Delegates on purpose: this used to be a second copy of the rule, and the
+    # copy had `if is_lk_moe_mtp_layer(layer_name): return True` ahead of the
+    # env lookup, so it disagreed with vllm.utils.lk_moe_env (which resolves
+    # SPEC -> MTP/DSPARK -> LAYERS) and with the recipe. routed_experts.py
+    # already takes the name from lk_moe_env, so this copy was only ever
+    # reachable to a caller that asked vllm.envs directly.
+    from vllm.utils.lk_moe_env import (
+        is_lk_moe_gpu_resident_layer as _is_resident,
+    )
+
+    return _is_resident(layer_name)
 
 def enabled_layerwise_load() -> bool:
     return environment_variables["LVLLM_ENABLE_MOE_LAYERWISE_LOAD"]() 

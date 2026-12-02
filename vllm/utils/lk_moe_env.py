@@ -759,30 +759,47 @@ def parse_layer_set(layer_set: str | None) -> set[int] | None:
 def is_lk_moe_gpu_resident_layer(
     layer_name: str | int, model_type: str | None = None
 ) -> bool:
+    """Which layers keep their expert weights on the GPU, for ANY role.
+
+    vLLM numbers layers CONTINUOUSLY -- the main stack is 0..num_hidden_layers-1
+    and the draft comes after it (qwen38: main 0..47, draft = 48, which is why
+    the boot log names it `mtp.layers.48.mlp.experts`).  So one table,
+    LK_GPU_RESIDENT_MOE_LAYERS, already addresses draft layers exactly.  The
+    per-role tables (SPEC / MTP / DSPARK) are sglang-side, where ids restart per
+    role; consulting them here would shadow the continuous table with a set
+    written in another numbering scheme.
+
+    Two bugs this closes, both from answering before reading the table:
+      * `if model_type != "main": return True` -- the draft was resident no
+        matter what the recipe asked for.  Proof it was live: with LAYERS="" and
+        SPEC="", resident("language_model.model.layers.48...") was False while
+        resident("mtp.layers.48...") was True, and the boot logged the draft
+        [GPU] against [CPU] for every main layer -- the draft's whole 512-expert
+        MoE image sat on a 15.52 GiB card (residual 3.64 GiB) and the KV gate
+        capped the mirror at 70,400 tokens against lsglang's 130,432.
+      * get_gpu_resident_env_var("mtp") resolving SPEC="" (set, empty) meant
+        "nothing resident" even for callers that should have read LAYERS.
+
+    SGLang's function of the same name reads one table and has no role special
+    case; that is the behaviour mirrored here.
+    """
     config = get_lk_moe_config()
     if not config.enabled:
         return True
     if isinstance(layer_name, str):
-        if model_type is None:
-            model_type = get_model_type_from_layer_name(layer_name)
-        if model_type != "main":
-            return True
         layer_id = extract_layer_index(layer_name)
     else:
         layer_id = layer_name
-        if model_type not in (None, "main"):
-            return True
 
-    resident = parse_layer_set(get_gpu_resident_env_var(model_type or "main"))
+    resident = parse_layer_set(config.gpu_resident_layers)
     return bool(resident and layer_id in resident)
 
-
 def is_lk_moe_gpu_prefill_layer(layer_name: str) -> bool:
-    return (
-        is_lk_gpu_prefill_enabled()
-        and not is_lk_moe_gpu_resident_layer(layer_name)
-        and not is_lk_moe_mtp_layer(layer_name)
-    )
+    # No model_type special case: SGLang turns this on per TIER, not per role
+    # (layer.py: `self.is_gpu_prefill_layer = is_lk_gpu_prefill_enabled()`), and
+    # lk_moe separates the roles with cfg.role_draft.  Excluding the draft here
+    # left it with no tier once residency stopped forcing it onto the GPU.
+    return is_lk_gpu_prefill_enabled() and not is_lk_moe_gpu_resident_layer(layer_name)
 
 
 def is_lk_moe_cpu_layer(layer_name: str) -> bool:
@@ -791,7 +808,6 @@ def is_lk_moe_cpu_layer(layer_name: str) -> bool:
     return (
         not is_lk_moe_gpu_resident_layer(layer_name)
         and not is_lk_moe_gpu_prefill_layer(layer_name)
-        and not is_lk_moe_mtp_layer(layer_name)
     )
 
 
