@@ -49,6 +49,7 @@ from vllm.utils.lk_moe_env import (
     get_lk_moe_config,
     get_super_chunk_size,
     get_verify_resident,
+    is_gpu_prefill_check,
     is_lk_moe_gpu_resident_layer,
     is_lk_pool_decode_enabled,
     is_lk_pool_det_split_enabled,
@@ -66,6 +67,59 @@ _PREFILL_QUANT_LOGGED: set[tuple] = set()
 # lk_moe GPU-prefill diagnostics (same switch SGLang uses), read through the
 # central registry so no LK_* name is parsed twice.
 _LK_PP_DEBUG = is_lk_prefill_debug()
+# Read once, like _LK_PP_DEBUG above: a diagnostic switch is set before boot.
+_GPU_PREFILL_CHECK = is_gpu_prefill_check()
+# Boundary-check lines, keyed by (layer, shapes) so a long run says it once.
+_GPU_PREFILL_CHECK_LOGGED: set[tuple] = set()
+
+
+def gpu_prefill_arg_problems(hidden_states, topk_weights, topk_ids, topk):
+    """Check what the GPU-prefill tier is handed, before handing it over.
+
+    The engine sizes every device read it issues from the ROW COUNT -- its first
+    step is a device-to-host copy of ``rows * topk`` ints -- so a forward that
+    hands over M rows of activations and M-1 rows of routing is a fault waiting
+    on the allocator rather than a wrong number.  Whether it faults depends on
+    what sits after the buffer, which is why the same request can run fine once
+    and fault later; that is also why this belongs here and not in lk_moe: the
+    row count is the caller's, and CUDA reports an asynchronous fault at whatever
+    API call happens to be next, so the record worth keeping is the shape that
+    was handed in.
+
+    Returns ``(problems, detail)``.  ``detail`` always carries the slack the
+    storage leaves past the view, since that is the number which decides whether
+    an over-long read faults or merely reads a neighbour.
+    """
+    rows = hidden_states.size(0)
+    problems = []
+    detail = []
+    for name, tensor in (("topk_ids", topk_ids), ("topk_weights", topk_weights)):
+        if topk:
+            want = rows * int(topk)
+            if tensor.numel() != want:
+                problems.append(
+                    f"{name}: {tensor.numel()} elements for {rows} rows"
+                    f" x topk {topk} = {want}"
+                )
+    for name, tensor in (
+        ("hidden_states", hidden_states),
+        ("topk_ids", topk_ids),
+        ("topk_weights", topk_weights),
+    ):
+        if not tensor.is_contiguous():
+            # Legal, but the tier's own marshalling copies it, and the copy is
+            # what its kernels then read.
+            problems.append(f"{name}: not contiguous (the tier copies it)")
+        storage = tensor.untyped_storage()
+        end = tensor.data_ptr() + tensor.numel() * tensor.element_size()
+        slack = storage.data_ptr() + storage.nbytes() - end
+        detail.append(
+            f"{name}[{tuple(tensor.shape)}+{tensor.dtype}]@0x{tensor.data_ptr():x}"
+            f" slack={slack}B"
+        )
+    return problems, " ".join(detail)
+
+
 if is_lk_moe_feature_enabled():
     import  lk_moe  
     import triton
@@ -2496,6 +2550,19 @@ class RoutedExperts(PluggableLayer):
                 f"GPU-prefill requested for {self.layer_name} but no driver "
                 f"is armed (LK_GPU_PREFILL_ENGINE={get_gpu_prefill_engine()!r})"
             )
+        if _GPU_PREFILL_CHECK:
+            problems, detail = gpu_prefill_arg_problems(
+                hidden_states, topk_weights, topk_ids, getattr(drv, "topk", 0))
+            key = (self.layer_name, detail)
+            if problems or key not in _GPU_PREFILL_CHECK_LOGGED:
+                _GPU_PREFILL_CHECK_LOGGED.add(key)
+                # Checked before the call, not after: the fault CUDA reports comes
+                # from whatever API call happens to follow the one that queued it.
+                (logger.error if problems else logger.info)(
+                    "[gpu-prefill check] %s rows=%d topk=%s %s%s",
+                    self.layer_name, hidden_states.size(0),
+                    getattr(drv, "topk", "?"), detail,
+                    " PROBLEMS: " + "; ".join(problems) if problems else "")
         if _LK_PP_DEBUG:
             logger.info(
                 "[lk_moe] gpu-prefill call %s: hidden=%s ids=%s w=%s "

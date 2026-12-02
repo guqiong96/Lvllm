@@ -181,6 +181,11 @@ class LKMoEEnvs:
     # it fails at boot with a pointer instead of silently doing nothing.
     LK_GPU_PREFILL_SM120_W4A4 = EnvBool(False)
     LK_PP_DEBUG = EnvBool(False)
+    # Framework-side only: checks what lvllm hands the GPU-prefill tier and says
+    # so once per shape.  Deliberately NOT LK_PP_DEBUG, which is also passed into
+    # lk_moe's config and allocates debug buffers there -- 0.18 GiB per rank
+    # measured 2026-12-02, most of the slack a 164k tier leaves for KV.
+    LK_GPU_PREFILL_CHECK = EnvBool(False)
 
     # Expert pool (CPU/GPU staging membership).
     LK_POOL_SLOTS = EnvInt(0)
@@ -659,6 +664,11 @@ def lk_route_probe_enabled() -> bool:
 
 def is_lk_prefill_debug() -> bool:
     return envs.LK_PP_DEBUG.get()
+
+
+def is_gpu_prefill_check() -> bool:
+    """Whether to validate the arguments of every GPU-prefill call."""
+    return envs.LK_GPU_PREFILL_CHECK.get()
 
 
 def enabled_layerwise_load() -> bool:
