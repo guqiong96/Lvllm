@@ -124,13 +124,11 @@ _LK_ENV_RENAMES = {
     "LVLLM_MOE_NUMA_ENABLED": "LK_MOE_HYBRID_ENABLED",
     "LVLLM_ENABLE_NUMA_INTERLEAVE": "LK_NUMA_INTERLEAVE",
     "LVLLM_GPU_PREFILL_MIN_BATCH_SIZE": "LK_GPU_PREFILL_MIN_TOKENS",
-    "LVLLM_GPU_PREFETCH_WINDOW": "LK_GPU_PREFETCH_WINDOW",
     "LVLLM_GPU_RESIDENT_MOE_LAYERS": "LK_GPU_RESIDENT_MOE_LAYERS",
     "LVLLM_GPU_RESIDENT_MOE_LAYERS_SPEC": "LK_GPU_RESIDENT_MOE_LAYERS_SPEC",
     "LVLLM_GPU_RESIDENT_MOE_LAYERS_MTP": "LK_GPU_RESIDENT_MOE_LAYERS_MTP",
     "LVLLM_GPU_RESIDENT_MOE_LAYERS_DSPARK": "LK_GPU_RESIDENT_MOE_LAYERS_DSPARK",
     "LVLLM_ENABLE_MOE_LAYERWISE_LOAD": "LK_MOE_LAYERWISE_LOAD",
-    "LVLLM_GPU_RESERVE_GB": "LK_GPU_RESERVE_GB",
 }
 
 
@@ -166,7 +164,6 @@ class LKMoEEnvs:
     LK_GPU_RESIDENT_MOE_LAYERS_SPEC = EnvStr(None)
     LK_GPU_RESIDENT_MOE_LAYERS_MTP = EnvStr(None)
     LK_GPU_RESIDENT_MOE_LAYERS_DSPARK = EnvStr(None)
-    LK_POOL_LAYERS = EnvStr(None)
 
     # GPU prefill tier.
     # Default 1024 (sglang 1.7.5 parity): the tier is on out of the box and the
@@ -179,15 +176,17 @@ class LKMoEEnvs:
     LK_GPU_PREFILL_WAVE_EXPERTS = EnvInt(-1)
     # The one prefill precision knob (sglang parity, lk_moe >= 2.8.5): resolved
     # per layer against the (engine x mode) matrix below.
-    LK_GPU_PREFILL_QUANT = EnvStr("auto")
+    LK_GPU_PREFILL_QUANT = EnvStr("w4a16")
     # RETIRED by LK_GPU_PREFILL_QUANT. Declared only so a script that still sets
     # it fails at boot with a pointer instead of silently doing nothing.
     LK_GPU_PREFILL_SM120_W4A4 = EnvBool(False)
-    LK_GPU_PREFETCH_WINDOW = EnvInt(1)
     LK_PP_DEBUG = EnvBool(False)
 
     # Expert pool (CPU/GPU staging membership).
     LK_POOL_SLOTS = EnvInt(0)
+    # Slots a DRAFT layer admits to (0 = the same as LK_POOL_SLOTS).  Keep it
+    # >= top_k: a draft row needs its top_k experts resident at once.
+    LK_POOL_DRAFT_SLOTS = EnvInt(0)
     LK_POOL_WINDOW = EnvInt(32)
     LK_POOL_INFLIGHT = EnvInt(16)
     LK_POOL_DECODE = EnvStr(None)
@@ -200,9 +199,7 @@ class LKMoEEnvs:
     # Draft verify / mailbox / misc.
     LK_VERIFY_RESIDENT = EnvInt(1)
     LK_VERIFY_PUMP = EnvBool(False)
-    LK_VERIFY_SKIP_MISS = EnvInt(0)
     LK_HF_MBOX = EnvInt(1)
-    LK_GPU_RESERVE_GB = EnvFloat(0.0)
 
 
 envs = LKMoEEnvs()
@@ -216,7 +213,9 @@ _gpu_prefill_min_tokens_override: int | None = None
 # Mirrors sglang.srt.utils.lk_moe_env so the same script line means the same
 # thing in both stacks (memory/shared/lk_env.md: lsglang is the baseline).
 # --------------------------------------------------------------------------
-GPU_PREFILL_QUANT_MODES = ("auto", "w4a4", "w4a8", "w4a16", "w8a8")
+# The only two names the knob accepts.  `auto` was retired 2026-11-18 on both
+# stacks: an alias that picks a precision for you is a second knob.
+GPU_PREFILL_QUANT_MODES = ("w4a16", "w4a4")
 
 # THE validity table: (engine, requested mode) -> requirements.
 #
@@ -253,8 +252,16 @@ _PREFILL_QUANT_MATRIX = {
     ("flashinfer", "w4a16"): frozenset({"sm120"}),
     ("flashinfer", "w4a4"): frozenset({"sm120", "nvfp4"}),
 }
-_PREFILL_AUTO_PREFERS_W4A4 = False
-_PREFILL_QUANT_WARNED: set[tuple] = set()
+# The two families the precision knob can address at all: W4A16 / W4A4 say how
+# 4-bit weights are read and what the activations are quantised to.
+_QUANT_KNOB_FORMATS = ("nvfp4", "mxfp4")
+# What a layer runs when the knob does not address it.  A checkpoint that is not
+# 4-bit has no 4-bit mode to choose, so the request is not wrong for it, it is
+# simply about another layer's weights.
+_PREFILL_QUANT_BY_FORMAT = {
+    "nvfp4": "w4a16", "mxfp4": "w4a16", "fp8": "w8a16", "bf16": "w16a16",
+}
+_PREFILL_QUANT_NOTED: set[tuple] = set()
 _PREFILL_QUANT_LEGAL = {
     "nvfp4": ("w4a4", "w4a8", "w4a16"),
     "mxfp4": ("w4a4", "w4a8", "w4a16"),
@@ -263,11 +270,6 @@ _PREFILL_QUANT_LEGAL = {
     # plain bf16 GEMM, so the safe mode says 16-bit weights, not w8a16.
     "bf16": ("w16a16",),
 }
-_PREFILL_QUANT_FALLBACK = {
-    "nvfp4": "w4a16", "mxfp4": "w4a16", "fp8": "w8a16", "bf16": "w16a16",
-}
-
-
 def is_sm120_device() -> bool:
     """SM120 family (5060 Ti / RTX PRO / B-series GeForce)."""
     import torch
@@ -285,11 +287,13 @@ def get_gpu_prefill_quant() -> str:
             "LK_GPU_PREFILL_SM120_W4A4 is retired: set "
             "LK_GPU_PREFILL_QUANT=w4a4 instead"
         )
-    quant = (envs.LK_GPU_PREFILL_QUANT.get() or "auto").strip().lower()
+    quant = (envs.LK_GPU_PREFILL_QUANT.get() or "w4a16").strip().lower()
     if quant not in GPU_PREFILL_QUANT_MODES:
         raise ValueError(
             f"LK_GPU_PREFILL_QUANT={quant!r} is not one of "
             f"{GPU_PREFILL_QUANT_MODES}"
+            + ("  (`auto` was retired: name the mode you want)"
+               if quant == "auto" else "")
         )
     return quant
 
@@ -311,23 +315,33 @@ def engine_quant_supported(
 def resolve_gpu_prefill_quant(
     requested: str, engine: str, weight_format: str, is_sm120: bool
 ) -> str:
-    """The mode this layer runs. Pure table + policy, no capability probing."""
+    """The mode this layer runs. Pure table, no policy, no probing.
+
+    Two ways to be wrong, and both stop the boot rather than running something
+    quieter than what was asked for: a mode the weight format does not have, and
+    a mode the engine does not implement on this device.  The second used to warn
+    and fall back to the safe mode, which is how a recipe silently loses its
+    precision knob and keeps looking healthy.
+    """
     fmt = (weight_format or "").lower()
-    if fmt not in _PREFILL_QUANT_LEGAL:
+    if fmt not in _PREFILL_QUANT_BY_FORMAT:
         raise ValueError(f"unknown prefill weight format {weight_format!r}")
+    if fmt not in _QUANT_KNOB_FORMATS:
+        # The knob is about 4-bit weights; this layer has other weights.  Saying
+        # so once is honest, and it is not the case the doctrine forbids: nothing
+        # the recipe asked for is being traded away here, because the recipe was
+        # never talking about this layer.  Raising instead would put the DEFAULT
+        # value of the knob (w4a16) at odds with every fp8 / bf16 expert set.
+        safe = _PREFILL_QUANT_BY_FORMAT[fmt]
+        key = (requested, fmt)
+        if requested != safe and key not in _PREFILL_QUANT_NOTED:
+            _PREFILL_QUANT_NOTED.add(key)
+            warnings.warn(
+                f"LK_GPU_PREFILL_QUANT={requested} does not address {fmt} expert "
+                f"weights (no 4-bit weights to read) -> those layers run {safe}"
+            )
+        return safe
     legal = _PREFILL_QUANT_LEGAL[fmt]
-
-    def usable(mode: str) -> bool:
-        if mode == "w4a4" and requested == "auto" and not _PREFILL_AUTO_PREFERS_W4A4:
-            return False
-        return engine_quant_supported(engine, mode, fmt, is_sm120)
-
-    if requested == "auto":
-        for mode in legal:
-            if usable(mode):
-                return mode
-        return _PREFILL_QUANT_FALLBACK[fmt]
-
     if requested not in legal:
         raise ValueError(
             f"LK_GPU_PREFILL_QUANT={requested} is not valid for {fmt} weights "
@@ -335,20 +349,17 @@ def resolve_gpu_prefill_quant(
         )
     if engine_quant_supported(engine, requested, fmt, is_sm120):
         return requested
-    # An explicit request the engine lacks degrades to the SAFE mode for that
-    # weight format (w4a16), never sideways into another 4-bit experiment.
-    fallback = _PREFILL_QUANT_FALLBACK[fmt]
-    key = (requested, engine, fmt, fallback)
-    if key not in _PREFILL_QUANT_WARNED:
-        _PREFILL_QUANT_WARNED.add(key)
-        warnings.warn(
-            f"LK_GPU_PREFILL_QUANT={requested} is not implemented by the "
-            f"{engine} engine for {fmt} weights on this device -> prefill runs "
-            f"{fallback}; this is a speed mode, not a correctness setting",
-            stacklevel=3,
+    raise ValueError(
+        f"LK_GPU_PREFILL_QUANT={requested} is not implemented by the {engine} "
+        f"engine for {fmt} weights on this device "
+        f"({'SM120' if is_sm120 else 'not SM120'})"
+        + (
+            "; the flashinfer block-scaled kernel is NVFP4-only, use "
+            "LK_GPU_PREFILL_ENGINE=cutlass"
+            if engine == "flashinfer" and fmt == "mxfp4"
+            else ""
         )
-    return fallback
-
+    )
 
 def resolve_layer_prefill_quant(weight_format: str, engine: str) -> str:
     """Resolve the knob for one layer (device capability read here, once)."""
@@ -370,14 +381,12 @@ class LKMoEConfig:
     gpu_resident_layers_spec: str | None
     gpu_resident_layers_mtp: str | None
     gpu_resident_layers_dspark: str | None
-    pool_layers: str | None
     prefill_min_tokens: int
     prefill_engine: str
     prefill_sub_m: int
     prefill_d_slots: int
     prefill_wave_experts: int
     prefill_quant: str
-    prefetch_window: int
     prefill_debug: bool
     pool_slots: int
     pool_window: int
@@ -387,9 +396,7 @@ class LKMoEConfig:
     route_probe: bool
     verify_resident: int
     verify_pump: bool
-    verify_skip_miss: int
     hf_mbox: int
-    gpu_reserve_gb: float
 
     @property
     def gpu_prefill_enabled(self) -> bool:
@@ -405,10 +412,16 @@ class LKMoEConfig:
 
     @property
     def prefill_engine_choice(self) -> str:
-        # sglang parity: only these three names are legal; anything else is
-        # a boot error there, cutlass here (the historical behaviour).
-        val = self.prefill_engine.strip().lower()
-        return val if val in ("triton", "flashinfer") else "cutlass"
+        # sglang parity: the three names are the whole namespace and anything
+        # else is a boot error.  Mapping a typo to cutlass silently ran a
+        # different engine than the recipe named.
+        val = (self.prefill_engine or "").strip().lower()
+        if val not in ("cutlass", "triton", "flashinfer"):
+            raise ValueError(
+                f"LK_GPU_PREFILL_ENGINE={self.prefill_engine!r} is not one of "
+                f"cutlass / triton / flashinfer"
+            )
+        return val
 
 
 def _pool_decode_default() -> bool | None:
@@ -435,14 +448,12 @@ def get_lk_moe_config() -> LKMoEConfig:
         gpu_resident_layers_spec=envs.LK_GPU_RESIDENT_MOE_LAYERS_SPEC.get(),
         gpu_resident_layers_mtp=envs.LK_GPU_RESIDENT_MOE_LAYERS_MTP.get(),
         gpu_resident_layers_dspark=envs.LK_GPU_RESIDENT_MOE_LAYERS_DSPARK.get(),
-        pool_layers=envs.LK_POOL_LAYERS.get(),
         prefill_min_tokens=get_gpu_prefill_min_tokens(),
         prefill_engine=envs.LK_GPU_PREFILL_ENGINE.get(),
         prefill_sub_m=envs.LK_GPU_PREFILL_SUB_M.get(),
         prefill_d_slots=envs.LK_GPU_PREFILL_D_SLOTS.get(),
         prefill_wave_experts=get_prefill_wave_experts(),
         prefill_quant=get_gpu_prefill_quant(),
-        prefetch_window=envs.LK_GPU_PREFETCH_WINDOW.get(),
         prefill_debug=envs.LK_PP_DEBUG.get(),
         pool_slots=envs.LK_POOL_SLOTS.get(),
         pool_window=max(8, envs.LK_POOL_WINDOW.get()),
@@ -452,9 +463,7 @@ def get_lk_moe_config() -> LKMoEConfig:
         route_probe=envs.LK_ROUTE_PROBE.get(),
         verify_resident=envs.LK_VERIFY_RESIDENT.get(),
         verify_pump=envs.LK_VERIFY_PUMP.get(),
-        verify_skip_miss=envs.LK_VERIFY_SKIP_MISS.get(),
         hf_mbox=envs.LK_HF_MBOX.get(),
-        gpu_reserve_gb=envs.LK_GPU_RESERVE_GB.get(),
     )
 
 
@@ -543,10 +552,6 @@ def get_gpu_prefill_engine() -> str:
     return get_lk_moe_config().prefill_engine_choice
 
 
-def get_gpu_prefetch_window() -> int:
-    return envs.LK_GPU_PREFETCH_WINDOW.get()
-
-
 def get_super_chunk_size() -> int:
     return get_lk_moe_config().super_chunk_size
 
@@ -598,20 +603,12 @@ def is_verify_pump_enabled() -> bool:
     return envs.LK_VERIFY_PUMP.get()
 
 
-def get_verify_skip_miss() -> int:
-    return envs.LK_VERIFY_SKIP_MISS.get()
-
-
 def get_hf_mbox() -> int:
     return envs.LK_HF_MBOX.get()
 
 
 def get_pool_log() -> int:
     return envs.LK_POOL_LOG.get()
-
-
-def get_gpu_reserve_gb() -> float:
-    return envs.LK_GPU_RESERVE_GB.get()
 
 
 def is_lk_gpu_prefill_enabled() -> bool:
@@ -717,19 +714,30 @@ def extract_layer_index(layer_name: str, num_attn_module: int = 1) -> int:
     return int_vals[0] * num_attn_module + int_vals[1] if len(int_vals) == 2 else int_vals[0]
 
 
-def get_gpu_resident_env_var(model_type: str = "main") -> str | None:
-    if model_type in ("dspark", "mtp"):
-        spec = envs.LK_GPU_RESIDENT_MOE_LAYERS_SPEC.get()
-        if spec is not None:
-            return spec
-        role = (
-            envs.LK_GPU_RESIDENT_MOE_LAYERS_MTP.get()
-            if model_type == "mtp"
-            else envs.LK_GPU_RESIDENT_MOE_LAYERS_DSPARK.get()
-        )
-        if role is not None:
-            return role
-    return envs.LK_GPU_RESIDENT_MOE_LAYERS.get()
+_role_table_warned: set[str] = set()
+
+
+def _warn_role_table_ignored() -> None:
+    """A recipe copied from SGLang can carry SPEC / MTP / DSPARK.  vLLM numbers
+    layers continuously, so those per-role sets are written in a numbering scheme
+    this process does not use; run over them once, out loud, rather than letting
+    a line in a launch script look like it did something.
+    """
+    for field in (
+        envs.LK_GPU_RESIDENT_MOE_LAYERS_SPEC,
+        envs.LK_GPU_RESIDENT_MOE_LAYERS_MTP,
+        envs.LK_GPU_RESIDENT_MOE_LAYERS_DSPARK,
+    ):
+        value = field.get()
+        if value and field.name not in _role_table_warned:
+            _role_table_warned.add(field.name)
+            logger.warning(
+                "%s=%r is ignored: vLLM numbers draft layers continuously after "
+                "the main stack, so LK_GPU_RESIDENT_MOE_LAYERS already addresses "
+                "them (name the draft by that id)",
+                field.name,
+                value,
+            )
 
 
 def parse_layer_set(layer_set: str | None) -> set[int] | None:
@@ -777,8 +785,8 @@ def is_lk_moe_gpu_resident_layer(
         [GPU] against [CPU] for every main layer -- the draft's whole 512-expert
         MoE image sat on a 15.52 GiB card (residual 3.64 GiB) and the KV gate
         capped the mirror at 70,400 tokens against lsglang's 130,432.
-      * get_gpu_resident_env_var("mtp") resolving SPEC="" (set, empty) meant
-        "nothing resident" even for callers that should have read LAYERS.
+      * resolving the per-role table for a draft (SPEC set-but-empty reads as
+        "nothing resident", which is not what the caller's table said).
 
     SGLang's function of the same name reads one table and has no role special
     case; that is the behaviour mirrored here.
@@ -786,6 +794,7 @@ def is_lk_moe_gpu_resident_layer(
     config = get_lk_moe_config()
     if not config.enabled:
         return True
+    _warn_role_table_ignored()
     if isinstance(layer_name, str):
         layer_id = extract_layer_index(layer_name)
     else:
@@ -794,10 +803,11 @@ def is_lk_moe_gpu_resident_layer(
     resident = parse_layer_set(config.gpu_resident_layers)
     return bool(resident and layer_id in resident)
 
+
 def is_lk_moe_gpu_prefill_layer(layer_name: str) -> bool:
     # No model_type special case: SGLang turns this on per TIER, not per role
     # (layer.py: `self.is_gpu_prefill_layer = is_lk_gpu_prefill_enabled()`), and
-    # lk_moe separates the roles with cfg.role_draft.  Excluding the draft here
+    # lk_moe separates the roles with cfg.is_draft.  Excluding the draft here
     # left it with no tier once residency stopped forcing it onto the GPU.
     return is_lk_gpu_prefill_enabled() and not is_lk_moe_gpu_resident_layer(layer_name)
 
@@ -811,35 +821,151 @@ def is_lk_moe_cpu_layer(layer_name: str) -> bool:
     )
 
 
+# --------------------------------------------------------------------------------
+# Pool membership registry (lk_moe 2.9.x byte budget)
+#
+# The region hands out one cell per pool member, and a cell's address is
+# `base + pool_id * B` -- so the id must be a per-PROCESS census number, not a
+# model layer number: two roles can name the same layer id (a draft is
+# `mtp.layers.48` here, but sglang's would restart at 0), and registration order
+# must not move anyone's address.  Keyed by layer NAME for the same reason.
+# Mirrors SGLang's registry of the same names so both stacks compute the same
+# cells for the same model.
+# --------------------------------------------------------------------------------
+
+_pool_main_layers: list[str] = []
+_pool_draft_layers: list[str] = []
+_pool_ids: dict[str, int] = {}
+_spec_draft_moe_layers: int = 0
+_pool_registry_warned: list[bool] = [False]
+
+
+def is_main_layer(model_type: str) -> bool:
+    return model_type == "main"
+
+
+def is_draft_layer(model_type: str) -> bool:
+    return model_type != "main"
+
+
+def get_draft_pool_slots() -> int:
+    value = envs.LK_POOL_DRAFT_SLOTS.get()
+    if value <= 0:
+        return get_pool_slots()
+    return value
+
+
+def regist_lk_pool_member(layer_name: str, model_type: str) -> None:
+    """Claim the next census id for a layer that joins the pool. Idempotent."""
+    lid = str(layer_name)
+    if lid in _pool_ids:
+        return
+    _pool_ids[lid] = len(_pool_main_layers) + len(_pool_draft_layers)
+    if get_pool_log() > 0:
+        logger.info(
+            "[pool] registry-add %s type=%s id=%d (main=%d draft=%d)",
+            lid,
+            model_type,
+            _pool_ids[lid],
+            len(_pool_main_layers),
+            len(_pool_draft_layers),
+        )
+    (_pool_main_layers if is_main_layer(model_type) else _pool_draft_layers).append(
+        lid
+    )
+
+
+def lk_pool_id(layer_name: str) -> int:
+    """One counter across main and draft. -1 = not a member."""
+    return _pool_ids.get(str(layer_name), -1)
+
+
+def record_spec_draft_moe_layers(n: int) -> None:
+    """Declare how many draft MoE layers will join the pool.
+
+    The target model is loaded -- and so the region is sized -- before the draft
+    exists, so the count has to be declared, not discovered.
+    """
+    global _spec_draft_moe_layers
+    if get_pool_log() > 0:
+        logger.info(
+            "[pool] registry-spec record n=%d pid=%d (was %d)",
+            int(n),
+            os.getpid(),
+            _spec_draft_moe_layers,
+        )
+    _spec_draft_moe_layers = max(_spec_draft_moe_layers, int(n))
+
+
+def get_pool_member_layers() -> int:
+    """Cells the region must hold. Draft layers may not have registered yet."""
+    return len(_pool_main_layers) + max(
+        len(_pool_draft_layers), _spec_draft_moe_layers
+    )
+
+
+def record_spec_draft_pool_cells(
+    speculative_config: Any, num_main_layers: int
+) -> None:
+    """Declare the draft MoE layers that will join the pool, before the region
+    is sized (the target model is loaded, and so books the region, first).
+
+    Only the layers that actually JOIN are counted: a resident draft layer is
+    never registered, and reserving a cell for it would burn B bytes for the life
+    of the process.  vLLM numbers the draft continuously after the main stack, so
+    the residency table is consulted with the ids the draft will really use --
+    qwen38's draft is layer 48, not layer 0.
+    """
+    if speculative_config is None or not is_lk_pool_enabled():
+        return
+    draft_model_config = getattr(speculative_config, "draft_model_config", None)
+    hf = getattr(draft_model_config, "hf_config", None)
+    if hf is None:
+        return
+    n = int(
+        getattr(hf, "num_nextn_predict_layers", 0)
+        or getattr(hf, "mtp_num_hidden_layers", 0)
+        or 0
+    )
+    if n <= 0:
+        return
+    record_spec_draft_moe_layers(
+        sum(
+            1
+            for i in range(n)
+            if not is_lk_moe_gpu_resident_layer(int(num_main_layers) + i)
+        )
+    )
+
+
 def is_lk_pool_layer(layer_name: str, model_type: str | None = None) -> bool:
-    if model_type is None:
-        model_type = get_model_type_from_layer_name(layer_name)
-    if model_type != "main":
-        return False
-    if is_lk_moe_gpu_resident_layer(layer_name, model_type):
-        return False
-    return is_lk_pool_enabled()
+    # Registry membership is the answer: registration itself is what skips a
+    # GPU-resident layer, and it is the same call on both stacks.  A draft is a
+    # member too -- lk_moe separates the roles with cfg.is_draft and
+    # cfg.pool_slot_cap, not by leaving the draft out of the cache.
+    return str(layer_name) in _pool_ids
 
 
 def fill_lk_moe_config(
     cfg: Any,
     layer_name: str | None = None,
-    pool_member_layers: int = 0,
     weight_format: str | None = None,
 ) -> Any:
     """Apply the centralized env snapshot to an ``lk_moe.MOEConfigV2``.
 
-    This is the one integration point between vLLM and the lk_moe env surface.
-    Field names mirror lk_moe 2.8.x (the shared base): pool membership is
-    derived from ``pool_slots`` + ``pool_cache``/``gpu_prefill_engine`` rather
-    than the retired ``pool``/``prefill_gpu``/``use_gpu_prefill`` booleans.
-    Membership mirrors SGLang's ``_fill_lk_cfg``.
+    This is the one integration point between vLLM and the lk_moe env surface;
+    field names mirror lk_moe 2.9.x and SGLang's ``_fill_lk_cfg``.  Geometry
+    (hidden_size / expert_num / top_k / max_batch_size) is the caller's, and it
+    must already be set: the flashinfer reservation below reads it back.
 
-    ``weight_format`` is the expert-weight format of this layer (``nvfp4`` /
-    ``mxfp4`` / ``fp8`` / ``bf16``, known at the call site because each one is a
-    weight-format path); it feeds the single ``LK_GPU_PREFILL_QUANT`` knob, and
-    the cfg only carries the resolved bit (lk_moe ``prefill_quant``: 0 = W4A16,
-    1 = W4A4).
+    ``weight_format`` is this layer's expert-weight format (``nvfp4`` /
+    ``mxfp4`` / ``fp8`` / ``bf16``), known at each call site because each one is
+    a weight-format path.  It carries two decisions: the W4A4 bit, and the fact
+    that a 16-bit expert set has no whole-window kernel and rides cutlass.
+
+    The pool cell count comes from the membership registry, not from a caller's
+    count: cells are claimed one layer at a time and a draft counts exactly like
+    a main layer (one more B), which a main-layer loop cannot see.
     """
     config = get_lk_moe_config()
     if layer_name is not None:
@@ -851,17 +977,39 @@ def fill_lk_moe_config(
             cfg.layer_id = extract_layer_index(layer_name)
         except (ValueError, AssertionError):
             cfg.layer_id = 0
-        # pool_cache marks real pool slots (main layers only); the prefill
-        # half of the tier is selected by gpu_prefill_engine.
         cfg.pool_cache = bool(is_pool)
         cfg.gpu_prefill_engine = (
             config.prefill_engine_choice
             if (is_prefill and not is_resident)
             else ""
         )
-        cfg.role_draft = model_type != "main"
+        if (
+            cfg.gpu_prefill_engine not in ("", "cutlass")
+            and weight_format in ("bf16", "fp16")
+        ):
+            logger.info(
+                "layer %s: 16-bit experts, GPU prefill rides cutlass (the recipe "
+                "asked for %s, which has no kernel for this format)",
+                layer_name,
+                cfg.gpu_prefill_engine,
+            )
+            cfg.gpu_prefill_engine = "cutlass"
+        cfg.is_draft = is_draft_layer(model_type)
         cfg.pool_decode = bool(is_lk_pool_decode_enabled() and is_pool)
-    cfg.pool_member_layers = int(pool_member_layers)
+        cfg.pool_layer_id = lk_pool_id(layer_name)
+        if cfg.pool_layer_id < 0 and is_lk_pool_enabled() and not is_resident:
+            # Not a member is a wiring bug: say it once, with both sides.
+            if not _pool_registry_warned[0]:
+                _pool_registry_warned[0] = True
+                logger.warning(
+                    "lk_moe pool: registry has NO entry for layer_name=%r "
+                    "(layer_id=%s); this layer runs pool-OFF",
+                    layer_name,
+                    cfg.layer_id,
+                )
+        if cfg.is_draft:
+            cfg.pool_slot_cap = get_draft_pool_slots()
+    cfg.pool_member_layers = get_pool_member_layers()
     cfg.pool_slots = config.pool_slots
     cfg.pool_window = config.pool_window
     cfg.pool_inflight = config.pool_inflight
@@ -872,15 +1020,40 @@ def fill_lk_moe_config(
     cfg.prefill_min_tokens = config.prefill_min_tokens
     cfg.prefill_d_slots = config.prefill_d_slots
     cfg.prefill_wave_experts = config.prefill_wave_experts
-    cfg.super_batch_size = config.super_chunk_size
     cfg.prefill_dbg = config.prefill_debug
     cfg.route_probe = lk_route_probe_enabled()
     if weight_format is not None:
-        # One knob, one table: the cfg only carries the resolved bit
-        # (lk_moe prefill_quant: 0 = W4A16, 1 = W4A4).
-        cfg.prefill_quant = (
+        # One knob, one bit.  vLLM resolves the request through its validity
+        # table (device capability + engine support), so a W4A4 request that the
+        # device or engine cannot serve arrives here as W4A16; SGLang reads the
+        # bare knob.  Same bit, one stricter source.
+        cfg.prefill_w4a4 = (
             1
-            if resolve_gpu_prefill_quant_for_layer(weight_format) == "w4a4"
+            if resolve_layer_prefill_quant(
+                weight_format,
+                cfg.gpu_prefill_engine or config.prefill_engine_choice,
+            )
+            == "w4a4"
             else 0
         )
+        # flashinfer's static demand (expert mirror + max-bucket workspace) must
+        # be on cfg BEFORE the first ctor books the global region.  A draft never
+        # books it: a same-type draft shares the main layer's tier (already
+        # booked), and a different-type draft falls to cutlass, which has no
+        # mirror or workspace at all.
+        if (
+            cfg.gpu_prefill_engine == "flashinfer"
+            and weight_format in ("nvfp4", "mxfp4")
+            and not cfg.is_draft
+        ):
+            from lk_moe.prefill_flashinfer import fi_reserve_bytes
+
+            cfg.fi_mirror_bytes, cfg.fi_ws_bytes = fi_reserve_bytes(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                cfg.expert_num,
+                cfg.top_k,
+                cfg.max_batch_size,
+                bool(cfg.prefill_w4a4),
+            )
     return cfg

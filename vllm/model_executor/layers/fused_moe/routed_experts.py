@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.envs import is_lk_moe_feature_enabled, is_lk_moe_cpu_layer, is_lk_moe_gpu_resident_layer, is_lk_moe_gpu_prefill_layer, get_gpu_prefetch_window, get_gpu_prefill_min_batch_size, is_lk_moe_use_gpu_prefill, is_in_profile_run
+from vllm.envs import is_lk_moe_feature_enabled, is_lk_moe_cpu_layer, is_lk_moe_gpu_resident_layer, is_lk_moe_gpu_prefill_layer, get_gpu_prefill_min_batch_size, is_lk_moe_use_gpu_prefill, is_in_profile_run
 from vllm.utils.lk_moe_env import (
     fill_lk_moe_config,
     get_model_type_from_layer_name,
@@ -55,7 +55,9 @@ from vllm.utils.lk_moe_env import (
     is_lk_pool_enabled,
     is_lk_pool_layer,
     is_lk_prefill_debug,
+    lk_pool_id,
     lk_pool_split_probe_enabled,
+    regist_lk_pool_member,
     resolve_gpu_prefill_quant_for_layer,
 )
 
@@ -272,19 +274,12 @@ class RoutedExperts(PluggableLayer):
             else 1
         )
         self._gpu_prefill_driver = None
-        # Pool slab sizing: one row set per non-resident layer (SGLang
-        # _fill_lk_cfg parity). Zero when the pool tier is off.
-        self.pool_member_layers = 0
-        if is_lk_pool_enabled() and get_model_type_from_layer_name(
-            self.layer_name
-        ) == "main":
-            n_layers = vllm_config.model_config.get_num_layers(
-                vllm_config.parallel_config
-            )
-            self.pool_member_layers = sum(
-                1
-                for i in range(n_layers)
-                if not is_lk_moe_gpu_resident_layer(i)
+        # Pool membership: claim a census cell here, before fill_lk_moe_config
+        # reads lk_pool_id() back.  A draft joins exactly like a main layer -- one
+        # more B of cache -- which is why the count is not a main-layer loop.
+        if is_lk_pool_enabled() and not self.is_gpu_resident_layer:
+            regist_lk_pool_member(
+                self.layer_name, get_model_type_from_layer_name(self.layer_name)
             )
          
         from vllm.model_executor.layers.fused_moe.config import MoEActivation
@@ -1814,7 +1809,6 @@ class RoutedExperts(PluggableLayer):
         fill_lk_moe_config(
             self.lk_moe_config,
             self.layer_name,
-            self.pool_member_layers,
             weight_format=self._lk_weight_format,
         )
 
@@ -1903,7 +1897,6 @@ class RoutedExperts(PluggableLayer):
         fill_lk_moe_config(
             self.lk_moe_config,
             self.layer_name,
-            self.pool_member_layers,
             weight_format=self._lk_weight_format,
         )
 
@@ -1961,7 +1954,6 @@ class RoutedExperts(PluggableLayer):
         fill_lk_moe_config(
             self.lk_moe_config,
             self.layer_name,
-            self.pool_member_layers,
             weight_format=self._lk_weight_format,
         )
         
@@ -2041,7 +2033,6 @@ class RoutedExperts(PluggableLayer):
         fill_lk_moe_config(
             self.lk_moe_config,
             self.layer_name,
-            self.pool_member_layers,
             weight_format=self._lk_weight_format,
         )
         
@@ -2118,7 +2109,6 @@ class RoutedExperts(PluggableLayer):
         fill_lk_moe_config(
             self.lk_moe_config,
             self.layer_name,
-            self.pool_member_layers,
             weight_format=self._lk_weight_format,
         )
 
@@ -2425,8 +2415,8 @@ class RoutedExperts(PluggableLayer):
         return output_gpu
 
     def _gpu_prefill(self, hidden_states, topk_weights, topk_ids):
-        # lk_moe 2.8.x: the GPU-prefill tier is a per-layer driver
-        # (CutlassPrefill / StagingPrefill), not a method on the MOE object
+        # lk_moe 2.8.x/2.9.x: the GPU-prefill tier is a per-layer driver
+        # (CutlassPrefill / TritonPrefill), not a method on the MOE object
         # (SGLang _init_pool / _gpu_prefill parity).
         drv = self._gpu_prefill_driver
         if drv is None:
@@ -2495,9 +2485,11 @@ class RoutedExperts(PluggableLayer):
 
             drv = FlashinferPrefill.probe(self.lk_moe)
         else:
-            from lk_moe.prefill_staging import StagingPrefill
+            # lk_moe 2.9.x: StagingPrefill removed, TritonPrefill is the
+            # default engine.
+            from lk_moe.prefill_triton import TritonPrefill
 
-            drv = StagingPrefill.probe(self.lk_moe)
+            drv = TritonPrefill.probe(self.lk_moe)
         if drv is None:
             raise RuntimeError(
                 f"GPU-prefill layer {self.layer_name}: {engine} engine probe "

@@ -316,7 +316,6 @@ if TYPE_CHECKING:
     LVLLM_ENABLE_NUMA_INTERLEAVE: bool = True
     LVLLM_GPU_RESIDENT_MOE_LAYERS: str | None = None
     LVLLM_GPU_PREFILL_MIN_BATCH_SIZE: int = 0
-    LVLLM_GPU_PREFETCH_WINDOW: int = 1
     VLLM_DEEPEP_BUFFER_SIZE_MB: int = 1024
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
     VLLM_MORI_EP_V2: bool | None = None
@@ -2232,10 +2231,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "LK_GPU_PREFILL_MIN_TOKENS",
         os.getenv("LVLLM_GPU_PREFILL_MIN_BATCH_SIZE", "0"))
     ),
-    # Prefetch window size for GPU expert computation.
-    "LVLLM_GPU_PREFETCH_WINDOW": lambda: int(os.getenv(
-        "LK_GPU_PREFETCH_WINDOW", os.getenv("LVLLM_GPU_PREFETCH_WINDOW", "1"))
-    ),
     # Disables parallel execution of shared_experts via separate cuda stream
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))
@@ -2633,7 +2628,6 @@ def compile_factors() -> dict[str, object]:
         "LVLLM_ENABLE_MOE_LAYERWISE_LOAD",
         "LVLLM_GPU_RESIDENT_MOE_LAYERS",
         "LVLLM_GPU_PREFILL_MIN_BATCH_SIZE",
-        "LVLLM_GPU_PREFETCH_WINDOW",
         "LVLLM_ENABLE_NUMA_INTERLEAVE",
         "NO_COLOR",
         "VLLM_SKIP_VERSION_SUFFIX",
@@ -2733,8 +2727,6 @@ def get_gpu_prefill_min_batch_size() -> int:
     return _lk_registry().get_gpu_prefill_min_tokens()
  
 
-def get_gpu_prefetch_window() -> int:
-    return _lk_registry().get_gpu_prefetch_window()
  
 
 def extract_layer_index(layer_name: str, num_attn_module: int = 1) -> int:

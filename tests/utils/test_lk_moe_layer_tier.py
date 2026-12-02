@@ -28,12 +28,12 @@ Run with `pytest --noconftest` on a box whose tests/conftest.py needs tblib.
 
 import pytest
 
+from vllm.utils import lk_moe_env
 from vllm.utils.lk_moe_env import (
     is_lk_gpu_prefill_enabled,
     is_lk_moe_cpu_layer,
     is_lk_moe_gpu_prefill_layer,
     is_lk_moe_gpu_resident_layer,
-    is_lk_pool_layer,
 )
 
 MAIN = "language_model.model.layers.{i}.mlp.experts"
@@ -53,6 +53,19 @@ def recipe(monkeypatch):
     monkeypatch.delenv("LK_GPU_RESIDENT_MOE_LAYERS_DSPARK", raising=False)
     monkeypatch.setenv("LK_GPU_PREFILL_MIN_TOKENS", "1024")
     monkeypatch.setenv("LK_POOL_SLOTS", "16")
+    saved = (
+        list(lk_moe_env._pool_main_layers),
+        list(lk_moe_env._pool_draft_layers),
+        dict(lk_moe_env._pool_ids),
+    )
+    lk_moe_env._pool_main_layers.clear()
+    lk_moe_env._pool_draft_layers.clear()
+    lk_moe_env._pool_ids.clear()
+    yield
+    lk_moe_env._pool_main_layers[:] = saved[0]
+    lk_moe_env._pool_draft_layers[:] = saved[1]
+    lk_moe_env._pool_ids.clear()
+    lk_moe_env._pool_ids.update(saved[2])
 
 
 def test_empty_table_respects_nothing_including_the_draft():
@@ -111,7 +124,13 @@ def test_a_resident_layer_is_not_also_claimed_by_the_tier(monkeypatch):
     assert is_lk_moe_cpu_layer(DRAFT.format(i=DRAFT_ID)) is False
 
 
-def test_pool_cache_stays_a_main_layer_concern():
-    """Rows are sized per main layer; the draft rides the tier, not the cache."""
-    assert is_lk_pool_layer(MAIN.format(i=0), "main") is True
-    assert is_lk_pool_layer(DRAFT.format(i=DRAFT_ID), "mtp") is False
+def test_pool_membership_is_the_registry_not_a_role_test():
+    """lk_moe 2.9.x: a draft is a cache member exactly like a main layer -- one
+    more cell of the same B -- so membership is settled by registration, which
+    skips residents, and not by the role."""
+    lk_moe_env.regist_lk_pool_member(MAIN.format(i=0), "main")
+    lk_moe_env.regist_lk_pool_member(DRAFT.format(i=DRAFT_ID), "mtp")
+    assert lk_moe_env.is_lk_pool_layer(MAIN.format(i=0)) is True
+    assert lk_moe_env.is_lk_pool_layer(DRAFT.format(i=DRAFT_ID)) is True
+    # Control: a layer nobody registered is not a member.
+    assert lk_moe_env.is_lk_pool_layer(MAIN.format(i=47)) is False

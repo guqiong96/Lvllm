@@ -37,30 +37,39 @@ def resolve(requested, engine, fmt, sm120):
     return resolve_gpu_prefill_quant(requested, engine, fmt, sm120)
 
 
-def test_auto_never_picks_w4a4():
-    # auto is the safe default even where the fast mode exists...
-    assert resolve("auto", "cutlass", "nvfp4", True) == "w4a16"
-    # ...and the explicit request does pick it, so the test is not vacuous.
-    assert resolve("w4a4", "cutlass", "nvfp4", True) == "w4a4"
+def test_auto_is_retired_and_the_default_is_the_safe_mode():
+    # `auto` was retired 2026-11-18 on both stacks: an alias that chooses a
+    # precision is a second knob wearing the first one's name.
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setenv("LK_GPU_PREFILL_QUANT", "auto")
+    with pytest.raises(ValueError, match="was retired"):
+        get_gpu_prefill_quant()
+    # Control: unset, the same call gives the safe mode...
+    monkeypatch.delenv("LK_GPU_PREFILL_QUANT")
+    assert get_gpu_prefill_quant() == "w4a16"
+    # ...and naming the fast mode still gets it.
+    monkeypatch.setenv("LK_GPU_PREFILL_QUANT", "w4a4")
+    assert get_gpu_prefill_quant() == "w4a4"
+    monkeypatch.undo()
 
 
 def test_w4a4_needs_the_sm120_family():
     # Control for the case below: same request on SM120 resolves to w4a4.
     assert resolve("w4a4", "cutlass", "nvfp4", True) == "w4a4"
-    # Off SM120 the pair is not implemented: degrade to the safe mode.
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        assert resolve("w4a4", "cutlass", "nvfp4", False) == "w4a16"
-    assert any("not implemented" in str(w.message) for w in caught)
+    # Off SM120 the pair is not implemented.  This used to warn and run w4a16,
+    # which is how a recipe loses its precision knob and still looks healthy;
+    # the doctrine is now that an unsupported combination stops the boot.
+    with pytest.raises(ValueError, match="not implemented"):
+        resolve("w4a4", "cutlass", "nvfp4", False)
 
 
 def test_flashinfer_w4a4_is_nvfp4_only():
     # Control: flashinfer does implement w4a4 for nvfp4 on SM120.
     assert resolve("w4a4", "flashinfer", "nvfp4", True) == "w4a4"
-    # MXFP4 needs a swizzled SF mirror that kernel lacks -> safe mode.
-    with warnings.catch_warnings(record=True):
-        warnings.simplefilter("always")
-        assert resolve("w4a4", "flashinfer", "mxfp4", True) == "w4a16"
+    # MXFP4 needs a swizzled SF mirror that kernel lacks: the message names the
+    # engine to switch to, because that is the next thing the reader asks.
+    with pytest.raises(ValueError, match="NVFP4-only"):
+        resolve("w4a4", "flashinfer", "mxfp4", True)
 
 
 def test_cutlass_w4a4_reads_both_4bit_families():
@@ -68,23 +77,37 @@ def test_cutlass_w4a4_reads_both_4bit_families():
     assert resolve("w4a4", "cutlass", "nvfp4", True) == "w4a4"
     assert resolve("w4a4", "cutlass", "mxfp4", True) == "w4a4"
     # Control inside the same engine: triton never had a 4-bit activation path.
-    with warnings.catch_warnings(record=True):
+    with pytest.raises(ValueError, match="not implemented"):
+        resolve("w4a4", "triton", "nvfp4", True)
+
+
+def test_the_knob_does_not_address_non_4bit_weights():
+    # W4A16 / W4A4 say how 4-bit weights are read.  An fp8 expert set has no 4-bit
+    # weights, so the request is not wrong for it, it is about another layer --
+    # and with the default value (w4a16) raising here would put the knob at odds
+    # with every fp8 / bf16 mirror on a setting nobody chose.
+    with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert resolve("w4a4", "triton", "nvfp4", True) == "w4a16"
+        assert resolve("w4a4", "cutlass", "fp8", True) == "w8a16"
+    assert any("does not address fp8" in str(w.message) for w in caught)
+    # Control: the default needs no warning, and a 4-bit format does take it.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert resolve("w4a16", "cutlass", "bf16", False) == "w16a16"
+        assert resolve("w4a4", "cutlass", "nvfp4", True) == "w4a4"
+    assert not [w for w in caught if "does not address" in str(w.message)]
 
 
-def test_mode_illegal_for_the_weight_format_raises():
+def test_a_mode_outside_the_format_table_raises():
+    # Guard kept honest: a value that no format can express is a bug, not a
+    # mismatch, whatever the format says.
     with pytest.raises(ValueError, match="not valid for nvfp4"):
-        resolve("w8a8", "cutlass", "nvfp4", True)
-    # Control: the same mode is legal for fp8 weights.
-    with warnings.catch_warnings(record=True):
-        warnings.simplefilter("always")
-        assert resolve("w8a8", "cutlass", "fp8", True) == "w8a16"
+        resolve("w2a2", "cutlass", "nvfp4", True)
 
 
 def test_unknown_weight_format_raises():
     with pytest.raises(ValueError, match="unknown prefill weight format"):
-        resolve("auto", "cutlass", "int2", True)
+        resolve("w4a16", "cutlass", "int2", True)
 
 
 def test_unknown_requested_mode_raises(monkeypatch):
@@ -99,7 +122,7 @@ def test_retired_var_raises(monkeypatch):
         get_gpu_prefill_quant()
     # Control: unset, the same call is fine.
     monkeypatch.delenv("LK_GPU_PREFILL_SM120_W4A4")
-    assert get_gpu_prefill_quant() == "auto"
+    assert get_gpu_prefill_quant() == "w4a16"
 
 
 def test_engine_matrix_has_no_extra_pairs():
@@ -107,6 +130,29 @@ def test_engine_matrix_has_no_extra_pairs():
     assert not engine_quant_supported("cutlass", "w8a8", "fp8", True)
     # Control: a listed pair is supported.
     assert engine_quant_supported("cutlass", "w4a16", "nvfp4", False)
+
+
+def test_quant_default_is_the_sglang_value():
+    # One doctrine, one default: 1.7.5 set w4a16 as the value on both sides.
+    assert envs.LK_GPU_PREFILL_QUANT.get() == "w4a16"
+    assert get_gpu_prefill_quant.__doc__ is not None
+
+
+def test_engine_names_are_a_closed_set():
+    """A typo used to run cutlass quietly; the recipe then described an engine
+    that was never loaded."""
+    from vllm.utils.lk_moe_env import get_lk_moe_config
+
+    monkeypatch = pytest.MonkeyPatch()
+    for legal in ("cutlass", "triton", "flashinfer"):
+        monkeypatch.setenv("LK_GPU_PREFILL_ENGINE", legal)
+        assert get_lk_moe_config().prefill_engine_choice == legal
+    # Trailing space is legal (parsed with strip); an unknown name is not.
+    for illegal in ("FlashInfer2", "", "staging"):
+        monkeypatch.setenv("LK_GPU_PREFILL_ENGINE", illegal or " ")
+        with pytest.raises(ValueError, match="LK_GPU_PREFILL_ENGINE"):
+            get_lk_moe_config().prefill_engine_choice
+    monkeypatch.undo()
 
 
 def test_min_tokens_default_is_the_sglang_value():

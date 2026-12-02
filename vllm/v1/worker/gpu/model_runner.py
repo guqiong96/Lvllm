@@ -74,7 +74,10 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils import vram_ledger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
-from vllm.utils.lk_moe_env import lk_prefill_frozen_chunk
+from vllm.utils.lk_moe_env import (
+    lk_prefill_frozen_chunk,
+    record_spec_draft_pool_cells,
+)
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -357,6 +360,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
+        # The region that holds pool cells is booked by the target model's first
+        # MoE layer, and the draft is built after it, so its cell count has to be
+        # declared now -- otherwise a draft layer joins a region sized for the
+        # main stack alone.
+        record_spec_draft_pool_cells(
+            self.speculative_config,
+            vllm_config.model_config.get_num_layers(vllm_config.parallel_config),
+        )
         self._draft_workspace_lane = int(
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
