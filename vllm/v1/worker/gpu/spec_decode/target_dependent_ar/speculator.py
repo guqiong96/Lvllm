@@ -290,12 +290,15 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         # The cutlass GPU-prefill tier keeps a chunk's staging rows alive only
-        # while a window is open, and the main model's window is closed by the
-        # time the drafter runs, so this forward needs one of its own. Same rule
-        # GPUModelRunner follows: prefill rows, or a captured (dummy) forward.
-        frozen_chunk = prefill_rows or cudagraph_runtime_mode is not CUDAGraphMode.NONE
+        # while a window is open, and only a prefill-shaped forward needs one: the
+        # decode steps read resident experts. The tier cannot run inside a CUDA
+        # graph capture at all (see the "Draft prefill CUDA graph skipped" note
+        # above), so a captured forward must not open a window either: freezing
+        # inside the capture invalidates it, and the first allocation afterwards
+        # reports cudaStreamCaptureStatusInvalidated. The draft-prefill call site
+        # already asks for the window explicitly.
         with (
-            lk_prefill_frozen_chunk() if frozen_chunk else nullcontext(),
+            lk_prefill_frozen_chunk() if prefill_rows else nullcontext(),
             set_forward_context(
                 attn_metadata,
                 self.vllm_config,
