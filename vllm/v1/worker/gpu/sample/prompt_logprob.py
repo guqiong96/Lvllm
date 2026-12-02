@@ -43,7 +43,7 @@ def prompt_logprob_chunk_rows(
     return max(1, min(max_rows, TOPK_MAX_ELEMENTS // vocab_size))
 
 
-@dataclass
+@dataclass(slots=True)
 class _TokenIdScores:
     token_ids: torch.Tensor  # [num_rows, num_ids], on device
     pad: torch.Tensor  # [num_rows, num_ids] bool, True at padded columns

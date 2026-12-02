@@ -13,7 +13,7 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import (
     MambaSpec,
-    get_mamba_prefill_checkpoint_position,
+    get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
 
@@ -24,32 +24,30 @@ def compute_mamba_prefill_checkpoints(
     hash_block_size: int,
     mamba_block_size: int,
     checkpoint_alignment: int | None,
-    drop_eagle_block: bool,
     cache_hit_alignment_tokens: int,
-    num_hash_lookahead_tokens: int = 0,
+    num_hash_lookahead_tokens: int,
     parent_query_starts: list[int] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Per-row internal prefill checkpoint offsets and cache block columns.
 
     Backends call this instead of re-deriving the rules, so they decline in
-    lockstep with the scheduler and ``MambaManager``: allocating a checkpoint
+    lockstep with the scheduler and `MambaManager`: allocating a checkpoint
     block without writing it leaves the prefix cache serving uninitialized
     state.
 
     Returns:
-        ``(offsets, cols)``: the checkpoint's offset into each row's query and
-        its block-table column. ``0`` and ``-1`` mean the row has none.
+        `(offsets, cols)`: the checkpoint's offset into each row's query and
+        its block-table column. `0` and `-1` mean the row has none.
 
     """
     offsets: list[int] = []
     cols: list[int] = []
     for index, (seq_len, query_len) in enumerate(zip(seq_lens, query_lens)):
         query_start = seq_len - query_len
-        position = get_mamba_prefill_checkpoint_position(
+        position = get_reusable_prefix_length(
             seq_len,
-            cache_hit_alignment_tokens,
-            drop_eagle_block=drop_eagle_block,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            alignment_tokens=cache_hit_alignment_tokens,
         )
         # A slice starts mid-query; the checkpoint rules are defined on the
         # step's query start (hash alignment, at least one hash block in, the
@@ -85,7 +83,7 @@ _CKPT_DUMP_LEFT = 40
 _CKPT_WHY_LEFT = 10
 
 
-def _ckpt_why(tag, m, cache_config, spec, extra=None):
+def _ckpt_why(tag, m, cache_config, ckpt_align=None, extra=None):
     global _CKPT_WHY_LEFT
     if _CKPT_WHY_LEFT <= 0:
         return
@@ -94,14 +92,13 @@ def _ckpt_why(tag, m, cache_config, spec, extra=None):
 
     logging.getLogger(__name__).warning(
         "[ckpt-why] %s n=%d reqs=%d hash=%s align_tok=%s ckpt_align=%s "
-        "ckpt_blocks=%d extra=%s",
+        "extra=%s",
         tag,
         m.num_actual_tokens,
         m.num_reqs,
         cache_config.hash_block_size,
         cache_config.cache_hit_alignment_tokens,
-        spec.prefill_checkpoint_alignment,
-        spec.num_prefill_checkpoint_blocks,
+        ckpt_align,
         extra,
     )
 
@@ -158,15 +155,15 @@ class MambaPrefillCheckpointMetadata:
 class MambaPrefillCheckpointBuilder:
     """Build backend-neutral prefill checkpoint locations."""
 
-    def __init__(self, vllm_config: VllmConfig, kv_cache_spec: MambaSpec) -> None:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_spec: MambaSpec,
+        checkpoint_alignment: int | None,
+    ) -> None:
         self.vllm_config = vllm_config
         self.kv_cache_spec = kv_cache_spec
-        speculative_config = vllm_config.speculative_config
-        self.drop_eagle_block = (
-            speculative_config is not None
-            and speculative_config.use_eagle_block_drop()
-            and not vllm_config.num_hash_lookahead_tokens
-        )
+        self.checkpoint_alignment = checkpoint_alignment
 
     def build(
         self,
@@ -174,17 +171,17 @@ class MambaPrefillCheckpointBuilder:
         request_rows: list[int],
     ) -> MambaPrefillCheckpointMetadata | None:
         cache_config = self.vllm_config.cache_config
-        if cache_config.mamba_cache_mode != "align":
-            _ckpt_why("mode", m, cache_config, self.kv_cache_spec)
+        if not cache_config.enable_prefix_caching:
+            _ckpt_why("prefix-off", m, cache_config, self.checkpoint_alignment)
             return None
-        if self.kv_cache_spec.num_prefill_checkpoint_blocks == 0:
-            _ckpt_why("no-blocks", m, cache_config, self.kv_cache_spec)
+        if self.checkpoint_alignment is None:
+            _ckpt_why("no-alignment", m, cache_config, self.checkpoint_alignment)
             return None
         hash_block_size = cache_config.hash_block_size
         cache_hit_alignment_tokens = cache_config.cache_hit_alignment_tokens
         if hash_block_size is None or cache_hit_alignment_tokens is None:
             # Unresolved only for the minimal KV cache built for profiling.
-            _ckpt_why("unresolved", m, cache_config, self.kv_cache_spec)
+            _ckpt_why("unresolved", m, cache_config, self.checkpoint_alignment)
             return None
         assert m.seq_lens_cpu_upper_bound is not None
         all_query_lens = m.query_start_loc_cpu.diff().tolist()
@@ -201,14 +198,13 @@ class MambaPrefillCheckpointBuilder:
             ),
             hash_block_size=hash_block_size,
             mamba_block_size=block_size,
-            checkpoint_alignment=self.kv_cache_spec.prefill_checkpoint_alignment,
-            drop_eagle_block=self.drop_eagle_block,
+            checkpoint_alignment=self.checkpoint_alignment,
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
             num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
         )
         if not any(checkpoint_offsets):
             _ckpt_why(
-                "no-offsets", m, cache_config, self.kv_cache_spec,
+                "no-offsets", m, cache_config, self.checkpoint_alignment,
                 extra=dict(
                     rows=request_rows, qlen=query_lens,
                     seq=[seq_lens[r] for r in request_rows],
@@ -255,10 +251,10 @@ class MambaPrefillCheckpointExporter:
     """Store each checkpoint's pre-convolution window and recurrent state.
 
     The recurrent states are rows of a buffer the prefill kernel emitted;
-    ``recurrent_rows`` picks each checkpoint row's state out of it, and by
-    default row ``i`` holds checkpoint ``i``'s. Layers with only a conv state
-    pass no recurrent buffers. ``token_indices`` maps the rows' tokens, laid out
-    by ``cu_seqlens``, to their rows of ``raw_qkv``.
+    `recurrent_rows` picks each checkpoint row's state out of it, and by
+    default row `i` holds checkpoint `i`'s. Layers with only a conv state
+    pass no recurrent buffers. `token_indices` maps the rows' tokens, laid out
+    by `cu_seqlens`, to their rows of `raw_qkv`.
     """
 
     state_len: int | None = None
