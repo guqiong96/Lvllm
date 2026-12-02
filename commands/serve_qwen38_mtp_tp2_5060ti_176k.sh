@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# qwen38_mtp_tp2_5060ti_176k - the same mirror at the context this card holds.
+# qwen38_mtp_tp2_5060ti_176k - a tier that does NOT fit, kept as the record of why.
 #
-# Derived from serve_qwen38_mtp_tp2_5060ti.sh by sed; the ONLY functional change
-# is --max-model-len (plus the log name).  262144 does not fit under MTP on
-# 2x5060 Ti: the KV gate needs 3.98 GiB for it and the boot account leaves 2.87
-# (its 1.11 residual is the two SUB_M-wide MTP token-axis buffers), so vLLM
-# measures the ceiling at 176,000 tokens -- still above lsglang's MTP figure of
-# 130,432 on the same hardware, which reaches 256K only through a host KV tier.
-# This tier is that measured ceiling, so the mirror serves and the numbers get
-# taken; the 262144 mirror is unchanged and stays the record of the shortfall.
+# Derived from serve_qwen38_mtp_tp2_5060ti.sh by sed; the only functional change
+# is --max-model-len (plus the log name).  262144 is out of reach under MTP on
+# 2x5060 Ti, and this first guess at a lower tier turned out to be short as well:
+# the static KV gate lets 176,000 through (2.87 GiB against 2.85 needed), but
+# that figure is optimistic -- it is taken before CUDA graphs are captured and,
+# with the extensible KV cache enabled, memory_profiler defers the graph cost to
+# a post-warmup recheck, which found only 0.59 GiB left (its own margin and
+# reserve growth, 1.96 + 0.49 GiB, are what the 2.87 had not charged).
+#
+# Measured with the extensible tier off, so CUDA-graph memory is profiled up
+# front (it costs 0.12 GiB: --gpu-memory-utilization 0.9500 == 0.9421), the
+# device ceiling for MTP on this card is 166,400 tokens: 2.73 GiB available
+# against 16.98 KiB/token.  See serve_qwen38_mtp_tp2_5060ti_164k.sh for the
+# tier that fits.
 #
 # LK_* and the serve budgets are copied verbatim from the sglang
 # script; the flags below are vLLM spellings of the same knobs
