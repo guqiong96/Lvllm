@@ -788,6 +788,12 @@ class MambaSpecDecodeGPUContext:
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
 
+    # Debug only ([state-copy]): the states and block tables a pass copied.
+    # The class is a slots dataclass, so the probe's fields have to be declared
+    # rather than set on the instance.
+    _dbg_states: list = dataclasses.field(default_factory=list, repr=False)
+    _dbg_block_tables: list = dataclasses.field(default_factory=list, repr=False)
+
     @classmethod
     def create(
         cls,
@@ -1101,14 +1107,23 @@ class MambaSpecDecodeGPUContext:
     def verify_state_copy(
         self, req_idx: int, src_col: int, dst_col: int
     ) -> None:
-        """Debug: report whether the precopy actually moved every state."""
+        """Debug: report whether the precopy actually moved every state.
+
+        Needs the pass that populated them; the builder can be constructed and
+        used along paths that never run it, and a diagnostic must not cost the
+        run, so those paths simply report nothing.
+        """
         global _STATE_VERIFY_LEFT
         if _STATE_VERIFY_LEFT <= 0 or src_col < 0 or src_col == dst_col:
             return
         _STATE_VERIFY_LEFT -= 1
+        states = getattr(self, "_dbg_states", None)
+        tables = getattr(self, "_dbg_block_tables", None)
+        if not states or tables is None:
+            return
         rows = []
-        for layer_name, state_type, state, group, is_conv in self._dbg_states:
-            bt = self._dbg_block_tables[group]
+        for layer_name, state_type, state, group, is_conv in states:
+            bt = tables[group]
             src_b = int(bt[req_idx, src_col].item())
             dst_b = int(bt[req_idx, dst_col].item())
             d = state[dst_b]

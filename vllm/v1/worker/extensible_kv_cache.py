@@ -642,6 +642,7 @@ def measure_kv_cache_blocks(
     device: torch.device,
     *,
     init_free_memory: int,
+    requested_memory: int,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
 
@@ -719,7 +720,7 @@ def measure_kv_cache_blocks(
         format_gib(kv_cache.torch_reserve_growth_bytes),
         num_blocks,
         format_gib(num_blocks * kv_cache.bytes_per_block),
-        vllm_config.cache_config.resolved_gpu_memory_utilization * 100,
+        format_gib(requested_memory),
         format_gib(torch_memory_limit),
     )
     return num_blocks
