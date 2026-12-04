@@ -82,6 +82,7 @@ from vllm.tasks import SupportedTask
 from vllm.utils import vram_ledger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.lk_moe_env import (
+    is_super_chunk_slice_forward,
     lk_prefill_frozen_chunk,
     record_spec_draft_pool_cells,
 )
@@ -2579,7 +2580,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 elif (
                     super_chunk_plan is not None
-                    and os.environ.get("LVLLM_SC_SLICE_FORWARD", "0") not in ("", "0")
+                    and is_super_chunk_slice_forward()
                 ):
                     # Walk the plan instead of one SUB_M-wide call: every
                     # token-axis buffer a layer materializes then spans inner

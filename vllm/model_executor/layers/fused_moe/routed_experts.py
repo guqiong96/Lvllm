@@ -134,7 +134,7 @@ if is_lk_moe_feature_enabled():
     from lk_moe._hybrid_gemv_16b import moe_down_16, moe_gateup_16
     logger.info("lk_moe module is available, lk::MOE implementation will be used")
 else:
-    logger.error("Failed to import lk_moe module or LVLLM_MOE_NUMA_ENABLED is not set to 1, lk::MOE implementation will not be available")
+    logger.error("Failed to import lk_moe module or LK_MOE_HYBRID_ENABLED is not set to 1, lk::MOE implementation will not be available")
 
 
 def lk_activation_type(activation, has_gate_proj: bool) -> int:

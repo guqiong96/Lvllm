@@ -330,11 +330,6 @@ if TYPE_CHECKING:
     VLLM_NVTX_SCOPES_FOR_PROFILING: bool = False
     VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES: bool = True
     VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: str | None = None
-    LVLLM_MOE_NUMA_ENABLED: bool = False
-    LVLLM_ENABLE_MOE_LAYERWISE_LOAD: bool = False
-    LVLLM_ENABLE_NUMA_INTERLEAVE: bool = True
-    LVLLM_GPU_RESIDENT_MOE_LAYERS: str | None = None
-    LVLLM_GPU_PREFILL_MIN_BATCH_SIZE: int = 0
     VLLM_DEEPEP_BUFFER_SIZE_MB: int = 1024
     VLLM_DEEPEP_HIGH_THROUGHPUT_FORCE_INTRA_NODE: bool = False
     VLLM_MORI_EP_V2: bool | None = None
@@ -2312,28 +2307,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Debug workspace allocations.
     # logging of workspace resize operations.
     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),
-    # Whether to enable NUMA for MOE.
-    # lk_moe_env.migrate_lk_env_vars() renames LVLLM_* to the unified LK_*
-    # names at import, so these accessors must read the LK_* name first
-    # (legacy fallback kept for scripts that predate the rename).
-    "LVLLM_MOE_NUMA_ENABLED":
-    lambda: bool(int(os.getenv("LK_MOE_HYBRID_ENABLED",
-                               os.getenv("LVLLM_MOE_NUMA_ENABLED", "0")))),
-    "LVLLM_ENABLE_MOE_LAYERWISE_LOAD": lambda: bool(int(os.getenv(
-        "LK_MOE_LAYERWISE_LOAD", os.getenv("LVLLM_ENABLE_MOE_LAYERWISE_LOAD", "0")))),
-    # Whether to enable NUMA interleaving for multiprocessing.
-    "LVLLM_ENABLE_NUMA_INTERLEAVE": lambda: bool(
-        int(os.getenv("LK_NUMA_INTERLEAVE",
-                      os.getenv("LVLLM_ENABLE_NUMA_INTERLEAVE", "1")))
-    ),
-    "LVLLM_GPU_RESIDENT_MOE_LAYERS": lambda: os.environ.get(
-        "LK_GPU_RESIDENT_MOE_LAYERS",
-        os.environ.get("LVLLM_GPU_RESIDENT_MOE_LAYERS", None)),
-    # Whether to enable GPU expert computation.
-    "LVLLM_GPU_PREFILL_MIN_BATCH_SIZE": lambda: int(os.getenv(
-        "LK_GPU_PREFILL_MIN_TOKENS",
-        os.getenv("LVLLM_GPU_PREFILL_MIN_BATCH_SIZE", "0"))
-    ),
+    # lk_moe knobs are declared in vllm/utils/lk_moe_env.py, which is also the
+    # only place the retired LVLLM_* names are handled.
     # Disables parallel execution of shared_experts via separate cuda stream
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))
@@ -2737,11 +2712,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_SKIP_MODEL_NAME_VALIDATION",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
-        "LVLLM_MOE_NUMA_ENABLED",
-        "LVLLM_ENABLE_MOE_LAYERWISE_LOAD",
-        "LVLLM_GPU_RESIDENT_MOE_LAYERS",
-        "LVLLM_GPU_PREFILL_MIN_BATCH_SIZE",
-        "LVLLM_ENABLE_NUMA_INTERLEAVE",
         "NO_COLOR",
         "VLLM_SKIP_VERSION_SUFFIX",
         # Install-time switches, like VLLM_SKIP_VERSION_SUFFIX above.
@@ -2912,7 +2882,7 @@ def is_lk_moe_gpu_resident_layer(layer_name: str) -> bool:
     return _is_resident(layer_name)
 
 def enabled_layerwise_load() -> bool:
-    return environment_variables["LVLLM_ENABLE_MOE_LAYERWISE_LOAD"]() 
+    return _lk_registry().get_lk_moe_config().layerwise_load
 
       
 import torch

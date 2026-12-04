@@ -595,8 +595,8 @@ def configure_subprocess(
     if is_lk_moe_feature_enabled() and is_numa_interleave_enabled():
         numactl_args = "--interleave=all"
         logger.info(
-            "Enabling NUMA interleave override when LVLLM_MOE_NUMA_ENABLED=1 "
-            "and LVLLM_ENABLE_NUMA_INTERLEAVE=1"
+            "Enabling NUMA interleave override when LK_MOE_HYBRID_ENABLED=1 "
+            "and LK_NUMA_INTERLEAVE=1"
         )
     else:
         if not resolve_numa_bind(parallel_config, local_rank, dp_local_rank):

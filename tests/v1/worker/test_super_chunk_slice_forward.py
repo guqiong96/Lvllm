@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The runner's slice-forward helpers (CPU only).
 
-`LVLLM_SC_SLICE_FORWARD` runs the whole model once per plan slice, which is how
+`LK_SUPER_CHUNK_SLICE_FORWARD` runs the whole model once per plan slice, which is how
 the reference keeps every kernel inside its own chunk. Two helpers were called
 but never written, so the path was dead; these pin the behaviour that replaces
 the silent "one wide step" call:

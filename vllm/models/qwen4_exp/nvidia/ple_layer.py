@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GPU-resident Qwen4Exp position-learning enhancement layers."""
 
-import os
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -28,7 +27,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
 )
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
-from vllm.utils.lk_moe_env import get_forward_token_width
+from vllm.utils.lk_moe_env import get_forward_token_width, is_ple_whole_window
 from vllm.utils import vram_ledger
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -644,7 +643,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             block_rows
             and num_tokens > block_rows
             and not self.use_sequence_parallel
-            and os.environ.get("LVLLM_PLE_WHOLE_WINDOW", "1") == "1"
+            and is_ple_whole_window()
             and self._windowed_pass(hidden_states, embeddings, block_rows)
         ):
             return hidden_states
