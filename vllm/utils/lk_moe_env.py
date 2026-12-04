@@ -220,6 +220,9 @@ class LKMoEEnvs:
     LK_VERIFY_RESIDENT = EnvInt(1)
     LK_VERIFY_PUMP = EnvBool(False)
     LK_HF_MBOX = EnvInt(1)
+    # The per-step state dumps ([qsa-dump], [qsa-write], [split], [ckpt],
+    # [sc-plan], [mamba-align], [gdn-state]): off, none of them print.
+    LK_DIAG_DUMPS = EnvBool(False)
 
 
 envs = LKMoEEnvs()
@@ -694,6 +697,11 @@ def is_lk_pool_lane_join_enabled() -> bool:
 
 def is_lk_pool_step_log_enabled() -> bool:
     return bool(get_lk_moe_config().enabled and envs.LK_POOL_STEP_LOG.get())
+
+
+def lk_diag_dump_budget(budget: int) -> int:
+    """Print budget for one per-step state dump: all of it, or none."""
+    return budget if envs.LK_DIAG_DUMPS.get() else 0
 
 
 def lk_route_probe_enabled() -> bool:

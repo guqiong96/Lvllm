@@ -40,6 +40,7 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
 
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
@@ -48,7 +49,7 @@ FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
 logger = init_logger(__name__)
 
 
-_GDN_STATE_DUMP_LEFT = 60
+_GDN_STATE_DUMP_LEFT = lk_diag_dump_budget(60)
 
 
 def _gdn_state_dump(

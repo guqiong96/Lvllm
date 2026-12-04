@@ -56,6 +56,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
 
 logger = init_logger(__name__)
 
@@ -173,7 +174,7 @@ def circular_qsa_slot_mapping(
     return slots
 
 
-_COMP_DUMP_LEFT = 12
+_COMP_DUMP_LEFT = lk_diag_dump_budget(12)
 
 
 def _comp_dump(tag, n, block_table, logical_positions, slot_mapping, ratio):
@@ -429,7 +430,7 @@ def _build_qsa_metadata_kernel(
             tl.extra.cuda.gdc_launch_dependents()
 
 
-_QSA_WRITE_DUMP_LEFT = 40
+_QSA_WRITE_DUMP_LEFT = lk_diag_dump_budget(40)
 
 
 def _qsa_write_dump(

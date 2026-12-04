@@ -39,9 +39,10 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 from vllm.v1.worker.utils import AttentionGroup
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
 
 
-_MAMBA_ALIGN_DUMP_LEFT = 60
+_MAMBA_ALIGN_DUMP_LEFT = lk_diag_dump_budget(60)
 
 
 def _mamba_align_dump(

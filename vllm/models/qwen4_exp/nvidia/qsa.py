@@ -87,6 +87,7 @@ from .ops.qsa_flashinfer import (
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .qsa_indexer import QSAIndexer
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
 
 
 @dataclass
@@ -686,7 +687,7 @@ class Qwen4ExpQSAImpl(
 
 
 # One-shot compare dump: the exact tensors the sparse attention consumes.
-_DUMP_LEFT = 60
+_DUMP_LEFT = lk_diag_dump_budget(60)
 
 
 def _attn_dump(tag, md, parent_md, topk, token_to_req, token_offset):

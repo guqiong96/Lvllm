@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
 
 
 def compute_mamba_prefill_checkpoints(
@@ -79,8 +80,8 @@ def _gather_checkpoint_state_indices(
     )
 
 
-_CKPT_DUMP_LEFT = 40
-_CKPT_WHY_LEFT = 10
+_CKPT_DUMP_LEFT = lk_diag_dump_budget(40)
+_CKPT_WHY_LEFT = lk_diag_dump_budget(10)
 
 
 def _ckpt_why(tag, m, cache_config, ckpt_align=None, extra=None):

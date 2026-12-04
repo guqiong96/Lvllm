@@ -39,12 +39,12 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
-from vllm.utils.lk_moe_env import get_super_chunk_size
+from vllm.utils.lk_moe_env import get_super_chunk_size, lk_diag_dump_budget
 
 # One-shot admission log: how much of a prompt the cache actually reused.
-_HIT_LOG_LEFT = [20]
+_HIT_LOG_LEFT = [lk_diag_dump_budget(20)]
 # One-shot log of the Mamba block-aligned prefill split decisions.
-_SPLIT_LOG_LEFT = [60]
+_SPLIT_LOG_LEFT = [lk_diag_dump_budget(60)]
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,

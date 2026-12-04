@@ -40,10 +40,11 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
     get_block_table_width,
 )
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
 
 logger = init_logger(__name__)
 
-_SC_PLAN_DUMP_LEFT = 60
+_SC_PLAN_DUMP_LEFT = lk_diag_dump_budget(60)
 
 
 def _sc_plan_dump(tag, num_tokens, bounds, mamba_bounds, spec, view):
