@@ -99,6 +99,7 @@ class DefaultModelLoader(BaseModelLoader):
         # ``load_deferred_weights`` hook reloads them at the end of
         # process_weights_after_loading (see VLLM_ENGRAM_DEFER_HOST_FILL).
         self.weight_skip_patterns = None
+        self.ep_filter_enabled = False
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
         self._encoder_only_weights_mapper: WeightsMapper | None = None
@@ -362,6 +363,7 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
                     local_expert_ids=self.local_expert_ids,
+                    ep_filter_enabled=self.ep_filter_enabled,
                     load_engram_on_cpu=bool(
                         engram_config and engram_config.cpu_offload
                     ),
@@ -509,6 +511,10 @@ class DefaultModelLoader(BaseModelLoader):
         pcp_rank = get_pcp_group().rank_in_group if pcp_size > 1 else 0
         ep_size = dp_size * pcp_size * tp_size
         ep_rank = dp_rank * pcp_size * tp_size + pcp_rank * tp_size + tp_rank
+
+        # From the config alone, so that every rank agrees on it: the layout
+        # check below can differ across pipeline stages.
+        self.ep_filter_enabled = ep_size > 1 and not parallel_config.enable_elastic_ep
 
         if parallel_config.enable_eplb:
             # Redundant slots replicate experts from other ranks' shards, so

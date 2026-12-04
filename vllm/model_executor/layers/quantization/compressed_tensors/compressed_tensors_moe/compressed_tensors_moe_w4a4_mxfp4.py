@@ -190,6 +190,7 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
                 gemm1_beta=self.moe.swiglu_beta,
                 swiglu_limit=self.moe.swiglu_limit,
                 layer=layer,
+                moe_config=self.moe,
             )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:

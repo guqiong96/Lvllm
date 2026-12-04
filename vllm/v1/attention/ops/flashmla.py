@@ -4,11 +4,7 @@
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
-
 
 def sm8x_sparse_mla_enabled() -> bool:
     """SM80/86/88 run DeepSeek-V4 sparse MLA through the Triton fallback path

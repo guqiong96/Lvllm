@@ -21,7 +21,7 @@ import psutil
 from vllm import envs
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ParallelConfig, VllmConfig
 
 logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
@@ -554,6 +554,32 @@ def _resolve_numactl_args(numactl_args: str) -> str:
     return ""
 
 
+def resolve_numa_bind(
+    parallel_config: "ParallelConfig",
+    local_rank: int = 0,
+    dp_local_rank: int | None = None,
+) -> bool:
+    """Resolve automatic NUMA binding (`numa_bind=None`) and return the result.
+
+    Resolve once in the launching process; spawned children inherit the
+    result through the pickled config instead of re-checking (a bound
+    EngineCore would fail the unconstrained-affinity check). Callers that
+    decide how to start processes must call this first: `None` can still
+    become `True`.
+    """
+    if parallel_config.numa_bind is None:
+        parallel_config.numa_bind = _can_auto_bind(
+            parallel_config, local_rank, dp_local_rank
+        )
+        parallel_config._numa_bind_auto = parallel_config.numa_bind
+        if not parallel_config.numa_bind:
+            logger.info(
+                "Automatic NUMA binding unavailable on this host; starting "
+                "unbound. Enable debug logging for the skip reason."
+            )
+    return bool(parallel_config.numa_bind)
+
+
 @contextmanager
 def configure_subprocess(
     vllm_config: "VllmConfig",
@@ -565,7 +591,7 @@ def configure_subprocess(
     parallel_config = vllm_config.parallel_config
     from vllm.envs import is_lk_moe_feature_enabled, is_numa_interleave_enabled
 
-    # Check if NUMA interleave override should take precedence
+    # The interleave override wins even on a host where auto-binding is out.
     if is_lk_moe_feature_enabled() and is_numa_interleave_enabled():
         numactl_args = "--interleave=all"
         logger.info(
@@ -573,20 +599,7 @@ def configure_subprocess(
             "and LVLLM_ENABLE_NUMA_INTERLEAVE=1"
         )
     else:
-        if parallel_config.numa_bind is None:
-            # Resolve once in the launching process; spawned children inherit the
-            # result through the pickled config instead of re-checking (a bound
-            # EngineCore would fail the unconstrained-affinity check).
-            parallel_config.numa_bind = _can_auto_bind(
-                parallel_config, local_rank, dp_local_rank
-            )
-            parallel_config._numa_bind_auto = parallel_config.numa_bind
-            if not parallel_config.numa_bind:
-                logger.info(
-                    "Automatic NUMA binding unavailable on this host; starting "
-                    "unbound. Enable debug logging for the skip reason."
-                )
-        if not parallel_config.numa_bind:
+        if not resolve_numa_bind(parallel_config, local_rank, dp_local_rank):
             yield
             return
 
