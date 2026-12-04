@@ -1885,15 +1885,9 @@ class RoutedExperts(PluggableLayer):
         return result
     
     def should_use_gpu_prefill(self, hidden_states: torch.Tensor) -> bool:
-        from vllm.forward_context import (
-            ForwardContext,
-            get_forward_context,
-            is_forward_context_available,
-        )
+        from vllm.forward_context import get_forward_context
         from vllm.config import CUDAGraphMode
-        forward_context = get_forward_context()
-        if (hasattr(forward_context, 'cudagraph_runtime_mode') and 
-            forward_context.cudagraph_runtime_mode != CUDAGraphMode.NONE):
+        if get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE:
             return False
         if torch.cuda.is_current_stream_capturing():
             return False
