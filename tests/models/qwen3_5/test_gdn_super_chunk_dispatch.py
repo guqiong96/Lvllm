@@ -14,6 +14,7 @@ No CUDA here: the dispatch is a type test plus offset arithmetic, so fakes for
 the metadata and for ``_forward_method`` cover it.
 """
 
+import pytest
 import torch
 
 from vllm.forward_context import ForwardContext, override_forward_context
@@ -92,13 +93,11 @@ def test_another_layer_s_plan_does_not_slice_this_one():
 def test_plan_that_does_not_cover_the_rows_is_refused():
     layer, _ = make()
     hidden = torch.arange(10, dtype=torch.float32).unsqueeze(1)
-    with override_forward_context(context({PREFIX: [Meta(4), Meta(4)]})):
-        try:
-            layer.forward(hidden)
-        except ValueError as exc:
-            assert "plan covers" in str(exc), exc
-        else:
-            raise AssertionError("a short plan was accepted")
+    with (
+        override_forward_context(context({PREFIX: [Meta(4), Meta(4)]})),
+        pytest.raises(ValueError, match="slices cover 8 rows but the batch has 10"),
+    ):
+        layer.forward(hidden)
 
 
 class FakeLayer:
