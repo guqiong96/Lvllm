@@ -442,6 +442,13 @@ class RoutedExperts(PluggableLayer):
         )
         self.max_num_group_batch_size = self.get_max_num_group_batch_size()
         self.use_gpu_prefill = is_lk_moe_use_gpu_prefill()
+        self._gpu_prefill_driver = None
+        # Pool membership: claim the census cell before anything asks whether this
+        # layer is a member, and before fill_lk_moe_config reads lk_pool_id() back.
+        if is_lk_pool_enabled() and not self.is_gpu_resident_layer:
+            regist_lk_pool_member(
+                self.layer_name, get_model_type_from_layer_name(self.layer_name)
+            )
         # Expert-pool decode GPU half (main layers only; draft stays CPU).
         self.is_pool_layer = is_lk_pool_layer(self.layer_name)
         self.pool_decode = is_lk_pool_decode_enabled() and self.is_pool_layer
@@ -455,14 +462,6 @@ class RoutedExperts(PluggableLayer):
             if _spec is not None and int(_spec.num_speculative_tokens or 0) > 0
             else 1
         )
-        self._gpu_prefill_driver = None
-        # Pool membership: claim a census cell here, before fill_lk_moe_config
-        # reads lk_pool_id() back.  A draft joins exactly like a main layer -- one
-        # more B of cache -- which is why the count is not a main-layer loop.
-        if is_lk_pool_enabled() and not self.is_gpu_resident_layer:
-            regist_lk_pool_member(
-                self.layer_name, get_model_type_from_layer_name(self.layer_name)
-            )
          
         moe_activation = self.moe_config.activation
         self.activation_type = lk_activation_type(moe_activation, self.has_gate_proj)
