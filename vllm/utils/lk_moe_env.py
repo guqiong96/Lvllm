@@ -200,6 +200,18 @@ class LKMoEEnvs:
     # Diagnostics (sglang L2 extensions): pool decode split determinism/probe.
     LK_POOL_DET_SPLIT = EnvBool(False)
     LK_POOL_SPLIT_PROBE = EnvBool(False)
+    # The host half stages a decode row's roundings where the GPU kernels do
+    # (NGK chunks of KS iterations); OFF, a row depends on which half took it.
+    LK_POOL_ROW_CONTRACT = EnvBool(False)
+    # The compensated fold without the staging: not a valid configuration, so
+    # unset (the default) means "follow LK_POOL_ROW_CONTRACT".
+    LK_POOL_EXPLICIT_SUM = EnvStr(None)
+    # Publish a claim from the step AFTER it was issued, so the split follows
+    # the routing history rather than DMA completion timing.
+    LK_POOL_PUBLISH_AGE = EnvBool(False)
+    # Per-decode-step "how many rows did each half take" line; costs a
+    # pool_stats() read per step, so it is not what LK_POOL_LOG means.
+    LK_POOL_STEP_LOG = EnvBool(False)
 
     # Draft verify / mailbox / misc.
     LK_VERIFY_RESIDENT = EnvInt(1)
@@ -655,6 +667,26 @@ def is_lk_pool_det_split_enabled() -> bool:
 
 def lk_pool_split_probe_enabled() -> bool:
     return bool(get_lk_moe_config().enabled and envs.LK_POOL_SPLIT_PROBE.get())
+
+
+def is_lk_pool_row_contract_enabled() -> bool:
+    return bool(get_lk_moe_config().enabled and envs.LK_POOL_ROW_CONTRACT.get())
+
+
+def is_lk_pool_explicit_sum_enabled() -> bool:
+    """The compensated fold on its own; unset follows the row contract."""
+    raw = envs.LK_POOL_EXPLICIT_SUM.get()
+    if raw is None:
+        return is_lk_pool_row_contract_enabled()
+    return raw != "0"
+
+
+def is_lk_pool_publish_age_enabled() -> bool:
+    return bool(get_lk_moe_config().enabled and envs.LK_POOL_PUBLISH_AGE.get())
+
+
+def is_lk_pool_step_log_enabled() -> bool:
+    return bool(get_lk_moe_config().enabled and envs.LK_POOL_STEP_LOG.get())
 
 
 def lk_route_probe_enabled() -> bool:

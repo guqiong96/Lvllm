@@ -54,7 +54,11 @@ from vllm.utils.lk_moe_env import (
     is_lk_pool_decode_enabled,
     is_lk_pool_det_split_enabled,
     is_lk_pool_enabled,
+    is_lk_pool_explicit_sum_enabled,
     is_lk_pool_layer,
+    is_lk_pool_publish_age_enabled,
+    is_lk_pool_row_contract_enabled,
+    is_lk_pool_step_log_enabled,
     is_lk_prefill_debug,
     lk_pool_id,
     lk_pool_split_probe_enabled,
@@ -151,6 +155,15 @@ def lk_activation_type(activation, has_gate_proj: bool) -> int:
     return 0  # silu
 
 
+def lk_row_contract(ngk: int, ks: int) -> tuple[int, int]:
+    """What to publish so the host half stages a row in these same chunks.
+
+    Off, the pair is (0, 0) and the host keeps its own order: what a run that
+    did not ask for the contract used before it existed.
+    """
+    return (ngk, ks) if _LK_POOL_ROW_CONTRACT else (0, 0)
+
+
 # Pool-decode determinism: publish the claimed batch and make the GPU half
 # stream-wait on that batch's copy fence before reading slots (same contract as
 # the sglang integration).
@@ -160,12 +173,31 @@ _LK_POOL_DET_SPLIT = bool(
 _LK_POOL_SPLIT_PROBE = bool(
     is_lk_moe_feature_enabled() and lk_pool_split_probe_enabled()
 )
+_LK_POOL_ROW_CONTRACT = bool(
+    is_lk_moe_feature_enabled() and is_lk_pool_row_contract_enabled()
+)
+_LK_POOL_EXPLICIT_SUM = bool(
+    is_lk_moe_feature_enabled() and is_lk_pool_explicit_sum_enabled()
+)
+_LK_POOL_STEP_LOG = bool(
+    is_lk_moe_feature_enabled() and is_lk_pool_step_log_enabled()
+)
 _LK_POOL_PROBE_N = 0
+_LK_POOL_STEP_SEQ = 0
+_LK_POOL_ROWS_PREV = (0, 0)
 if is_lk_moe_feature_enabled():
     try:
         lk_moe.pool_set_det_split(_LK_POOL_DET_SPLIT)
     except Exception:
         pass
+if is_lk_moe_feature_enabled() and is_lk_pool_publish_age_enabled():
+    # A build that did not take the flag would leave python waiting on fences
+    # nothing claims, so the read-back decides whether this run may continue.
+    lk_moe.pool_set_publish_age(True)
+    if not lk_moe.pool_publish_age():
+        raise RuntimeError(
+            "LK_POOL_PUBLISH_AGE was requested and the installed lk_moe did "
+            "not take it")
 
 
 def _uses_global_input_scale(
@@ -2355,6 +2387,8 @@ class RoutedExperts(PluggableLayer):
                    if total_iters % cand == 0
                    and k * NB_GATEUP * cand <= 2048)
         KS = total_iters // NGK
+        # The host half stages a row in these chunks only if it is told them.
+        lk_moe.set_row_contract(*lk_row_contract(NGK, KS))
         # Sized ONCE from the concurrency limit: every decode batch is covered
         # by construction, no runtime growth path.
         cap = max(1, self.max_running_requests)
@@ -2406,6 +2440,9 @@ class RoutedExperts(PluggableLayer):
                             real_tokens=None, rows_per_token=1):
         global _LK_POOL_PROBE_N
         geo = self._pool_layer_info
+        # The pair is process-global and a draft layer's is not the main
+        # layers': publish it from the dict these launches then read.
+        lk_moe.set_row_contract(*lk_row_contract(geo["NGK"], geo["KS"]))
         if (_LK_POOL_SPLIT_PROBE
                 and not torch.cuda.is_current_stream_capturing()
                 and topk_ids.numel() <= 32):
@@ -2509,14 +2546,16 @@ class RoutedExperts(PluggableLayer):
                     FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
                     HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
                     ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
-                    KS=geo["KS"], NGK=geo["NGK"], LAYOUT="native", RB_UP=0, SCALE_GROUP_N=SGN)
+                    KS=geo["KS"], NGK=geo["NGK"], LAYOUT="native", RB_UP=0,
+                    EXPLICIT_SUM=_LK_POOL_EXPLICIT_SUM, SCALE_GROUP_N=SGN)
                 reduce_gate[(triton.cdiv(n_slots * 2 * I, 1024),)](
                     hpart, hbuf, n_slots * 2 * I, NGK=geo["NGK"], BLOCK=1024,
                     # The activation belongs here: moe_down folds the whole hbuf
                     # row per program, so there it repeats I elements NB_DOWN times.
                     PRE_ACT=True, NCOL=I, HAS_GATE=geo["has_gate"],
                     ACTIVATION=geo["activation"], ALPHA=geo["swiglu_alpha"],
-                    LIMIT=geo["swiglu_limit"])
+                    LIMIT=geo["swiglu_limit"],
+                    EXPLICIT_SUM=_LK_POOL_EXPLICIT_SUM)
                 moe_down[(n_slots, geo["NB_DOWN"])](
                     gathered_ids, slot_tab, gathered_weights,
                     geo["weight_addr"][2], geo["scale_addr"][2], geo["down_gds"],
@@ -2529,11 +2568,25 @@ class RoutedExperts(PluggableLayer):
                     FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
                     HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
                     ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
-                    PRE_ACT=True, LAYOUT="native", SCALE_GROUP_N=SGN)
+                    PRE_ACT=True, LAYOUT="native", EXPLICIT_SUM=_LK_POOL_EXPLICIT_SUM,
+                    SCALE_GROUP_N=SGN)
             reduce_down[(triton.cdiv(H, 1024),)](
                 gout_part, gout[:real_tokens], slot_tab, HIDDEN=H,
                 SLOTS_PER_TOKEN=k, BATCH=real_tokens, BLOCK=1024,
-                RESIDENT_ONLY=1)
+                RESIDENT_ONLY=1, EXPLICIT_SUM=_LK_POOL_EXPLICIT_SUM)
+            if _LK_POOL_STEP_LOG:
+                global _LK_POOL_STEP_SEQ, _LK_POOL_ROWS_PREV
+                stats = lk_moe.pool_stats()
+                rows = (stats["rows_cpu"], stats["rows_gpu"])
+                if rows != _LK_POOL_ROWS_PREV:
+                    _LK_POOL_STEP_SEQ += 1
+                    logger.warning(
+                        "[step] seq=%d layer=%s cpu_rows=%d gpu_rows=%d "
+                        "resident=%d lag=%d stale=%d", _LK_POOL_STEP_SEQ,
+                        geo["layer"], rows[0] - _LK_POOL_ROWS_PREV[0],
+                        rows[1] - _LK_POOL_ROWS_PREV[1], stats["resident"],
+                        stats["publish_lag"], stats["stale_slot"])
+                    _LK_POOL_ROWS_PREV = rows
         # fence for worker copies: record the pool stream's progress so no
         # inbound H2D lands before these gemvs finish reading their slots.
         self.lk_moe.pool_record_aux(RoutedExperts.pool_stream.cuda_stream)

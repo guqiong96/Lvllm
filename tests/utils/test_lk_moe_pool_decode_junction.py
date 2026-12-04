@@ -16,6 +16,7 @@ nothing because it cannot read would otherwise look like a pass.
 import ast
 import inspect
 import pathlib
+import re
 
 import vllm.model_executor.layers.fused_moe.routed_experts as routed_experts
 from lk_moe._hybrid_gemv_16b import moe_down_16, moe_gateup_16
@@ -79,10 +80,10 @@ def _problems(source_text):
 def test_the_reader_finds_the_launch_sites_and_the_broken_copy():
     sites = _sites(SOURCE.read_text())
     assert len(sites) >= 7, f"the reader found {sites}, not the pool-decode launch"
-    broken = SOURCE.read_text().replace(
-        "KS=geo[\"KS\"], NGK=geo[\"NGK\"], LAYOUT=\"native\", RB_UP=0, "
-        "SCALE_GROUP_N=SGN)",
-        "KS=geo[\"KS\"], NGK=geo[\"NGK\"], LAYOUT=\"native\", NOT_A_PARAM=0)")
+    broken = re.sub(r"\bSCALE_GROUP_N\b", "NOT_A_PARAM", SOURCE.read_text(),
+                    count=1)
+    if broken == SOURCE.read_text():
+        raise AssertionError("the planted copy was not planted: the launch moved")
     problems = _problems(broken)
     assert any("NOT_A_PARAM" in p for p in problems), problems
 
