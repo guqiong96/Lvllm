@@ -137,6 +137,8 @@ def test_the_gpu_prefill_tier_is_the_master_and_the_batch_gate(
 def test_the_cache_size_never_gates_the_prefill_tier(monkeypatch, clean_registry):
     arm(monkeypatch, **{MASTER: "1", MIN_TOKENS: "1024", SUB_M: "32768", SLOTS: "0"})
     assert not lk_moe_env.is_lk_pool_enabled(), "no rows is not a cache"
+    assert not lk_moe_env.is_lk_pool_decode_enabled(), (
+        "with no rows the GPU decode half must follow the cache, not itself")
     assert lk_moe_env.is_lk_gpu_prefill_enabled(), (
         "the cache's row count decided whether the prefill tier runs")
     assert lk_moe_env.get_forward_token_width(1024) == 32768
