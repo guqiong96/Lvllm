@@ -263,6 +263,24 @@ def budget(
     )
 
 
+_declared: list[tuple[str, int, int]] = []
+
+
+def declare(name: str, tensor: object) -> None:
+    """Register a load-time reservation under a name (no reference kept).
+
+    Reflection can only name what gc still reaches; a buffer whose owner is a
+    plain attribute of an object the walk never visits reads as ``unowned`` and
+    costs a boot to explain.  What a component reserves on purpose it declares
+    here, so the ownership table says who booked it, and anything still
+    ``unowned`` at that point is memory nobody intended to hold.
+    """
+    nbytes = tensor.numel() * tensor.element_size()  # type: ignore[attr-defined]
+    _declared.append(
+        (name, nbytes, tensor.data_ptr())  # type: ignore[attr-defined]
+    )
+
+
 def owners(runner: object, *, min_mib: int = 64, top: int = 14) -> None:
     """Name the biggest live tensors and who holds them (one-shot).
 
@@ -327,6 +345,10 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
                     walk(value, name, depth + 1)
 
     walk(runner, "runner", 0)
+    # A declared reservation is named by its owner, not by whatever the walk
+    # happens to reach, so the table can tell "booked" from "found".
+    for name, _, ptr in _declared:
+        held[ptr] = f"declared:{name}"
     model = getattr(runner, "model", None)
     if model is not None:
         for method in ("named_parameters", "named_buffers"):
@@ -395,6 +417,18 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
     print(
         f"[vram] owners: live cuda tensors >= {min_mib} MiB, grouped by "
         f"(shape, dtype, holder), top {top} of {len(buckets)} groups",
+        flush=True,
+    )
+    for name, nbytes, ptr in _declared:
+        if ptr not in seen:
+            print(
+                f"[vram] declared {name}: {_gib(nbytes)} is not live -- freed "
+                f"after init, or never allocated on this device",
+                flush=True,
+            )
+    print(
+        f"[vram] declared reservations: {len(_declared)} = "
+        f"{_gib(sum(b for _, b, _ in _declared))}",
         flush=True,
     )
     total = 0

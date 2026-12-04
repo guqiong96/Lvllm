@@ -49,6 +49,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.lk_gather_home import GatherHome, unhomed_gathers
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import GatedResidual, HyperConnectionConfig
@@ -219,10 +220,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             # embedding, fc_hidden (shared across HC branches) projects the
             # backbone hidden; the embedding is added as a residual to every
             # branch (see mtp_residual_linear_shared.md).
+            # Both projections gather on the token axis, so their output is
+            # as wide as the forward: the homes below own those bytes.
             self.fc_embedding = ColumnParallelLinear(
                 self.hidden_size,
                 self.hidden_size,
-                gather_output=True,
                 bias=False,
                 return_bias=False,
                 quant_config=draft_vllm_config.quant_config,
@@ -231,7 +233,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             self.fc_hidden = ColumnParallelLinear(
                 self.hidden_size,
                 self.hidden_size,
-                gather_output=True,
                 bias=False,
                 return_bias=False,
                 quant_config=draft_vllm_config.quant_config,
@@ -251,6 +252,30 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             Qwen4ExpSparseMoeBlock,
             enable_eplb=vllm_config.parallel_config.enable_eplb,
         )
+        # Their gathered output is a token-axis tensor as wide as the forward, so
+        # it goes into a stream buffer rather than into a fresh allocation.
+        self._fc_embedding_home = GatherHome(
+            maybe_prefix(prefix, "fc_embedding"),
+            (self.hidden_size,),
+            self.fc_embedding.output_size_per_partition,
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.dtype,
+            torch.cuda.current_device(),
+        )
+        self._fc_hidden_home = GatherHome(
+            maybe_prefix(prefix, "fc_hidden"),
+            (self.hc_count, self.hidden_size),
+            self.fc_hidden.output_size_per_partition,
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.dtype,
+            torch.cuda.current_device(),
+        )
+        unhomed = unhomed_gathers(self)
+        if unhomed:
+            raise RuntimeError(
+                f"{type(self).__name__} gathers a token-axis output into a "
+                f"per-forward allocation: {unhomed}. Give each one a GatherHome."
+            )
 
         self.pre_fc_norm_embedding = GemmaRMSNorm(
             self.hidden_size, eps=config.rms_norm_eps
@@ -321,22 +346,29 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # Both pre-FC norms in one launch; the hidden norm is independent of
         # fc_embedding, so it can be hoisted above it.
         num_tokens = hidden_states.shape[0]
+        stream = hidden_states.view(num_tokens, hc_count, hidden_size)
         inputs_embeds, hidden_states = fused_pre_fc_norms_split(
             inputs_embeds,
-            hidden_states.view(num_tokens, hc_count * hidden_size),
+            stream.flatten(1),
             self.pre_fc_norm_embedding.weight,
             self.pre_fc_norm_hidden.weight,
             self.pre_fc_norm_embedding.variance_epsilon,
         )
-        # Embedding branch: pre-norm -> fc_embedding -> [T, H].
-        inputs_embeds = self.fc_embedding(inputs_embeds)
+        # Embedding branch: pre-norm -> fc_embedding -> [T, H]. The normed
+        # embedding is dead once the GEMM read it, so it is also the destination.
+        inputs_embeds = self._fc_embedding_home.gather(
+            inputs_embeds, self.fc_embedding(inputs_embeds)
+        )
 
         # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
         # the main model truly emits the pre-final-mixer multi stream
         # on the first step; subsequent steps reuse the prior draft
-        # step's multi stream).
-        hidden_states = hidden_states.view(num_tokens, hc_count, hidden_size)
-        hidden_states = self.fc_hidden(hidden_states)
+        # step's multi stream). The norm read `stream`, so the gathered stream
+        # goes back into it: no token-axis byte is allocated here.
+        hidden_states = self._fc_hidden_home.gather(
+            stream,
+            self.fc_hidden(hidden_states.view(num_tokens, hc_count, hidden_size)),
+        )
         hidden_states = hidden_states.flatten(-2)
         prev_block_output = inputs_embeds
 
