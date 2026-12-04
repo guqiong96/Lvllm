@@ -40,6 +40,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
 )
 from vllm.platforms import current_platform
+from vllm.utils.lk_moe_env import is_sync_stages
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWABackend
@@ -94,7 +95,7 @@ class DeepseekSparseSWAFlashMLABackend(DeepseekSparseSWABackend):
 
 
 
-_SYNC_STAGES = os.environ.get("LK_SYNC_STAGES", "0") == "1"
+_SYNC_STAGES = is_sync_stages()
 _SYNC_SEEN: set[str] = set()
 
 

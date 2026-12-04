@@ -2822,7 +2822,7 @@ class RoutedExperts(PluggableLayer):
                 hidden_states.is_contiguous(),
                 getattr(drv, "topk", "?"),
             )
-        if os.environ.get("LK_SYNC_STAGES", "0") == "1":
+        if is_sync_stages():
             # Stage marker: everything queued before the MoE prefill must have
             # finished. The last "[sync-stage] ok" line names the stage the
             # asynchronous fault is *after* (see flashmla._sync_stage).

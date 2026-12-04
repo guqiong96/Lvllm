@@ -231,6 +231,11 @@ class LKMoEEnvs:
     # Run a PLE window as one conv over the whole window instead of one block per
     # row.  On: the dense path's own shape; off: the blocked loop, for A/B.
     LK_PLE_WHOLE_WINDOW = EnvBool(True)
+    # Sync between every stage of a forward and name the stage an asynchronous
+    # fault lands after: the only way to place a fault the stream hides.
+    LK_SYNC_STAGES = EnvBool(False)
+    # Attribute every boot-time GiB to the holder that took it (vram_ledger).
+    LK_VRAM_LEDGER = EnvBool(False)
 
 
 envs = LKMoEEnvs()
@@ -599,6 +604,14 @@ def is_super_chunk_slice_forward() -> bool:
 
 def is_ple_whole_window() -> bool:
     return bool(envs.LK_PLE_WHOLE_WINDOW.get())
+
+
+def is_sync_stages() -> bool:
+    return bool(envs.LK_SYNC_STAGES.get())
+
+
+def is_vram_ledger_enabled() -> bool:
+    return bool(envs.LK_VRAM_LEDGER.get())
 
 
 def get_pool_slots() -> int:

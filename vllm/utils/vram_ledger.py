@@ -32,7 +32,9 @@ _seen: set[str] = set()
 
 
 def enabled() -> bool:
-    return os.environ.get("LK_VRAM_LEDGER", "0") == "1"
+    from vllm.utils.lk_moe_env import is_vram_ledger_enabled
+
+    return is_vram_ledger_enabled()
 
 
 def _once(key: str) -> bool:
