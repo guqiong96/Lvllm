@@ -77,6 +77,10 @@ _GPU_PREFILL_CHECK = is_gpu_prefill_check()
 # Boundary-check lines, keyed by (layer, shapes) so a long run says it once.
 _GPU_PREFILL_CHECK_LOGGED: set[tuple] = set()
 
+# Feeds cfg.group_max_len, which is the CPU group loop's chunk width
+# (lk_moe moe_v2_impl.hpp: fwd_len = min(group_max_len, remaining)).
+GROUP_CHUNK_MARGIN_ROWS = 128
+
 
 def gpu_prefill_arg_problems(hidden_states, topk_weights, topk_ids, topk):
     """Check what the GPU-prefill tier is handed, before handing it over.
@@ -1866,9 +1870,9 @@ class RoutedExperts(PluggableLayer):
     def get_max_num_group_batch_size(self) -> int: 
         
         if is_lk_moe_use_gpu_prefill():
-            group_batch_size = min(self.max_num_batched_tokens, get_gpu_prefill_min_batch_size()) + 128
+            group_batch_size = min(self.max_num_batched_tokens, get_gpu_prefill_min_batch_size()) + GROUP_CHUNK_MARGIN_ROWS
         else:
-            group_batch_size = min(4096, self.max_num_batched_tokens) + 128
+            group_batch_size = min(4096, self.max_num_batched_tokens) + GROUP_CHUNK_MARGIN_ROWS
          
         return group_batch_size
     
