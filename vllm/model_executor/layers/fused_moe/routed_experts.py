@@ -131,6 +131,25 @@ else:
     logger.error("Failed to import lk_moe module or LVLLM_MOE_NUMA_ENABLED is not set to 1, lk::MOE implementation will not be available")
 
 
+def lk_activation_type(activation, has_gate_proj: bool) -> int:
+    """lk_moe's activation id for one MoE layer (the list in moe_v2_base.h).
+
+    Anything unnamed answers silu, so a new MoEActivation is a wrong number
+    here until it is added.
+    """
+    from vllm.model_executor.layers.fused_moe.config import MoEActivation
+
+    if activation in (MoEActivation.SWIGLUOAI, MoEActivation.SWIGLUOAI_UNINTERLEAVE):
+        return 1  # swigluoai
+    if activation is MoEActivation.SITU:
+        return 3  # softcap on the gate, soft clip on the up half
+    if activation in (MoEActivation.GELU, MoEActivation.GELU_TANH) and has_gate_proj:
+        return 4  # GeGLU; reads neither alpha nor limit
+    if not has_gate_proj:
+        return 2  # relu2
+    return 0  # silu
+
+
 # Pool-decode determinism: publish the claimed batch and make the GPU half
 # stream-wait on that batch's copy fence before reading slots (same contract as
 # the sglang integration).
@@ -347,11 +366,7 @@ class RoutedExperts(PluggableLayer):
         from vllm.model_executor.layers.fused_moe.config import MoEActivation
         
         moe_activation = self.moe_config.activation
-        self.activation_type = 0  # silu
-        if moe_activation in (MoEActivation.SWIGLUOAI, MoEActivation.SWIGLUOAI_UNINTERLEAVE):
-            self.activation_type = 1  # swigluoai
-        elif not self.has_gate_proj:
-            self.activation_type = 2  # relu2
+        self.activation_type = lk_activation_type(moe_activation, self.has_gate_proj)
 
         self.quant_method = self._get_quant_method(
             self.layer_name,
@@ -1893,6 +1908,30 @@ class RoutedExperts(PluggableLayer):
         return groupN, groupK
                    
      
+    def _fill_lk_activation(self, cfg) -> None:
+        """The activation this layer was trained with, in the form lk_moe reads.
+
+        Situ names its two softcaps on the moe config, not on the swiglu scalars.
+        """
+        cfg.activation_type = self.activation_type
+        if self.activation_type == 3:
+            beta = self.moe_config.activation_situ_beta
+            linear_beta = self.moe_config.activation_situ_linear_beta
+            if beta is None or linear_beta is None:
+                raise ValueError(
+                    f"{self.layer_name}: situ experts need the checkpoint's "
+                    f"activation_situ_beta and activation_situ_linear_beta, got "
+                    f"{beta!r} and {linear_beta!r}")
+            cfg.swiglu_alpha = beta
+            cfg.swiglu_limit = linear_beta
+            return
+        if self.activation_type == 4:
+            return  # gelu_tanh reads no scalar
+        if self.swiglu_alpha is not None:
+            cfg.swiglu_alpha = self.swiglu_alpha
+        if self.swiglu_limit is not None:
+            cfg.swiglu_limit = self.swiglu_limit
+
     def _process_wna16(self, strategy: str): 
         from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import WNA16MoEBackend
         is_transposed = False if (hasattr(self.quant_method, "wna16_backend") and self.quant_method.wna16_backend  == WNA16MoEBackend.FLASHINFER_TRTLLM) else True
@@ -1943,11 +1982,8 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.group_max_len = self.max_num_group_batch_size
         self.lk_moe_config.groupN = groupN
         self.lk_moe_config.groupK = groupK
-        self.lk_moe_config.activation_type = self.activation_type
-        if self.swiglu_alpha is not None:
-            self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
+        self._fill_lk_activation(self.lk_moe_config)
         if self.swiglu_limit is not None:
-            self.lk_moe_config.swiglu_limit = self.swiglu_limit
             self._lk_weight_format = "bf16"
         fill_lk_moe_config(
             self.lk_moe_config,
@@ -2031,11 +2067,7 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.group_max_len = self.max_num_group_batch_size
         self.lk_moe_config.groupN = groupN
         self.lk_moe_config.groupK = groupK
-        self.lk_moe_config.activation_type = self.activation_type
-        if self.swiglu_alpha is not None:
-            self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
-        if self.swiglu_limit is not None:
-            self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._fill_lk_activation(self.lk_moe_config)
         self._lk_weight_format = "fp8"
         fill_lk_moe_config(
             self.lk_moe_config,
@@ -2088,11 +2120,7 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.stride = 32
         self.lk_moe_config.group_min_len = 10
         self.lk_moe_config.group_max_len = self.max_num_group_batch_size
-        self.lk_moe_config.activation_type = self.activation_type
-        if self.swiglu_alpha is not None:
-            self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
-        if self.swiglu_limit is not None:
-            self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._fill_lk_activation(self.lk_moe_config)
         self._lk_weight_format = "bf16"
         fill_lk_moe_config(
             self.lk_moe_config,
@@ -2167,11 +2195,7 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.group_max_len = self.max_num_group_batch_size
         self.lk_moe_config.groupN = groupN
         self.lk_moe_config.groupK = groupK
-        self.lk_moe_config.activation_type = self.activation_type
-        if self.swiglu_alpha is not None:
-            self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
-        if self.swiglu_limit is not None:
-            self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._fill_lk_activation(self.lk_moe_config)
         self._lk_weight_format = "nvfp4"
         fill_lk_moe_config(
             self.lk_moe_config,
@@ -2243,11 +2267,7 @@ class RoutedExperts(PluggableLayer):
         self.lk_moe_config.group_max_len = self.max_num_group_batch_size
         self.lk_moe_config.groupN = groupN
         self.lk_moe_config.groupK = groupK
-        self.lk_moe_config.activation_type = self.activation_type
-        if self.swiglu_alpha is not None:
-            self.lk_moe_config.swiglu_alpha = self.swiglu_alpha 
-        if self.swiglu_limit is not None:
-            self.lk_moe_config.swiglu_limit = self.swiglu_limit
+        self._fill_lk_activation(self.lk_moe_config)
         self._lk_weight_format = "mxfp4"
         fill_lk_moe_config(
             self.lk_moe_config,
