@@ -26,6 +26,14 @@ def ledger_on(monkeypatch):
     vram_ledger._seen.clear()
 
 
+@pytest.fixture
+def nothing_declared():
+    saved = list(vram_ledger._declared)
+    vram_ledger._declared.clear()
+    yield vram_ledger._declared
+    vram_ledger._declared[:] = saved
+
+
 class _DraftProposer:
     """Class name matters: owners() only descends into spec-shaped holders."""
 
@@ -260,3 +268,42 @@ def test_ownership_follows_modules_and_attributes_and_reports_the_gap(ledger_on)
     assert unowned_with_hider >= unowned, "unowned must grow when a live tensor is unreachable"
     assert unowned_with_hider > 0.01, unowned_with_hider  # 24 MiB shows up
     del hider, buf, hidden, net, spec
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_declared_reservation_is_booked_not_found(ledger_on, nothing_declared):
+    # declare() exists so the table can tell "booked" from "found": a buffer
+    # the gc walk cannot reach would otherwise read as unowned.
+    booked = torch.zeros(12 * MIB // 4, dtype=torch.float32, device="cuda")
+    stray = torch.zeros(12 * MIB // 4, dtype=torch.float32, device="cuda")
+    vram_ledger.declare("gate staging", booked)
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        vram_ledger.owners(object(), min_mib=8)
+    text = out.getvalue()
+
+    assert "declared:gate staging" in text, text
+    assert "declared reservations: 1" in text, text
+    # Control: the name came from declare(), not from reaching every tensor.
+    assert "unowned" in text, text
+    assert text.count("declared:") == 1, text
+    del booked, stray
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_reservation_freed_before_the_walk_is_named_not_missing(
+    ledger_on, nothing_declared
+):
+    booked = torch.zeros(12 * MIB // 4, dtype=torch.float32, device="cuda")
+    vram_ledger.declare("gate staging", booked)
+    ptr = booked.data_ptr()
+    del booked
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        vram_ledger.owners(object(), min_mib=8)
+    text = out.getvalue()
+
+    assert "declared gate staging" in text and "not live" in text, text
+    assert "declared reservations: 1" in text, text
