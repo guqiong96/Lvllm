@@ -579,6 +579,12 @@ def get_super_chunk_size() -> int:
     return get_lk_moe_config().super_chunk_size
 
 
+def get_forward_token_width(inner_tokens: int | None) -> int:
+    # The token width of ONE forward: every reader asks here, so none of them can
+    # size a token-axis buffer by a width the scheduler never admits.
+    return max(inner_tokens or 0, get_super_chunk_size())
+
+
 def get_pool_slots() -> int:
     return envs.LK_POOL_SLOTS.get()
 

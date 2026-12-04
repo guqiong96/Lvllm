@@ -407,10 +407,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # so token-axis buffers span max(inner, SUB_M). Non-MoE components
         # loop their temporaries at inner (max_num_batched_tokens) inside the
         # step; lk_moe consumes the full SUB_M batch.
-        from vllm.utils.lk_moe_env import get_super_chunk_size
+        from vllm.utils.lk_moe_env import get_forward_token_width
 
-        self.max_num_tokens = max(
-            self.scheduler_config.max_num_batched_tokens, get_super_chunk_size()
+        self.max_num_tokens = get_forward_token_width(
+            self.scheduler_config.max_num_batched_tokens
         )
         self.super_chunk_inner = self.scheduler_config.max_num_batched_tokens
         # Cut alignment for the super-chunk plan: a backend that compresses N

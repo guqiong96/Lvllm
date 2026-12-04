@@ -187,10 +187,10 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.scheduler_config = vllm_config.scheduler_config
         self.max_num_reqs = self.scheduler_config.max_num_seqs
-        from vllm.utils.lk_moe_env import get_super_chunk_size
+        from vllm.utils.lk_moe_env import get_forward_token_width
 
-        self.max_num_tokens = max(
-            self.scheduler_config.max_num_batched_tokens, get_super_chunk_size()
+        self.max_num_tokens = get_forward_token_width(
+            self.scheduler_config.max_num_batched_tokens
         )
         self.draft_max_seq_len = self.max_model_len
         # Draft steps in CUDA graphs read the length limit from here rather

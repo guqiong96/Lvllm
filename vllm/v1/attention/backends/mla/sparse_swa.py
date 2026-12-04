@@ -533,11 +533,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         for ratio in compress_ratios:
             self._layer_types.add(_layer_type_for(int(ratio)))
 
-        from vllm.utils.lk_moe_env import get_super_chunk_size
+        from vllm.utils.lk_moe_env import get_forward_token_width
 
-        max_tokens = max(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
-            get_super_chunk_size(),
+        max_tokens = get_forward_token_width(
+            self.vllm_config.scheduler_config.max_num_batched_tokens
         )
         self.token_to_req_indices = torch.zeros(
             max_tokens,

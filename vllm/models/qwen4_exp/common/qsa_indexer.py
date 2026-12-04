@@ -30,7 +30,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
-from vllm.utils.lk_moe_env import get_super_chunk_size
+from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -785,9 +785,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         # Token-axis buffers cover the largest step a super-chunk forward
         # can schedule (LK_GPU_PREFILL_SUB_M), not just
         # max_num_batched_tokens; the QSA layer slices these per sub-chunk.
-        max_tokens = max(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            get_super_chunk_size(),
+        max_tokens = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
         )
         self.token_to_req_buffer = torch.empty(
             max_tokens, dtype=torch.int32, device=device

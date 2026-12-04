@@ -44,10 +44,10 @@ from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.envs import is_lk_moe_feature_enabled, is_lk_moe_cpu_layer, is_lk_moe_gpu_resident_layer, is_lk_moe_gpu_prefill_layer, get_gpu_prefill_min_batch_size, is_lk_moe_use_gpu_prefill, is_in_profile_run
 from vllm.utils.lk_moe_env import (
     fill_lk_moe_config,
+    get_forward_token_width,
     get_model_type_from_layer_name,
     get_gpu_prefill_engine,
     get_lk_moe_config,
-    get_super_chunk_size,
     get_verify_resident,
     is_gpu_prefill_check,
     is_lk_moe_gpu_resident_layer,
@@ -436,9 +436,8 @@ class RoutedExperts(PluggableLayer):
         # CAP path overruns the booked rows somewhere past ~24K tokens, so
         # 64K+ prefill is still blocked on the lk_moe side.
         self.moe_batch_size = vllm_config.scheduler_config.max_num_batched_tokens
-        self.max_num_batched_tokens = max(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            get_super_chunk_size(),
+        self.max_num_batched_tokens = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
         )
         self.max_num_group_batch_size = self.get_max_num_group_batch_size()
         self.use_gpu_prefill = is_lk_moe_use_gpu_prefill()
