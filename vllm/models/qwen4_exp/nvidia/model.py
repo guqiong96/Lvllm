@@ -11,7 +11,7 @@ from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
-from vllm.utils.lk_moe_env import get_super_chunk_size
+from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.config import VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
@@ -472,11 +472,9 @@ class Qwen4ExpModel(nn.Module):
         if self._qsa_layer_ids:
             # One row per token of the *forward*, not of the inner slice: the
             # runner hands each slice its own global row range
-            # (topk_indices_buffer[lo:hi]), exactly as SGLang's wrapper slices
-            # topk_indices per child.
-            forward_tokens = max(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                get_super_chunk_size(),
+            # (topk_indices_buffer[lo:hi]).
+            forward_tokens = get_forward_token_width(
+                vllm_config.scheduler_config.max_num_batched_tokens
             )
             self.topk_indices_buffer = torch.empty(
                 forward_tokens,
@@ -545,24 +543,11 @@ class Qwen4ExpModel(nn.Module):
             and get_pp_group().is_last_rank
         )
         if needs_mtp_hidden:
-            # Width is a super-chunk step, not one scheduler chunk: lk_moe admits
-            # up to LK_GPU_PREFILL_SUB_M tokens per forward and the runner's
-            # buffers all follow max(max_num_batched_tokens, SUB_M). Sizing this
-            # one from max_num_batched_tokens alone made the MTP copy fail on the
-            # first profile run: "The size of tensor a (1024) must match the size
-            # of tensor b (32768)" (Qwen3.8 + MTP on 2x3090, 2026-11-13).
-            # get_super_chunk_size() is derived (it is 0 unless the GPU-prefill
-            # tier is enabled) and reads 0 at model-construction time, which is
-            # exactly why this buffer stayed at one scheduler chunk while the
-            # runner's buffers were already SUB_M wide. Take the knob directly.
-            from vllm.utils import lk_moe_env
-
-            _sub_m = int(lk_moe_env.envs.LK_GPU_PREFILL_SUB_M.get() or 0)
+            # Width is a super-chunk step, not one scheduler chunk, and every
+            # other token-axis buffer here takes it from the same function.
             self._mtp_hidden_buffer = torch.empty(
-                max(
-                    vllm_config.scheduler_config.max_num_batched_tokens,
-                    _sub_m,
-                    lk_moe_env.get_super_chunk_size(),
+                get_forward_token_width(
+                    vllm_config.scheduler_config.max_num_batched_tokens
                 ),
                 config.hc_count * config.hidden_size,
                 dtype=vllm_config.model_config.dtype,
