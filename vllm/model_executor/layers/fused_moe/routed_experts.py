@@ -275,6 +275,16 @@ def _uses_global_input_scale(
     )
 
 
+def _uses_reciprocal_nvfp4_global_scale(quant_method: FusedMoEMethodBase) -> bool:
+    """compressed-tensors checkpoints store 1/global_scale where modelopt stores
+    the scale itself, so the same kernel argument comes from the reciprocal."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
+        CompressedTensorsW4A4Nvfp4MoEMethod,
+    )
+
+    return isinstance(quant_method, CompressedTensorsW4A4Nvfp4MoEMethod)
+
+
 def _index_expert_mapping(
     mapping: list[tuple[str, str, int, str]],
 ) -> dict[str, list[tuple[str, str, int, str]]]:
@@ -1919,9 +1929,8 @@ class RoutedExperts(PluggableLayer):
             self._process_bf6_fp16()
             return True
 
-        if isinstance(self.quant_method, CompressedTensorsW4A4Nvfp4MoEMethod) or isinstance(self.quant_method, ModelOptNvFp4FusedMoE):
-            need_reciprocal_global_scale = isinstance(self.quant_method, CompressedTensorsW4A4Nvfp4MoEMethod)
-            self._process_nvfp4(need_reciprocal_global_scale)
+        if isinstance(self.quant_method, (CompressedTensorsW4A4Nvfp4MoEMethod, ModelOptNvFp4FusedMoE)):
+            self._process_nvfp4(_uses_reciprocal_nvfp4_global_scale(self.quant_method))
             return True
             
         if isinstance(self.quant_method, CompressedTensorsW4A4Mxfp4MoEMethod) or isinstance(self.quant_method, Mxfp4MoEMethod):
