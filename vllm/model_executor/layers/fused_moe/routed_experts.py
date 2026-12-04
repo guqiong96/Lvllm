@@ -55,6 +55,7 @@ from vllm.utils.lk_moe_env import (
     is_lk_pool_det_split_enabled,
     is_lk_pool_enabled,
     is_lk_pool_explicit_sum_enabled,
+    is_lk_pool_lane_join_enabled,
     is_lk_pool_layer,
     is_lk_pool_publish_age_enabled,
     is_lk_pool_row_contract_enabled,
@@ -129,7 +130,7 @@ if is_lk_moe_feature_enabled():
     import triton
     from lk_moe._hybrid_gemv_kernel import (
         gather_rows, slot_table_fill, moe_gateup, reduce_gate, moe_down,
-        reduce_down)
+        reduce_down, join_split)
     from lk_moe._hybrid_gemv_16b import moe_down_16, moe_gateup_16
     logger.info("lk_moe module is available, lk::MOE implementation will be used")
 else:
@@ -155,6 +156,69 @@ def lk_activation_type(activation, has_gate_proj: bool) -> int:
     return 0  # silu
 
 
+def _lk_join_rows(lane_host, lane_dev, rows: int, hidden: int) -> None:
+    """join_split over the first `rows` of both halves, into the host output."""
+    join_split[(triton.cdiv(rows * hidden, 1024),)](
+        RoutedExperts.output_gpu[:rows], lane_host[:rows],
+        RoutedExperts.pool_gout[:rows], lane_dev[:rows],
+        RoutedExperts.output_gpu[:rows],
+        ROWS=rows, HIDDEN=hidden, BLOCK=1024,
+        LANE_A=True, LANE_B=True)
+
+
+def lk_lane_build_support() -> tuple[bool, bool]:
+    """(the kernel takes LANE, the binding takes a lane pointer) for this build.
+
+    The wheel is probed, not version-matched: an older _lk_moe_C has neither
+    end, and a TypeError in the middle of a decode step is not how that should
+    surface. pybind gives its methods no signature and lists the names in
+    __doc__, so both readings are tried.
+    """
+    import inspect
+
+    import lk_moe
+    from lk_moe._hybrid_gemv_kernel import reduce_down
+
+    has_lane_kw = "LANE" in inspect.signature(reduce_down.fn).parameters
+    has_lane_arg = False
+    for name in ("MOE_NVFP4", "MOE_BF16", "MOE_FP8", "MOE_WNA16", "MOE_MXFP4",
+                 "MOE_FP16"):
+        cls = getattr(lk_moe, name, None)
+        cand = getattr(cls, "cpu_decode", None) if cls is not None else None
+        if cand is None:
+            continue
+        try:
+            has_lane_arg = "output_lane_gpu" in str(inspect.signature(cand))
+        except (TypeError, ValueError):
+            has_lane_arg = "output_lane_gpu" in str(getattr(cand, "__doc__", ""))
+        break
+    return has_lane_kw, has_lane_arg
+
+
+def lk_lane_join() -> bool:
+    """Whether a decode row is joined in fp64 and rounded once.
+
+    It needs the row contract: that is what makes each half keep a residual
+    worth joining. Asking for it on a build that cannot do it stops here rather
+    than running the double-rounded configuration.
+    """
+    if not (_LK_POOL_LANE_JOIN and _LK_POOL_ROW_CONTRACT):
+        return False
+    ok = RoutedExperts._lane_join_ok
+    if ok is None:
+        has_lane_kw, has_lane_arg = lk_lane_build_support()
+        ok = has_lane_kw and has_lane_arg
+        if not ok:
+            raise RuntimeError(
+                "LK_POOL_LANE_JOIN was requested and the installed lk_moe "
+                f"cannot do it (reduce_down LANE={has_lane_kw}, cpu_decode "
+                "output_lane_gpu="
+                f"{has_lane_arg}); the row contract alone still rounds each "
+                "half on its own")
+        RoutedExperts._lane_join_ok = ok
+    return ok
+
+
 def lk_row_contract(ngk: int, ks: int) -> tuple[int, int]:
     """What to publish so the host half stages a row in these same chunks.
 
@@ -178,6 +242,9 @@ _LK_POOL_ROW_CONTRACT = bool(
 )
 _LK_POOL_EXPLICIT_SUM = bool(
     is_lk_moe_feature_enabled() and is_lk_pool_explicit_sum_enabled()
+)
+_LK_POOL_LANE_JOIN = bool(
+    is_lk_moe_feature_enabled() and is_lk_pool_lane_join_enabled()
 )
 _LK_POOL_STEP_LOG = bool(
     is_lk_moe_feature_enabled() and is_lk_pool_step_log_enabled()
@@ -251,6 +318,7 @@ class RoutedExperts(PluggableLayer):
     hash_indices_table: torch.Tensor | None = None
     # Pool-decode scratch sizing (set by _init_pool_decode; 1 = real rows only).
     _pool_verify_rows_mult = 1
+    _lane_join_ok: bool | None = None
 
     def __init__(
         self,
@@ -2352,6 +2420,14 @@ class RoutedExperts(PluggableLayer):
                 dtype=torch.float32,
                 requires_grad=False
             ).contiguous()
+            if lk_lane_join():
+                # The host half's exact residual, one fp64 per output element.
+                RoutedExperts.output_gpu_lane = torch.zeros(
+                    (max_batch_size, self.hidden_size),
+                    device=current_device,
+                    dtype=torch.float64,
+                    requires_grad=False
+                ).contiguous()
                  
     def _init_pool_decode(self):
         info = self.lk_moe.pool_layer_info()
@@ -2406,6 +2482,10 @@ class RoutedExperts(PluggableLayer):
             RoutedExperts.pool_gout = torch.zeros(
                 (cap * RoutedExperts._pool_verify_rows_mult, H),
                 dtype=torch.float32, device=dev)
+            if lk_lane_join():
+                RoutedExperts.pool_gout_lane = torch.zeros(
+                    (cap * RoutedExperts._pool_verify_rows_mult, H),
+                    dtype=torch.float64, device=dev)
             RoutedExperts.pool_slot_tab = torch.full(
                 (rows,), -1, dtype=torch.int32, device=dev)
             RoutedExperts.pool_gathered_ids = torch.zeros(
@@ -2570,10 +2650,14 @@ class RoutedExperts(PluggableLayer):
                     ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
                     PRE_ACT=True, LAYOUT="native", EXPLICIT_SUM=_LK_POOL_EXPLICIT_SUM,
                     SCALE_GROUP_N=SGN)
+            use_lane = lk_lane_join()
+            lane_dev = RoutedExperts.pool_gout_lane if use_lane else 0
             reduce_down[(triton.cdiv(H, 1024),)](
                 gout_part, gout[:real_tokens], slot_tab, HIDDEN=H,
                 SLOTS_PER_TOKEN=k, BATCH=real_tokens, BLOCK=1024,
-                RESIDENT_ONLY=1, EXPLICIT_SUM=_LK_POOL_EXPLICIT_SUM)
+                RESIDENT_ONLY=1, EXPLICIT_SUM=_LK_POOL_EXPLICIT_SUM,
+                gout_lane_ptr=(lane_dev[:real_tokens] if use_lane else 0),
+                LANE=use_lane)
             if _LK_POOL_STEP_LOG:
                 global _LK_POOL_STEP_SEQ, _LK_POOL_ROWS_PREV
                 stats = lk_moe.pool_stats()
@@ -2621,11 +2705,40 @@ class RoutedExperts(PluggableLayer):
             RoutedExperts.output_gpu.data_ptr(),
             real_tokens=real_tokens,
             rows_per_token=rows_per_token,
+            output_lane_gpu=(
+                RoutedExperts.output_gpu_lane.data_ptr()
+                if lk_lane_join() else 0),
         )
 
         if covered:
             torch.cuda.current_stream().wait_stream(RoutedExperts.pool_stream)
-            if rows_per_token == 1:
+            if lk_lane_join():
+                # One rounding, in fp64, over both halves: the add_ this replaces
+                # rounded each half, so the answer moved with the split.
+                lane_host = RoutedExperts.output_gpu_lane
+                lane_dev = RoutedExperts.pool_gout_lane
+                if rows_per_token == 1:
+                    _lk_join_rows(lane_host, lane_dev, real_tokens,
+                                  self.hidden_size)
+                elif RoutedExperts._pool_verify_rows_mult > 1:
+                    _lk_join_rows(lane_host, lane_dev,
+                                  real_tokens * rows_per_token,
+                                  self.hidden_size)
+                else:
+                    # gout row tok belongs to output row tok * rows_per_token.
+                    for tok in range(real_tokens):
+                        join_split[(triton.cdiv(self.hidden_size, 1024),)](
+                            RoutedExperts.output_gpu[tok * rows_per_token:
+                                                     tok * rows_per_token + 1],
+                            lane_host[tok * rows_per_token:
+                                      tok * rows_per_token + 1],
+                            RoutedExperts.pool_gout[tok:tok + 1],
+                            lane_dev[tok:tok + 1],
+                            RoutedExperts.output_gpu[tok * rows_per_token:
+                                                     tok * rows_per_token + 1],
+                            LANE_A=True, LANE_B=True,
+                            ROWS=1, HIDDEN=self.hidden_size, BLOCK=1024)
+            elif rows_per_token == 1:
                 RoutedExperts.output_gpu[:real_tokens].add_(
                     RoutedExperts.pool_gout[:real_tokens])
             elif RoutedExperts._pool_verify_rows_mult > 1:

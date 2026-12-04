@@ -209,6 +209,9 @@ class LKMoEEnvs:
     # Publish a claim from the step AFTER it was issued, so the split follows
     # the routing history rather than DMA completion timing.
     LK_POOL_PUBLISH_AGE = EnvBool(False)
+    # Join the two halves of a decode row in fp64 and round once.  Needs
+    # LK_POOL_ROW_CONTRACT, which is what keeps a residual worth joining.
+    LK_POOL_LANE_JOIN = EnvBool(False)
     # Per-decode-step "how many rows did each half take" line; costs a
     # pool_stats() read per step, so it is not what LK_POOL_LOG means.
     LK_POOL_STEP_LOG = EnvBool(False)
@@ -683,6 +686,10 @@ def is_lk_pool_explicit_sum_enabled() -> bool:
 
 def is_lk_pool_publish_age_enabled() -> bool:
     return bool(get_lk_moe_config().enabled and envs.LK_POOL_PUBLISH_AGE.get())
+
+
+def is_lk_pool_lane_join_enabled() -> bool:
+    return bool(get_lk_moe_config().enabled and envs.LK_POOL_LANE_JOIN.get())
 
 
 def is_lk_pool_step_log_enabled() -> bool:
