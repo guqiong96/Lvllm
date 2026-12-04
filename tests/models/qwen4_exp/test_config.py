@@ -28,6 +28,7 @@ from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForConditionalGeneration,
 )
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.utils.lk_gather_home import GatherHome
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
@@ -134,6 +135,28 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
     )
     multi_hidden = torch.arange(24, dtype=torch.float32).reshape(3, 8)
     expected_sample = multi_hidden.unflatten(-1, (2, 4)).mean(-2)
+
+    # The real __init__ gives the two FC gathers a home; one rank makes that
+    # gather the identity, and the token axis is what the case simulates.
+    with patch(
+        "vllm.distributed.get_tensor_model_parallel_world_size", return_value=1
+    ):
+        model._fc_embedding_home = GatherHome(
+            f"{mtp_module}.fc_embedding",
+            (model.hidden_size,),
+            model.hidden_size,
+            multi_hidden.shape[0],
+            multi_hidden.dtype,
+            multi_hidden.device,
+        )
+        model._fc_hidden_home = GatherHome(
+            f"{mtp_module}.fc_hidden",
+            (model.hc_count, model.hidden_size),
+            model.hidden_size,
+            multi_hidden.shape[0],
+            multi_hidden.dtype,
+            multi_hidden.device,
+        )
 
     def gather(local):
         """Supply rank 1's last token and padding for a simulated two-rank gather."""
