@@ -167,6 +167,9 @@ def _view_qsa_indexer(meta: Any, lo: int, hi: int, req_rows: list[int],
         meta,
         block_table=meta.block_table[req_rows],
         slot_mapping=meta.slot_mapping[token_slice],
+        # The metadata kernel reads this one by the child's own token index, so
+        # it is a token-axis field like the two above, not a batch-wide one.
+        common_slot_mapping=meta.common_slot_mapping[token_slice],
         seq_lens=seq_lens,
         query_start_loc=qsl.to(meta.query_start_loc.device),
         token_to_req=token_to_req,
