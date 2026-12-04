@@ -126,6 +126,7 @@ if is_lk_moe_feature_enabled():
     from lk_moe._hybrid_gemv_kernel import (
         gather_rows, slot_table_fill, moe_gateup, reduce_gate, moe_down,
         reduce_down)
+    from lk_moe._hybrid_gemv_16b import moe_down_16, moe_gateup_16
     logger.info("lk_moe module is available, lk::MOE implementation will be used")
 else:
     logger.error("Failed to import lk_moe module or LVLLM_MOE_NUMA_ENABLED is not set to 1, lk::MOE implementation will not be available")
@@ -363,8 +364,6 @@ class RoutedExperts(PluggableLayer):
                 self.layer_name, get_model_type_from_layer_name(self.layer_name)
             )
          
-        from vllm.model_executor.layers.fused_moe.config import MoEActivation
-        
         moe_activation = self.moe_config.activation
         self.activation_type = lk_activation_type(moe_activation, self.has_gate_proj)
 
@@ -2336,8 +2335,16 @@ class RoutedExperts(PluggableLayer):
                 "pool_decode on but no kernel_caps for layer %s format",
                 self.layer_name)
             return
+        if int(info.get("rowmajor_swizzled") or 0):
+            raise ValueError(
+                f"{self.layer_name}: the pool hands a row-major+swizzled slot "
+                "panel and this launch addresses weight and scale bytes for the "
+                "native one")
         cfg = self.lk_moe.cfg
         H, I, k = cfg.hidden_size, cfg.intermediate_size, cfg.top_k
+        # The N granularity the cached scales were filled with. groupK goes to
+        # lk_moe from this same cfg, so both axes are addressed from one object.
+        scale_group_n = int(cfg.groupN)
         SG = caps["scale_group"]
         SB = caps["stride_n"]
         PK = caps["packed_k_per_iter"]
@@ -2387,7 +2394,7 @@ class RoutedExperts(PluggableLayer):
             gateup_gds=gds["gateup_global_scale_addr"],
             down_gds=gds["down_global_scale_addr"],
             H=H, I=I, k=k, NB_GATEUP=NB_GATEUP, NB_DOWN=NB_DOWN,
-            NGK=NGK, KS=KS, ITERS=ITERS, **caps,
+            NGK=NGK, KS=KS, ITERS=ITERS, scale_group_n=scale_group_n, **caps,
         )
         self.lk_moe.set_gpu_decode_live(True)
         logger.info(
@@ -2421,6 +2428,9 @@ class RoutedExperts(PluggableLayer):
         H, I, k = geo["H"], geo["I"], geo["k"]
         SG, PK = geo["scale_group"], geo["packed_k_per_iter"]
         SSZ = int(geo.get("scale_size", 1))
+        # How one grouped scale covers the N axis; the cached scales were filled
+        # with the same cfg.groupN that supplied the K group to lk_moe.
+        SGN = geo["scale_group_n"]
         real_tokens = hidden_states.size(0) if real_tokens is None else real_tokens
         n_slots = real_tokens * k
         hpart, hbuf, gout = (
@@ -2462,34 +2472,64 @@ class RoutedExperts(PluggableLayer):
                 gathered_ids, geo["snapshot_addr"], slot_tab, n_slots,
                 BLOCK=triton.next_power_of_2(n_slots))
             gout_part.zero_()
-            moe_gateup[(n_slots, geo["NB_GATEUP"], geo["NGK"])](
-                gathered_ids, slot_tab,
-                geo["weight_addr"][0], geo["scale_addr"][0],
-                geo["weight_addr"][1], geo["scale_addr"][1], geo["gateup_gds"],
-                hpart, hidden_states, n_slots, k, rows_per_token,
-                GDS_COLS=2 if geo["has_gate"] else 1,
-                NCOL=I, K_PER_BLOCK=H // PK, SCALE_GROUPS_BLK=H // SG,
-                SLOT_BYTES=geo["slot_bytes"][0],
-                SLOT_SCALE_BYTES=geo["slot_scale_bytes"][0],
-                HIDDEN=H, ITERS=geo["ITERS"], SCALE_GROUP=SG,
-                FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
-                HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
-                ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
-                KS=geo["KS"], NGK=geo["NGK"])
-            reduce_gate[(triton.cdiv(n_slots * 2 * I, 1024),)](
-                hpart, hbuf, n_slots * 2 * I, NGK=geo["NGK"], BLOCK=1024)
-            moe_down[(n_slots, geo["NB_DOWN"])](
-                gathered_ids, slot_tab, gathered_weights,
-                geo["weight_addr"][2], geo["scale_addr"][2], geo["down_gds"],
-                hbuf, gout_part, n_slots,
-                NCOL=H, N_PARTIAL=I, K_PER_BLOCK=I // PK,
-                SCALE_GROUPS_BLK=I // SG,
-                SLOT_BYTES=geo["slot_bytes"][2],
-                SLOT_SCALE_BYTES=geo["slot_scale_bytes"][2],
-                ITERS=geo["ITERS"], SCALE_GROUP=SG,
-                FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
-                HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
-                ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"])
+            if geo["format"] in ("bf16", "fp16"):
+                # 16-bit experts have no scales, so they have their own kernels;
+                # those write hpart plane 0 only, so the reduce sums NGK=1.
+                BN16, BK16 = 32, 128
+                moe_gateup_16[(n_slots, triton.cdiv(I, BN16))](
+                    gathered_ids, slot_tab,
+                    geo["weight_addr"][0], geo["weight_addr"][1],
+                    hpart, hidden_states, n_slots, k, rows_per_token,
+                    N=I, HIDDEN=H, SLOT_BYTES=geo["slot_bytes"][0],
+                    STRIDE=geo["stride_n"],
+                    BLOCK_N=BN16, BLOCK_K=BK16, HAS_GATE=geo["has_gate"])
+                reduce_gate[(triton.cdiv(n_slots * 2 * I, 1024),)](
+                    hpart, hbuf, n_slots * 2 * I, NGK=1, BLOCK=1024)
+                moe_down_16[(n_slots, triton.cdiv(H, BN16))](
+                    gathered_ids, slot_tab, gathered_weights,
+                    geo["weight_addr"][2],
+                    hbuf, gout_part, n_slots,
+                    HIDDEN=H, NPARTIAL=I, SLOT_BYTES=geo["slot_bytes"][2],
+                    STRIDE=geo["stride_n"],
+                    BLOCK_N=BN16, BLOCK_K=BK16,
+                    ACTIVATION=geo["activation"],
+                    ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
+                    HAS_GATE=geo["has_gate"])
+            else:
+                moe_gateup[(n_slots, geo["NB_GATEUP"], geo["NGK"])](
+                    gathered_ids, slot_tab,
+                    geo["weight_addr"][0], geo["scale_addr"][0],
+                    geo["weight_addr"][1], geo["scale_addr"][1], geo["gateup_gds"],
+                    hpart, hidden_states, n_slots, k, rows_per_token,
+                    GDS_COLS=2 if geo["has_gate"] else 1,
+                    NCOL=I, K_PER_BLOCK=H // PK, SCALE_GROUPS_BLK=H // SG,
+                    SLOT_BYTES=geo["slot_bytes"][0],
+                    SLOT_SCALE_BYTES=geo["slot_scale_bytes"][0],
+                    HIDDEN=H, ITERS=geo["ITERS"], SCALE_GROUP=SG,
+                    FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
+                    HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
+                    ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
+                    KS=geo["KS"], NGK=geo["NGK"], LAYOUT="native", RB_UP=0, SCALE_GROUP_N=SGN)
+                reduce_gate[(triton.cdiv(n_slots * 2 * I, 1024),)](
+                    hpart, hbuf, n_slots * 2 * I, NGK=geo["NGK"], BLOCK=1024,
+                    # The activation belongs here: moe_down folds the whole hbuf
+                    # row per program, so there it repeats I elements NB_DOWN times.
+                    PRE_ACT=True, NCOL=I, HAS_GATE=geo["has_gate"],
+                    ACTIVATION=geo["activation"], ALPHA=geo["swiglu_alpha"],
+                    LIMIT=geo["swiglu_limit"])
+                moe_down[(n_slots, geo["NB_DOWN"])](
+                    gathered_ids, slot_tab, gathered_weights,
+                    geo["weight_addr"][2], geo["scale_addr"][2], geo["down_gds"],
+                    hbuf, gout_part, n_slots,
+                    NCOL=H, N_PARTIAL=I, K_PER_BLOCK=I // PK,
+                    SCALE_GROUPS_BLK=I // SG,
+                    SLOT_BYTES=geo["slot_bytes"][2],
+                    SLOT_SCALE_BYTES=geo["slot_scale_bytes"][2],
+                    ITERS=geo["ITERS"], SCALE_GROUP=SG,
+                    FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
+                    HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
+                    ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
+                    PRE_ACT=True, LAYOUT="native", SCALE_GROUP_N=SGN)
             reduce_down[(triton.cdiv(H, 1024),)](
                 gout_part, gout[:real_tokens], slot_tab, HIDDEN=H,
                 SLOTS_PER_TOKEN=k, BATCH=real_tokens, BLOCK=1024,
