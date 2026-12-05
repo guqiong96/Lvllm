@@ -24,7 +24,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     tensor_model_parallel_all_gather,
 )
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.utils import set_weight_attrs
@@ -40,10 +43,35 @@ from vllm.models.deepseek_v41.common.engram import (
 from vllm.models.deepseek_v41.common.engram import (
     ParallelEngramEmbedding as BaseParallelEngramEmbedding,
 )
+from vllm.models.deepseek_v41.nvidia.engram_nvme import (
+    enabled_store,
+    validate_configuration,
+)
+from vllm.utils.lk_moe_env import is_lk_engram_nvme_enabled
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
+
+
+def _checkpoint_row_source(
+    model_path: str, layer_id: int, rows: int, dim: int, cache_shares: int
+):
+    """The row source factory the embedding calls with its own shard of the rows."""
+
+    def build(row_start: int, shard_rows: int, block: int):
+        return enabled_store(
+            model_path,
+            layer_id,
+            rows,
+            dim,
+            block,
+            row_start=row_start,
+            shard_rows=shard_rows,
+            cache_shares=cache_shares,
+        )
+
+    return build
 
 _page_cache_dropped_phases: set[str] = set()
 
@@ -201,6 +229,21 @@ def load_deferred_engram_tables(
         "Engram host table: deferred load pass starting over %d file(s)",
         len(by_file),
     )
+    stores = [
+        module.nvme_table
+        for module in root_module.modules()
+        if getattr(module, "nvme_table", None) is not None
+    ]
+    if stores:
+        # Reading these tensors would put back the copy the arm exists to avoid,
+        # so the only thing this pass owes is that the shard really describes it.
+        for store in stores:
+            store.finish_load()
+        logger.info(
+            "Engram rows served from %d checkpoint shard(s); no table was read",
+            len(stores),
+        )
+        return
     _drop_page_cache_once("fill")
 
     def gen():
@@ -671,8 +714,22 @@ class Engram(BaseEngram):
     def _create_embedding(
         self, layout: EngramLayout, layer_hash_index: int
     ) -> ParallelEngramEmbedding:
-        engram_config = get_current_vllm_config().engram_config
+        config = get_current_vllm_config()
+        engram_config = config.engram_config
         assert engram_config is not None
+        row_source = None
+        if is_lk_engram_nvme_enabled():
+            validate_configuration(
+                pp_size=config.parallel_config.pipeline_parallel_size
+            )
+            row_source = _checkpoint_row_source(
+                config.model_config.model,
+                layout.layer_ids[layer_hash_index],
+                layout.num_embeddings[layer_hash_index],
+                layout.head_dim,
+                # The budget is machine-wide: one store per Engram layer per rank.
+                len(layout.layer_ids) * get_tensor_model_parallel_world_size(),
+            )
         return ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
@@ -680,4 +737,5 @@ class Engram(BaseEngram):
             cpu_offload=engram_config.cpu_offload,
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
+            row_source=row_source,
         )

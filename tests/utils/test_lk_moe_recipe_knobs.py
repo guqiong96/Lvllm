@@ -15,13 +15,9 @@ from vllm.utils import lk_moe_env
 
 LK_NAME = re.compile(r"\b(?:LK|LVLLM)_[A-Z0-9_]+\b")
 
-# Set by the two nvme recipes; read by nothing in lvllm or in lk_moe 2.9.3, while
-# lk_moe's README spells the cache knob LK_ENGRAM_NVME_CACHE_MB.
-KNOWN_INERT = {
-    "LK_ENGRAM_NVME",
-    "LK_NVME_DIRECT",
-    "LK_NVME_CACHE_MB",
-}
+# Nothing: a name listed here that somebody reads must leave the list, or the
+# list becomes where future unread knobs get hidden.
+KNOWN_INERT: set[str] = set()
 
 
 def repo_root() -> Path:

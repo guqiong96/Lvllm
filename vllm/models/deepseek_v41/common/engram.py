@@ -26,7 +26,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 import numpy as np
 import torch
@@ -67,7 +67,10 @@ from vllm.models.deepseek_v41.common.ops.stat_probe import stat_probe_once
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
-from vllm.utils.lk_moe_env import get_forward_token_width
+from vllm.utils.lk_moe_env import (
+    get_forward_token_width,
+    is_lk_engram_nvme_enabled,
+)
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
@@ -1022,6 +1025,14 @@ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
     return tensor
 
 
+class CheckpointRowStore(Protocol):
+    """The seam a caller uses to serve this table's rows from its file."""
+
+    def lookup(self, ids: torch.Tensor, out: torch.Tensor) -> None: ...
+
+    def finish_load(self) -> None: ...
+
+
 class ParallelEngramEmbedding(nn.Module):
     """Hash heads with FP8 or packed MXFP4 rows and per-block E8M0 scales.
 
@@ -1049,7 +1060,11 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        row_source: Callable[[int, int, int], "CheckpointRowStore"] | None = None,
     ) -> None:
+        """``row_source(row_start, shard_rows, block)`` supplies the rows instead
+        of a table: it gets this rank's shard of the global rows, the only split
+        rule, and nothing is allocated here."""
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
         assert sum(head_sizes) <= num_embeddings
@@ -1124,6 +1139,17 @@ class ParallelEngramEmbedding(nn.Module):
             self.part_num_embeddings = min(
                 self.peer_rows, self.vocab_end_idx - row_start
             )
+        self.nvme_table = None
+        if row_source is not None:
+            if cpu_offload or dp_shared_memory or packed_fp4 or self.peer_rows:
+                raise ValueError(
+                    "A checkpoint row source serves device-local FP8 tables "
+                    "only; CPU offload, DP-shared, peer and MXFP4 arms cannot "
+                    "read rows from a file"
+                )
+            self.nvme_table = row_source(
+                row_start, self.part_num_embeddings, self.block_size
+            )
         self._skip_layerwise_reload = self.cpu_offload and self.peer_rows == 0
         self._num_sms = torch.cuda.get_device_properties(
             torch.accelerator.current_device_index()
@@ -1170,6 +1196,13 @@ class ParallelEngramEmbedding(nn.Module):
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         scale_dim = self.dim // self.block_size
         weight_dtype = torch.uint8 if self.packed_fp4 else torch.float8_e4m3fn
+        if self.nvme_table is not None:
+            # The rows belong to the checkpoint file; an empty parameter keeps
+            # the shape of the module without holding a table.
+            return (
+                torch.empty(0, self.row_bytes, dtype=weight_dtype),
+                torch.empty(0, scale_dim, dtype=torch.uint8),
+            )
         if torch.get_default_device().type == "meta" or not (
             self.cpu_offload or self.peer_rows
         ):
@@ -1299,6 +1332,9 @@ class ParallelEngramEmbedding(nn.Module):
             raise ValueError("MXFP4 Engram tables do not support packed FP8 output")
         rows = indices.shape[0] * self.part_n_hash_cols
         if not rows:
+            return
+        if self.nvme_table is not None:
+            self.nvme_table.lookup(indices, out)
             return
         weight, scales = self._storage()
         emulate_fp8 = not fp8_native_supported(weight.device.index)
@@ -1757,6 +1793,12 @@ class Engram(nn.Module):
         # Named ``embed_tokens`` so ``engram.embed.weight`` survives the
         # mapper's ``embed.weight`` -> ``embed_tokens.weight`` suffix rule.
         self.embed_tokens = self._create_embedding(layout, layer_hash_index)
+        if is_lk_engram_nvme_enabled() and self.embed_tokens.nvme_table is None:
+            raise RuntimeError(
+                "LK_ENGRAM_NVME is set but this Engram build allocates its table "
+                "itself; only the NVIDIA device-local FP8 arm serves rows from "
+                "the checkpoint shard"
+            )
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = self._create_wkv(
             n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"

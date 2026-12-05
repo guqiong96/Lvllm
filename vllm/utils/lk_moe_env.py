@@ -233,6 +233,22 @@ class LKMoEEnvs:
     # Attribute every boot-time GiB to the holder that took it (vram_ledger).
     LK_VRAM_LEDGER = EnvBool(False)
 
+    # Engram rows served from the checkpoint file by the lk_moe N1 filler: the
+    # table is never materialized, so the rows live only in the safetensors shard.
+    LK_ENGRAM_NVME = EnvBool(False)
+    # Budgets are MB here; the byte conversion lives in the accessors below.
+    LK_ENGRAM_NVME_CACHE_MB = EnvInt(1024)
+    LK_ENGRAM_NVME_STAGING_MB = EnvInt(128)
+    # Pread through an O_DIRECT descriptor: no page cache, so the table's bytes
+    # are not doubled in host RAM. Only ever on when an NVMe arm is.
+    LK_NVME_DIRECT = EnvBool(False)
+    # Past this wait the completion gate flags err (a slow-disk signal) and keeps
+    # waiting: the gate never releases on time.
+    LK_ENGRAM_GATE_SOFT_US = EnvInt(300_000)
+    # RETIRED spelling of the cache budget, kept so a mirror of an lsglang launch
+    # script sets something that means what it says.
+    LK_NVME_CACHE_MB = EnvInt(1024)
+
 
 envs = LKMoEEnvs()
 
@@ -880,6 +896,38 @@ def is_lk_moe_cpu_layer(layer_name: str) -> bool:
         not is_lk_moe_gpu_resident_layer(layer_name)
         and not is_lk_moe_gpu_prefill_layer(layer_name)
     )
+
+
+# --------------------------------------------------------------------------------
+# Engram rows served from the checkpoint file (sglang parity)
+#
+# Both spellings of the cache budget count: whichever was set wins.
+# --------------------------------------------------------------------------------
+
+
+def is_lk_engram_nvme_enabled() -> bool:
+    return envs.LK_ENGRAM_NVME.get()
+
+
+def get_lk_engram_nvme_cache_bytes() -> int:
+    if envs.LK_ENGRAM_NVME_CACHE_MB.is_set():
+        return envs.LK_ENGRAM_NVME_CACHE_MB.get() << 20
+    if envs.LK_NVME_CACHE_MB.is_set():
+        return envs.LK_NVME_CACHE_MB.get() << 20
+    return envs.LK_ENGRAM_NVME_CACHE_MB.get() << 20
+
+
+def get_lk_engram_nvme_staging_bytes() -> int:
+    return envs.LK_ENGRAM_NVME_STAGING_MB.get() << 20
+
+
+def lk_nvme_direct() -> bool:
+    # O_DIRECT without an NVMe arm to serve it would just cost double the faults.
+    return is_lk_engram_nvme_enabled() and envs.LK_NVME_DIRECT.get()
+
+
+def get_engram_gate_soft_us() -> int:
+    return envs.LK_ENGRAM_GATE_SOFT_US.get()
 
 
 # --------------------------------------------------------------------------------
