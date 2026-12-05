@@ -2840,14 +2840,21 @@ def is_lk_moe_mtp_layer(layer_name: str) -> bool:
     return layer_name.startswith("mtp.")
     
 def is_lk_moe_gpu_prefill_layer(layer_name: str) -> bool:
-    # No model_type special case (see vllm/utils/lk_moe_env.py: the tier is per
-    # gate, lk_moe separates roles with cfg.role_draft).
-    return is_lk_moe_use_gpu_prefill() and not is_lk_moe_gpu_resident_layer(layer_name)
-    
-def is_lk_moe_cpu_layer(layer_name: str)-> bool:
+    # Deliberate delegation, like the two below: the tier rule is one expression
+    # in lk_moe_env, and a second composition here could drift from it.
+    from vllm.utils.lk_moe_env import (
+        is_lk_moe_gpu_prefill_layer as _is_prefill,
+    )
 
-    return is_lk_moe_feature_enabled() and not is_lk_moe_gpu_resident_layer(layer_name) and not is_lk_moe_gpu_prefill_layer(layer_name)
-    
+    return _is_prefill(layer_name)
+
+def is_lk_moe_cpu_layer(layer_name: str) -> bool:
+    # "cpu" is what the other two tiers leave over, so it is asked, not derived.
+    from vllm.utils.lk_moe_env import is_lk_moe_cpu_layer as _is_cpu
+
+    return _is_cpu(layer_name)
+
+
 def is_lk_moe_gpu_resident_layer(layer_name: str) -> bool:
     # Deliberate delegation: a local copy of this rule could disagree with
     # lk_moe_env's resolution order (SPEC -> MTP/DSPARK -> LAYERS).

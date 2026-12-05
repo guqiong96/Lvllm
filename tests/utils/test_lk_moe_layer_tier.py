@@ -134,3 +134,35 @@ def test_pool_membership_is_the_registry_not_a_role_test():
     assert lk_moe_env.is_lk_pool_layer(DRAFT.format(i=DRAFT_ID)) is True
     # Control: a layer nobody registered is not a member.
     assert lk_moe_env.is_lk_pool_layer(MAIN.format(i=47)) is False
+
+
+def test_envs_exposes_the_tier_rule_rather_than_a_second_copy():
+    # vllm.envs composed the tier decision a second time, and that copy was
+    # reachable only from callers that asked vllm.envs directly.
+    import ast
+    import inspect
+    from pathlib import Path
+
+    import vllm.envs as vllm_envs
+
+    tree = ast.parse(Path(inspect.getfile(vllm_envs)).read_text())
+    for name in (
+        "is_lk_moe_gpu_prefill_layer",
+        "is_lk_moe_cpu_layer",
+        "is_lk_moe_gpu_resident_layer",
+    ):
+        fn = next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef) and n.name == name
+        )
+        sources = {
+            n.module
+            for n in ast.walk(fn)
+            if isinstance(n, ast.ImportFrom) and n.level == 0
+        }
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
+        assert sources == {"vllm.utils.lk_moe_env"}, (
+            f"{name} no longer asks the leaf for its answer: {sorted(sources)}")
+        assert len(calls) == 1, (
+            f"{name} derives an answer as well as delegating it")
