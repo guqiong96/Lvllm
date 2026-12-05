@@ -14,9 +14,11 @@ import warnings
 import pytest
 
 from vllm.utils.lk_moe_env import (
+    _PREFILL_QUANT_NOTED,
     engine_quant_supported,
     get_gpu_prefill_quant,
     resolve_gpu_prefill_quant,
+    resolve_layer_prefill_quant,
     envs,
 )
 
@@ -31,10 +33,15 @@ def _clean_lk_env(monkeypatch):
         "LK_GPU_PREFILL_WAVE_EXPERTS",
     ):
         monkeypatch.delenv(name, raising=False)
+    # The note is said once per process, so no case may inherit another
+    # module's history: an empty cache is the only honest starting point.
+    _PREFILL_QUANT_NOTED.clear()
 
 
-def resolve(requested, engine, fmt, sm120):
-    return resolve_gpu_prefill_quant(requested, engine, fmt, sm120)
+def resolve(requested, engine, fmt, sm120, *, explicit):
+    return resolve_gpu_prefill_quant(
+        requested, engine, fmt, sm120, explicit=explicit
+    )
 
 
 def test_auto_is_retired_and_the_default_is_the_safe_mode():
@@ -55,59 +62,88 @@ def test_auto_is_retired_and_the_default_is_the_safe_mode():
 
 def test_w4a4_needs_the_sm120_family():
     # Control for the case below: same request on SM120 resolves to w4a4.
-    assert resolve("w4a4", "cutlass", "nvfp4", True) == "w4a4"
+    assert resolve("w4a4", "cutlass", "nvfp4", True, explicit=True) == "w4a4"
     # Off SM120 the pair is not implemented.  This used to warn and run w4a16,
     # which is how a recipe loses its precision knob and still looks healthy;
     # the doctrine is now that an unsupported combination stops the boot.
     with pytest.raises(ValueError, match="not implemented"):
-        resolve("w4a4", "cutlass", "nvfp4", False)
+        resolve("w4a4", "cutlass", "nvfp4", False, explicit=True)
 
 
 def test_flashinfer_w4a4_is_nvfp4_only():
     # Control: flashinfer does implement w4a4 for nvfp4 on SM120.
-    assert resolve("w4a4", "flashinfer", "nvfp4", True) == "w4a4"
+    assert resolve("w4a4", "flashinfer", "nvfp4", True,
+               explicit=True) == "w4a4"
     # MXFP4 needs a swizzled SF mirror that kernel lacks: the message names the
     # engine to switch to, because that is the next thing the reader asks.
     with pytest.raises(ValueError, match="NVFP4-only"):
-        resolve("w4a4", "flashinfer", "mxfp4", True)
+        resolve("w4a4", "flashinfer", "mxfp4", True, explicit=True)
 
 
 def test_cutlass_w4a4_reads_both_4bit_families():
     # lk_moe 2.8.5 taught the cutlass engine the MXFP4 scale-block repack.
-    assert resolve("w4a4", "cutlass", "nvfp4", True) == "w4a4"
-    assert resolve("w4a4", "cutlass", "mxfp4", True) == "w4a4"
+    assert resolve("w4a4", "cutlass", "nvfp4", True, explicit=True) == "w4a4"
+    assert resolve("w4a4", "cutlass", "mxfp4", True, explicit=True) == "w4a4"
     # Control inside the same engine: triton never had a 4-bit activation path.
     with pytest.raises(ValueError, match="not implemented"):
-        resolve("w4a4", "triton", "nvfp4", True)
+        resolve("w4a4", "triton", "nvfp4", True, explicit=True)
 
 
 def test_the_knob_does_not_address_non_4bit_weights():
-    # W4A16 / W4A4 say how 4-bit weights are read.  An fp8 expert set has no 4-bit
-    # weights, so the request is not wrong for it, it is about another layer --
-    # and with the default value (w4a16) raising here would put the knob at odds
-    # with every fp8 / bf16 mirror on a setting nobody chose.
+    # W4A16 / W4A4 say how 4-bit weights are read, so an fp8 set is not at odds
+    # with a request nobody made; the note is for the one that was named.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert resolve("w4a4", "cutlass", "fp8", True) == "w8a16"
+        assert resolve("w4a4", "cutlass", "fp8", True,
+                       explicit=True) == "w8a16"
     assert any("does not address fp8" in str(w.message) for w in caught)
     # Control: the default needs no warning, and a 4-bit format does take it.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        assert resolve("w4a16", "cutlass", "bf16", False) == "w16a16"
-        assert resolve("w4a4", "cutlass", "nvfp4", True) == "w4a4"
+        assert resolve("w4a16", "cutlass", "bf16", False,
+                       explicit=False) == "w16a16"
     assert not [w for w in caught if "does not address" in str(w.message)]
+    # Control for the case above: the same value IS a request once the recipe
+    # names it, so silence there would mean the note can never fire.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert resolve("w4a16", "cutlass", "bf16", False,
+                       explicit=True) == "w16a16"
+        assert resolve("w4a4", "cutlass", "nvfp4", True,
+                       explicit=True) == "w4a4"
+    assert any("does not address bf16" in str(w.message) for w in caught)
+    assert not [w for w in caught
+                if "does not address nvfp4" in str(w.message)]
+
+
+def test_a_layer_without_4bit_weights_stays_quiet_on_the_default(monkeypatch):
+    monkeypatch.delenv("LK_GPU_PREFILL_QUANT", raising=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert resolve_layer_prefill_quant("fp8", "cutlass") == "w8a16"
+    assert not [w for w in caught if "does not address" in str(w.message)]
+
+
+def test_the_same_layer_speaks_once_the_recipe_named_w4a4(monkeypatch):
+    # Control for the case above, through the one production caller: the bit
+    # that decides the note is the knob's own is_set(), not a guess at it.
+    monkeypatch.setenv("LK_GPU_PREFILL_QUANT", "w4a4")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert resolve_layer_prefill_quant("fp8", "cutlass") == "w8a16"
+    assert any("does not address fp8" in str(w.message) for w in caught)
 
 
 def test_a_mode_outside_the_format_table_raises():
     # Guard kept honest: a value that no format can express is a bug, not a
     # mismatch, whatever the format says.
     with pytest.raises(ValueError, match="not valid for nvfp4"):
-        resolve("w2a2", "cutlass", "nvfp4", True)
+        resolve("w2a2", "cutlass", "nvfp4", True, explicit=True)
 
 
 def test_unknown_weight_format_raises():
     with pytest.raises(ValueError, match="unknown prefill weight format"):
-        resolve("w4a16", "cutlass", "int2", True)
+        resolve("w4a16", "cutlass", "int2", True, explicit=True)
 
 
 def test_unknown_requested_mode_raises(monkeypatch):

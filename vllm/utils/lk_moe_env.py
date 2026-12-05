@@ -325,7 +325,8 @@ def engine_quant_supported(
 
 
 def resolve_gpu_prefill_quant(
-    requested: str, engine: str, weight_format: str, is_sm120: bool
+    requested: str, engine: str, weight_format: str, is_sm120: bool,
+    *, explicit: bool,
 ) -> str:
     """The mode this layer runs. Pure table, no policy, no probing.
 
@@ -334,16 +335,19 @@ def resolve_gpu_prefill_quant(
     a mode the engine does not implement on this device.  The second used to warn
     and fall back to the safe mode, which is how a recipe silently loses its
     precision knob and keeps looking healthy.
+
+    `explicit` is whether the recipe set the knob: only a set knob is a request
+    that some layer's weights can be at odds with.
     """
     fmt = (weight_format or "").lower()
     if fmt not in _PREFILL_QUANT_BY_FORMAT:
         raise ValueError(f"unknown prefill weight format {weight_format!r}")
     if fmt not in _QUANT_KNOB_FORMATS:
-        # Not the case the doctrine forbids: the recipe was never talking about
-        # this layer, so running it as is trades away nothing it asked for.
+        # Not the case the doctrine forbids: the recipe was not talking about this
+        # layer, so only a recipe that named the knob has anything to be told.
         safe = _PREFILL_QUANT_BY_FORMAT[fmt]
         key = (requested, fmt)
-        if requested != safe and key not in _PREFILL_QUANT_NOTED:
+        if explicit and key not in _PREFILL_QUANT_NOTED:
             _PREFILL_QUANT_NOTED.add(key)
             warnings.warn(
                 f"LK_GPU_PREFILL_QUANT={requested} does not address {fmt} expert "
@@ -373,7 +377,8 @@ def resolve_gpu_prefill_quant(
 def resolve_layer_prefill_quant(weight_format: str, engine: str) -> str:
     """Resolve the knob for one layer (device capability read here, once)."""
     return resolve_gpu_prefill_quant(
-        get_gpu_prefill_quant(), engine, weight_format, is_sm120_device()
+        get_gpu_prefill_quant(), engine, weight_format, is_sm120_device(),
+        explicit=envs.LK_GPU_PREFILL_QUANT.is_set(),
     )
 
 
