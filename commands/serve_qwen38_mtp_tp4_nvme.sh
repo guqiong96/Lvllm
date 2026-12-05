@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # qwen38_mtp_tp4_nvme — lvllm mirror of launch/sglang_serve_qwen38_mtp_tp4_nvme.sh (lsglang 1.7.3).
+# --max-model-len -1 auto-fits context to allocatable KV.
 #
-# Flags are the vLLM spellings of the sglang reference knobs; budgets are
-# copied verbatim. --max-model-len -1 auto-fits context to allocatable KV.
+# PLE rows are served from the checkpoint shards here instead of a spilled
+# table, so the reference's NVMe budget knobs would have nothing to size.
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_mtp_tp4_nvme.log
@@ -29,8 +30,6 @@ LK_GPU_RESIDENT_MOE_LAYERS="" \
 LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
 LK_POOL_SLOTS=69 \
 LK_POOL_LOG=0 \
-LK_NVME_DIRECT=1 \
-LK_NVME_CACHE_MB=4096 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
 /home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
@@ -46,6 +45,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "mode": "VLLM_COMPILE"}' \
+  --engram-config '{"disk_offload": true}' \
   --dtype bfloat16 \
   --tool-call-parser qwen3_xml \
   --reasoning-parser qwen3 \
