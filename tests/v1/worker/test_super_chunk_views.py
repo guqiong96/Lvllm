@@ -23,6 +23,9 @@ So the checks here are about length and provenance rather than values:
 from __future__ import annotations
 
 import dataclasses
+import inspect
+import re
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -230,6 +233,48 @@ def test_a_field_the_batch_owns_is_shared_and_not_copied():
     assert child.decode_query_len == meta.decode_query_len
 
 
+def _fields_the_view_names(metadata) -> set[str]:
+    # The keyword targets of the replace() call the registered view builds with.
+    view = super_chunk_view._VIEWS[type(metadata).__name__]
+    return set(re.findall(r"^\s+([a-z_0-9]+)=", inspect.getsource(view), re.M))
+
+
+def _assert_every_field_is_accounted_for(metadata) -> None:
+    cls = type(metadata)
+    source = inspect.getsource(super_chunk_view._VIEWS[cls.__name__])
+    for field in dataclasses.fields(cls):
+        accounted = (
+            _fields_the_view_names(metadata)
+            | set(cls._request_valued)
+            | set(cls._BATCH_OWNED)
+        )
+        assert field.name in accounted, (
+            f"{cls.__name__}.{field.name} is named by no child view and declared "
+            "neither request-valued nor batch-owned, so replace() hands the child "
+            "the parent's value with nobody having decided that it may")
+        value = getattr(metadata, field.name)
+        if type(value).__name__ in super_chunk_view._VIEWS:
+            assert field.name in _fields_the_view_names(metadata) and (
+                "view_metadata(" in source), (
+                f"{cls.__name__}.{field.name} is itself viewable metadata: naming "
+                "it is not enough, the view has to cut it or its rows stay the "
+                "parent's")
+
+
+def test_the_inventory_accounts_for_every_field_of_both_metadata_types():
+    """A field added after the views were written is the one way this design fails
+    quietly, because replace() carries the parent's value into every child."""
+    _assert_every_field_is_accounted_for(_indexer_batch([2400, 800])[0])
+    _assert_every_field_is_accounted_for(_main_batch([3000, 1]))
+    # Control: the sweep only passes because the declarations name those fields,
+    # so dropping one is caught rather than inherited.
+    with (
+        patch.object(QSAIndexerMetadata, "_BATCH_OWNED", ("decode_query_len",)),
+        pytest.raises(AssertionError, match="declared neither"),
+    ):
+        _assert_every_field_is_accounted_for(_indexer_batch([2400, 800])[0])
+
+
 def test_a_childs_work_list_names_requests_the_child_can_look_up():
     """Its request column indexes arrays that are the child's, so it must hold a
     child row: a parent row number either misses the bound or selects another
@@ -269,6 +314,10 @@ def test_a_child_rebases_every_field_whose_values_are_request_rows(inner: int):
     assert QSAIndexerMetadata._request_valued, (
         "no field is declared request-valued: either the metadata lost the "
         "declaration or a kernel stopped indexing by request")
+    parent = {
+        name: getattr(meta, name).clone()
+        for name in QSAIndexerMetadata._request_valued
+    }
     for _lo, _hi, rows, child in _children(
             meta, _cuts(sum(query_lens), inner), prefilling):
         for name in QSAIndexerMetadata._request_valued:
@@ -278,6 +327,16 @@ def test_a_child_rebases_every_field_whose_values_are_request_rows(inner: int):
                 f"{name} of a child over rows {rows} still names parent requests "
                 f"{sorted(set(named[unaddressable].tolist()))}: a view re-bases "
                 "every field the metadata declares request-valued")
+            expected = [
+                rows.index(r) if r in rows else -1
+                for r in parent[name][:, 0].tolist()
+            ]
+            assert named.tolist() == expected, (
+                f"{name} of a child over rows {rows} is not the parent's list "
+                "re-based item by item")
+            assert torch.equal(getattr(child, name)[:, 1], parent[name][:, 1]), (
+                f"{name}'s second column moved: only its first column names a "
+                "request")
 
 
 def test_the_main_metadata_keeps_the_steps_kernel_config_scalar():
@@ -310,9 +369,16 @@ def test_the_children_tile_every_rows_rows_and_prefix(inner: int):
             f"the child of [{lo},{hi}) carries an empty request row: {bounds}")
         assert rows == list(range(rows[0], rows[0] + len(rows))), (
             f"a window overlaps a non-contiguous run of rows: {rows}")
-        assert torch.equal(child.token_to_req,
-                           meta.token_to_req[lo:hi] - rows[0]), (
-            "the child's row index is not the parent's minus its first row, so "
+        rows_of_token = torch.tensor(
+            [b - a for a, b in zip(bounds, bounds[1:])], dtype=torch.long)
+        assert torch.equal(
+            child.token_to_req,
+            torch.repeat_interleave(
+                torch.arange(len(rows), dtype=child.token_to_req.dtype),
+                rows_of_token,
+            ),
+        ), (
+            "the child's row index does not follow its own query_start_loc, so "
             "the block table it indexes no longer lines up")
         for position, r in enumerate(rows):
             rows_in_child = min(hi, ends[r]) - max(lo, starts[r])

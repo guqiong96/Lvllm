@@ -753,6 +753,13 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Fields whose VALUES are request rows.  A child view has to re-base these: no
     # sweep of shapes can tell that an axis lives in values rather than in an axis.
     _request_valued: ClassVar[tuple[str, ...]] = ("k_work_metadata",)
+    # Batch-level scalars a child inherits unchanged; a field that is neither this
+    # nor request-valued has to be named by the child view itself.
+    _BATCH_OWNED: ClassVar[tuple[str, ...]] = (
+        "compress_ratio",
+        "decode_query_len",
+        "storage_block_size",
+    )
 
 
 class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):

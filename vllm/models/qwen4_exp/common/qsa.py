@@ -23,6 +23,10 @@ class Qwen4ExpQSAMetadata(AttentionMetadata):
     max_query_len: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    # Declared empty so the inventory fails when a new field is neither
+    # request-valued nor named by the child view.
+    _request_valued: ClassVar[tuple[str, ...]] = ()
+    _BATCH_OWNED: ClassVar[tuple[str, ...]] = ()
 
 
 class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
