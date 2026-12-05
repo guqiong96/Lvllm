@@ -134,15 +134,34 @@ def _view_qsa_main(meta: Any, lo: int, hi: int, req_rows: list[int],
     )
 
 
+def _child_work_list(work: torch.Tensor, req_rows: list[int]) -> torch.Tensor:
+    """Re-base the request column of the compression work list onto child rows.
+
+    Every other array that pass reads is the child's, and the copy orders the read
+    after the batch's fill on the same stream.
+    """
+    child = work.clone()
+    if not req_rows:
+        child[:, 0] = -1
+        return child
+    rows = torch.tensor(req_rows, dtype=work[:, 0].dtype, device=work.device)
+    named = work[:, 0] >= 0
+    req = work[:, 0].clamp_min(0)
+    pos = torch.searchsorted(rows, req).clamp(max=rows.numel() - 1)
+    owned = named & (rows[pos] == req)
+    child[:, 0] = torch.where(owned, pos, torch.full_like(req, -1))
+    return child
+
+
 def _view_qsa_indexer(meta: Any, lo: int, hi: int, req_rows: list[int],
                      row_prefilling: list[bool] | None) -> Any:
     """Qwen3.8 QSA indexer metadata.
 
-    ``k_work_metadata`` is the parent's: the work list is batch-wide and the
-    pass that owns a group's final token writes the same slot the earlier pass
-    would (SGLang's ``build_super_chunk_children`` does the same). The visible
-    bound is recomputed from each child row's own prefix, so a query cannot see
-    compressed blocks past its slice.
+    ``k_work_metadata`` keeps the batch's item list but with its request column
+    re-based onto child rows: the list is batch-wide, yet every array the pass
+    looks up with that column is the child's.  The visible bound is recomputed from
+    each child row's own prefix, so a query cannot see compressed blocks past its
+    slice.
     """
     token_slice = slice(lo, hi)
     seq_lens = _child_seq_lens(meta.seq_lens, meta.query_start_loc, lo, hi, req_rows)
@@ -172,6 +191,7 @@ def _view_qsa_indexer(meta: Any, lo: int, hi: int, req_rows: list[int],
         common_slot_mapping=meta.common_slot_mapping[token_slice],
         seq_lens=seq_lens,
         query_start_loc=qsl.to(meta.query_start_loc.device),
+        k_work_metadata=_child_work_list(meta.k_work_metadata, req_rows),
         token_to_req=token_to_req,
         logical_positions=logical,
         visible_blocks=visible,

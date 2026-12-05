@@ -750,6 +750,9 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Key rows per physical cache block.
     storage_block_size: int
     compress_ratio: int
+    # Fields whose VALUES are request rows.  A child view has to re-base these: no
+    # sweep of shapes can tell that an axis lives in values rather than in an axis.
+    _request_valued: ClassVar[tuple[str, ...]] = ("k_work_metadata",)
 
 
 class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):

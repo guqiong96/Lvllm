@@ -225,12 +225,59 @@ def test_the_common_slot_mapping_of_a_child_is_the_childs_rows():
 def test_a_field_the_batch_owns_is_shared_and_not_copied():
     meta, prefilling = _indexer_batch([2400, 800])
     _lo, _hi, _rows, child = _children(meta, [(1024, 3200)], prefilling)[0]
-    assert child.k_work_metadata is meta.k_work_metadata, (
-        "the compression work list is the batch's: a child with a copy of it "
-        "loses the passes that own rows outside the child")
     assert (child.compress_ratio, child.storage_block_size) == (
         meta.compress_ratio, meta.storage_block_size)
     assert child.decode_query_len == meta.decode_query_len
+
+
+def test_a_childs_work_list_names_requests_the_child_can_look_up():
+    """Its request column indexes arrays that are the child's, so it must hold a
+    child row: a parent row number either misses the bound or selects another
+    request's token range."""
+    meta, prefilling = _indexer_batch([1024, 1024, 1024])
+    meta.k_work_metadata = torch.tensor(
+        [[r, g] for r in range(3) for g in (0, 1)], dtype=torch.int32)
+    for _lo, _hi, rows, child in _children(meta, _cuts(3072, 1024), prefilling):
+        named = child.k_work_metadata[:, 0]
+        unaddressable = (named >= 0) & (named >= child.query_start_loc.numel() - 1)
+        assert int(unaddressable.sum()) == 0, (
+            f"a child over rows {rows} was told to look up request "
+            f"{named[unaddressable].tolist()} in a "
+            f"{child.query_start_loc.numel()}-entry query_start_loc")
+    _lo, _hi, rows, child = _children(meta, [(1024, 2048)], prefilling)[0]
+    assert rows == [1]
+    assert child.k_work_metadata[:, 0].tolist() == [-1, -1, 0, 0, -1, -1], (
+        "a child keeps the items its own rows own, re-based, and hands the rest to "
+        "the sentinel the pass already skips")
+    _lo, _hi, _rows, whole = _children(meta, [(0, 3072)], prefilling)[0]
+    assert whole.k_work_metadata[:, 0].tolist() == [0, 0, 1, 1, 2, 2], (
+        "control: a view of every row is the batch itself, so nothing moves")
+
+
+@pytest.mark.parametrize("inner", (1024, 1600, 3200))
+def test_a_child_rebases_every_field_whose_values_are_request_rows(inner: int):
+    """The token-axis sweep reads an axis off a shape; this one reads the axes the
+    metadata declares, because a request row shows up only in values."""
+    query_lens = [1024, 1024, 1024]
+    meta, prefilling = _indexer_batch(query_lens)
+    num_reqs = meta.query_start_loc.numel() - 1
+    for name in QSAIndexerMetadata._request_valued:
+        field = getattr(meta, name)
+        # A legal parent list: what this sweeps is the view's handling of the field,
+        # not the builder's, so the parent has to name requests it really has.
+        field[:, 0] = torch.arange(field.shape[0], dtype=field.dtype) % num_reqs
+    assert QSAIndexerMetadata._request_valued, (
+        "no field is declared request-valued: either the metadata lost the "
+        "declaration or a kernel stopped indexing by request")
+    for _lo, _hi, rows, child in _children(
+            meta, _cuts(sum(query_lens), inner), prefilling):
+        for name in QSAIndexerMetadata._request_valued:
+            named = getattr(child, name)[:, 0]
+            unaddressable = (named >= 0) & (named >= len(rows))
+            assert int(unaddressable.sum()) == 0, (
+                f"{name} of a child over rows {rows} still names parent requests "
+                f"{sorted(set(named[unaddressable].tolist()))}: a view re-bases "
+                "every field the metadata declares request-valued")
 
 
 def test_the_main_metadata_keeps_the_steps_kernel_config_scalar():
