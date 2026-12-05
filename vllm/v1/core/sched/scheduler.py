@@ -165,15 +165,8 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
-        # Super-chunk: the scheduler admits up to SUB_M tokens per step
-        # (SGLang parity) while chunked prefill keeps `inner` =
-        # max_num_batched_tokens. Attention, the recurrent layers, and the
-        # model-level indexers walk that step in inner-sized slices (the plan
-        # in vllm/v1/worker/gpu/super_chunk_plan.py); lk_moe alone consumes
-        # the whole SUB_M batch, so its H2D staging still happens once per
-        # layer. Dense projections and the residual stream stay SUB_M-wide —
-        # that is the remaining difference from SGLang's whole-forward
-        # slicing (see docs/super_chunk_port.md).
+        # Super-chunk: a step admits up to SUB_M tokens; every component but
+        # lk_moe walks it in inner-wide slices (see super_chunk_plan.py).
         self.super_chunk_inner = self.scheduler_config.max_num_batched_tokens
         self.super_chunk_size = get_super_chunk_size()
         if self.super_chunk_size > self.super_chunk_inner:
@@ -694,8 +687,7 @@ class Scheduler(SchedulerInterface):
         # at the block boundary.
         block_floored = junction // block_size * block_size
         # Past the prompt the manager writes nothing, so fall back to the
-        # block-floored stop rather than dropping it: a resumed request replaying
-        # output tokens can still observe a junction there.
+        # block floor, not drop it: replayed output can still hit a junction.
         junction_stop = (
             junction
             if self.mamba_shared_prefix_checkpoint
@@ -1014,13 +1006,8 @@ class Scheduler(SchedulerInterface):
                         and request.is_prefill_chunk
                         and request.num_in_flight_tokens > 0
                     ):
-                        # The only victim is this prefill itself and its own
-                        # in-flight step will free blocks when it settles
-                        # (async scheduling allocates the next chunk before
-                        # the current one is accounted). Skip this step
-                        # instead of preempting self: a self-preempt resets
-                        # num_computed_tokens and recomputes the whole
-                        # prefill every step (livelock on tight pools).
+                        # Only victim is this prefill; its in-flight step frees
+                        # blocks soon; a self-preempt recomputes it forever.
                         defer_self_prefill = True
                         break
 
@@ -1424,10 +1411,8 @@ class Scheduler(SchedulerInterface):
                         request, KV_FETCH_WAITING_TO_START if load_kv_async else None
                     )
                 else:
-                    # KVTransfer: WAITING reqs have num_computed_tokens > 0
-                    # after async KV recvs are completed. A streaming-input
-                    # session resumes here too, carrying whatever media its
-                    # latest chunk added, so this branch needs the same gate.
+                    # WAITING reqs here have num_computed_tokens > 0: async KV
+                    # recv done, or a streaming session resuming with media.
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
@@ -1646,13 +1631,8 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
-                    # Block-capacity feedback: the chunk size was picked from
-                    # the token budget alone, but per-token block cost is
-                    # governed by the finest-grained cache groups (small
-                    # sliding-window block sizes). Shrink to the largest
-                    # block-feasible chunk and retry once; without this the
-                    # scheduler retries the same infeasible chunk every step
-                    # (livelock on long prefills with tight pools).
+                    # Chunk size came from the token budget; block cost from
+                    # the finest cache groups: shrink once, else livelock.
                     if (
                         not load_kv_async
                         and not pad_spec_decode
@@ -1929,9 +1909,8 @@ class Scheduler(SchedulerInterface):
 
         kv_connector_block_state = None
         if self.connector is not None:
-            # Any request scheduled this step can become a connector job now,
-            # not only the ones that were allocated blocks: a store save lands
-            # on the step that fills a block, which allocated none.
+            # Any scheduled request can become a connector job: a store save
+            # lands on the step that fills a block, which allocated none.
             block_state_req_ids = set(num_scheduled_tokens)
             block_state_req_ids.update(
                 req_id for req_id in boundary_state_offloads if req_id in self.requests

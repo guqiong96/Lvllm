@@ -791,8 +791,7 @@ class MambaSpecDecodeGPUContext:
     replayssm: ReplaySSMModelContext | None = None
 
     # Debug only ([state-copy]): the states and block tables a pass copied.
-    # The class is a slots dataclass, so the probe's fields have to be declared
-    # rather than set on the instance.
+    # The class is a slots dataclass, so the probe's fields must be declared.
     _dbg_states: list = dataclasses.field(default_factory=list, repr=False)
     _dbg_block_tables: list = dataclasses.field(default_factory=list, repr=False)
 

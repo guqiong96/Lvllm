@@ -236,10 +236,8 @@ def _install_nan_stage_probe(model) -> None:
     keys = (
         "embed",
         "norm",
-        # lm_head sits between the last hooked module and the logits: hooking it
-        # is what separates "the hidden row went bad" from "the sampler read a
-        # row nobody wrote" (2026-11-13, qwen38_tp2_3090: logits all-NaN on the
-        # row right after 3200 computed tokens).
+        # lm_head sits between the last hooked module and the logits, so it
+        # separates a bad hidden row from a row nobody ever wrote.
         "lm_head",
         "lmhead",
         "logits",
@@ -255,10 +253,8 @@ def _install_nan_stage_probe(model) -> None:
 
     def make_hook(cls_name: str, mod_name: str):
         def hook(module, inputs, output):
-            # Shape trace (VLLM_DEBUG_NAN_SHAPES): a module that returns fewer
-            # rows than it was given leaves the rest of the full-width buffer
-            # unwritten, which is how qwen38_tp2_3090's prompt-logprobs saw NaN
-            # from row 1024 on while no module reported a non-finite value.
+            # Shape trace (VLLM_DEBUG_NAN_SHAPES): a module returning fewer
+            # rows than it was given leaves the rest of the buffer unwritten.
             if os.environ.get("VLLM_DEBUG_NAN_SHAPES"):
                 src = inputs[0] if inputs else None
                 dst = output[0] if isinstance(output, tuple) else output
@@ -305,12 +301,8 @@ def _install_nan_stage_probe(model) -> None:
                 f"dtype={tensor.dtype} bad={int(bad.sum())} rows={rows}",
                 flush=True,
             )
-            # The NaN is a symptom; the question is whether the rows that go
-            # bad already arrived with an abnormal magnitude (upstream never
-            # wrote them, they hold allocator garbage) or arrived sane and the
-            # block overflowed them here. Print the block's INPUT row amax for
-            # a few rows around the first bad one plus the whole-batch median,
-            # which separates those two cases in one line.
+            # Input amax separates garbage rows (nobody wrote them) from rows
+            # this module overflowed; the median covers the whole batch.
             src = inputs[0] if inputs else None
             if _torch.is_tensor(src) and src.is_floating_point() and src.ndim >= 2:
                 with _torch.no_grad():
@@ -332,11 +324,8 @@ def _install_nan_stage_probe(model) -> None:
 
     for mod_name, module in model.named_modules():
         cls_name = type(module).__name__
-        # A decoder layer itself is hooked too: its submodules can all be clean
-        # while the layer's output is not, because the residual add and the
-        # slice stitching happen outside them (qwen38_tp2_3090, 2026-11-13:
-        # layer 1's input had 9 non-finite rows starting exactly at the slice
-        # boundary while no layer-0 submodule reported anything).
+        # A decoder layer itself is hooked too: the residual add and the slice
+        # stitching happen outside its submodules, which can all be clean.
         is_layer = (
             mod_name.count(".") == 3
             and ".layers." in mod_name
@@ -368,10 +357,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
-        # The region that holds pool cells is booked by the target model's first
-        # MoE layer, and the draft is built after it, so its cell count has to be
-        # declared now -- otherwise a draft layer joins a region sized for the
-        # main stack alone.
+        # The pool-cell region is booked by the target model's first MoE layer,
+        # and the draft is built after it, so its cells must be declared now.
         record_spec_draft_pool_cells(
             self.speculative_config,
             vllm_config.model_config.get_num_layers(vllm_config.parallel_config),
@@ -404,25 +391,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             else None
         )
         self.max_model_len = self.model_config.max_model_len
-        # Forward width: the scheduler admits a super-chunk (SUB_M) per step,
-        # so token-axis buffers span max(inner, SUB_M). Non-MoE components
-        # loop their temporaries at inner (max_num_batched_tokens) inside the
-        # step; lk_moe consumes the full SUB_M batch.
+        # Forward width: a step admits a super-chunk (SUB_M), so token-axis
+        # buffers span max(inner, SUB_M); only lk_moe consumes the whole step.
         from vllm.utils.lk_moe_env import get_forward_token_width
 
         self.max_num_tokens = get_forward_token_width(
             self.scheduler_config.max_num_batched_tokens
         )
         self.super_chunk_inner = self.scheduler_config.max_num_batched_tokens
-        # Cut alignment for the super-chunk plan: a backend that compresses N
-        # tokens into one index entry (QSA) can only start a slice on its own
-        # grid. Read it from the model config, not from a constant.
+        # Cut alignment: a backend compressing N tokens into one entry
+        # can only start a slice on its own grid, read from the model config.
         from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 
-        # Cut alignment (SGLang: the primary backend's compression ratio). Two
-        # sources, same grid: the per-layer ratios of the DeepSeek-V4 family and
-        # the QSA indexer's ratio (Qwen3.8 reads it as
-        # ``config.indexer_compress_ratio``). No attribute means no compression.
+        # Cut alignment is the primary backend's compression ratio. Sources
+        # on the same grid: V4's per-layer ratios, indexer_compress_ratio.
         text_config = self.model_config.hf_text_config
         ratios = [
             int(r or 1) for r in (get_compress_ratios(text_config) or [])
@@ -1130,13 +1112,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
         elif self.speculator is not None and not is_profile:
-            # Shrink the dummy only when it is not the memory profile. The draft
-            # prefill materializes [tokens, hidden] in fp32 inside its RMSNorm,
-            # so its peak scales with the token count: measuring a smaller batch
-            # than serving runs left the KV cache sized as if the draft peak were
-            # ~1.2 GiB smaller, and the first real 32K prefill then OOMed
-            # (Qwen3.8 + MTP, 2x3090, 2026-11-13: "Tried to allocate 1.22 GiB" in
-            # mtp.py -> rms_norm). The profile must see what serving will do.
+            # Shrink the dummy only outside the profile: the draft's peak
+            # is [tokens, hidden] in fp32, so it scales with the token count.
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
             # Every request needs its query tokens plus its draft slots.
@@ -1267,18 +1244,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # they would burn the budget before a real prompt ever lands.
             and input_batch.num_tokens <= 8192
         ):
-            # Separates "the model never wrote the row the sampler reads" from
-            # "the row is fine and lm_head produced NaN": the sampler only ever
-            # sees logits, so the check has to happen at this selection.
-            # Measured need: qwen38_tp2_3090 returns 400 nan for a >=3520-token
-            # prompt once the process has served anything, with `computed=3200`
-            # (2 x mamba block) on the failing step.
+            # The sampler only sees logits, so this selection is where an
+            # unwritten row is told apart from an lm_head NaN.
             import torch as _t
 
             if not _t.cuda.is_current_stream_capturing():
-                # Magnitude first: an overflow inside lm_head turns a finite row
-                # into +inf logits, and log_softmax then yields NaN for every
-                # entry -- which is what the sampler reports.
+                # Magnitude first: an lm_head overflow turns a finite row into
+                # +inf logits, and log_softmax makes every entry NaN.
                 with _t.no_grad():
                     _amax = sample_hidden_states.detach().float().abs().amax(dim=-1)
                     print(
@@ -1957,21 +1929,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         `inner`; anything else is a plain step. It is not a capability probe:
         a batch that looks like a wide prefill but cannot be planned raises.
         """
-        # A profiling dummy run must exercise the same path serving does: it
-        # used to be skipped here, so the measured peak was one SUB_M-wide
-        # forward while runtime walks the plan's slices -- qwen38 on 2x5060Ti
-        # reserved 2.83 GiB of transient for a path it never runs. Only a run
-        # that will be captured is refused, because a FULL graph replays one
-        # shape and cannot walk slices.
+        # A profiling dummy walks the same path as serving; only a run
+        # to be captured is refused: a FULL graph cannot walk slices.
         if dummy_run:
-            # `has_prefill` cannot be used for a dummy batch: the factory
-            # hard-codes it to False (input_batch.py:216), so the check below
-            # never fired for profiling and silently un-did this fix
-            # (bd99752dc7) -- the 2x5060Ti peak stayed at 2.83 GiB for SUB_M
-            # 32768 and dropped to 1.48 GiB at 16384, i.e. it tracked the wide
-            # row count, which a slice walk does not do. For a dummy batch the
-            # prefill test is the shape: a wide dummy has >1 token per request,
-            # a uniform-decode dummy has exactly one.
+            # has_prefill is always False for a dummy batch, so the
+            # test is the shape: >1 token per request, one for uniform decode.
             if input_batch.num_tokens <= input_batch.num_reqs:
                 return None
         elif not input_batch.has_prefill:
@@ -2008,9 +1970,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 flush=True,
             )
         if not plan.active:
-            # A batch wider than inner must have at least two slices; one slice
-            # here would run every component at the full admitted width while
-            # the caller still asked for the super-chunk.
+            # A batch wider than inner must have at least two slices: one slice
+            # would run every component at the full admitted width.
             raise ValueError(
                 f"super-chunk plan for {plan.num_tokens} tokens with "
                 f"inner={self.super_chunk_inner} produced a single slice"
@@ -2377,11 +2338,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs_padded=input_batch.num_reqs_after_padding,
             )
 
-        # Super-chunk plan for this step: the scheduler admitted at most
-        # LK_GPU_PREFILL_SUB_M tokens while every component but the lk_moe MoE
-        # walks `inner` (--max-num-batched-tokens) slices. Built before the
-        # attention metadata so the per-slice narrowing sees it, and reused by
-        # the forward context below.
+        # The step's plan: SUB_M admitted, `inner`-wide slices for everything
+        # but lk_moe. Built before the attention metadata, reused by the ctx.
         self._super_chunk_plan = self._build_super_chunk_plan(
             input_batch,
             dummy_run,
@@ -2582,10 +2540,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     super_chunk_plan is not None
                     and is_super_chunk_slice_forward()
                 ):
-                    # Walk the plan instead of one SUB_M-wide call: every
-                    # token-axis buffer a layer materializes then spans inner
-                    # rows, which is what the design promises and what keeps
-                    # the profile peak down (the reference runs the same way).
+                    # Walk the plan, not one SUB_M-wide call, so every buffer a
+                    # layer materializes spans inner rows, not SUB_M.
                     from vllm.forward_context import get_forward_context
 
                     total = input_batch.num_tokens_after_padding
@@ -2621,9 +2577,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
                     )
                 elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
-                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
-                    # PIECEWISE after the cudagraph manager exists.
+                    # The PIECEWISE graph (compiled PW or breakable cudagraph)
+                    # is chosen inside run_pw_graph, once the manager exists.
                     assert self.cudagraph_manager is not None
                     model_output = self.cudagraph_manager.run_pw_graph(
                         self.model, model_inputs

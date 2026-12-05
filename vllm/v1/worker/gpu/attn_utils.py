@@ -572,9 +572,8 @@ def build_attn_metadata(
             if (
                 attn_metadata_builder.supports_update_block_table
                 and isinstance(attn_group.kv_cache_spec, MambaSpec)
-                # The reuse path patches one metadata object in place; a
-                # super-chunk step needs one per slice, built from the narrowed
-                # metadata, so it always builds.
+                # The reuse path patches one metadata object in place; a super-
+                # chunk step needs one per slice, from the narrowed metadata.
                 and not (plan is not None and plan.active)
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))

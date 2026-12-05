@@ -16,9 +16,8 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 
-# Byte the satfinite fp32->e4m3 cast stores for a -inf pad slot (-448.0);
-# downstream logits kernels mask padded slots, the value only matters for
-# byte-identity with the fp8-native target's pad.
+# The satfinite fp32->e4m3 byte for a -inf pad slot (-448.0). Padded
+# slots are masked downstream; this only matters for byte-identity.
 _FP8_NEG_MAX_BYTE = 254
 
 
@@ -73,10 +72,8 @@ class PackSeqTritonKernel(VllmTritonJitKernel["PackSeqTritonKernel.CompileKey"])
         # out_ptr: row-major [B, Lmax, D]
         out_row_ptr = out_ptr + (pid_b * Lmax + off_t)[:, None] * D + off_d[None, :]
 
-        # Initialize with PAD. PAD_IS_UINT8 selects the pad tensor's dtype so
-        # integer-typed outputs (e.g. MXFP4 packed nibbles, ue8m0 scale bytes)
-        # get an exact-byte pad rather than going through an fp32→uint8 cast
-        # that's implementation-defined outside of value 0.
+        # PAD_IS_UINT8 gives integer outputs (MXFP4 nibbles, ue8m0 scales) an
+        # exact-byte pad, unlike an fp32->uint8 cast: undefined except for 0.
         d_mask = off_d[None, :] < D
         if PAD_IS_UINT8:
             pad_vals = tl.full([BLOCK_T, BLOCK_D], PAD_VALUE, tl.uint8)
@@ -196,10 +193,8 @@ def pack_seq_triton(
 
     """
     is_uint8 = x.dtype == torch.uint8
-    # Triton below SM89 cannot name fp8e4nv (pointer included): pack the raw
-    # bytes through the uint8 path instead and restore the dtype view at the
-    # end. Padded slots get the satfinite-cast byte of ``-inf`` (-448.0) so
-    # the result is byte-identical to what an fp8-native target stores.
+    # Triton below SM89 cannot name fp8e4nv (pointer included), so the raw
+    # bytes go through the uint8 path and pad slots take the -inf byte.
     emulate_fp8 = x.dtype == torch.float8_e4m3fn and not fp8_native_supported()
     if is_uint8:
         assert isinstance(pad_value, int) and 0 <= pad_value <= 255, (

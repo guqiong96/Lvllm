@@ -390,9 +390,8 @@ class AttentionGroup:
 
             builder = self.get_metadata_builder(ubatch_idx)
             if isinstance(self.kv_cache_spec, MambaSpec):
-                # Block grid only when this spec can export prefill checkpoints;
-                # otherwise the 2-block slicing would have the next slice resume
-                # from a state nothing wrote (all-NaN slice, 2026-11-12).
+                # Block grid only when the spec exports prefill checkpoints;
+                # else the next slice resumes from a state nothing wrote.
                 from vllm.v1.worker.gpu.super_chunk_plan import mamba_slice_bounds
 
                 mamba_bounds = mamba_slice_bounds(
@@ -452,12 +451,8 @@ class AttentionGroup:
                     )
                 )
                 row_offset += narrowed.num_reqs
-            # Build the whole-step metadata too and hand it over as the parent.
-            # A component that must see the whole batch (a recurrent layer, a
-            # convolution over the residual stream) asks for it through
-            # `super_chunk_parent`; without this entry those components silently
-            # fell back to the slice walk, which is why making them "run whole"
-            # changed nothing (qwen38_tp2_3090, 2026-11-13).
+            # The whole-step metadata goes in as the parent: a component that
+            # must see the whole batch asks for it via super_chunk_parent.
             parent = builder.build(
                 common_prefix_len,
                 self._with_kernel_block_table(common_attn_metadata, ubatch_idx),

@@ -549,9 +549,8 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
-            # Pin CuTeDSL's compile arch while cutlass is still unimported, so
-            # the DSL builds its singleton with this rank's arch instead of
-            # probing visible device 0 (mixed-arch TP groups differ per rank).
+            # Pin CuTeDSL's arch before cutlass is imported, so the DSL builds
+            # its singleton from this rank's arch, not visible device 0.
             from vllm.utils.cutedsl_arch import pin_cutedsl_arch
 
             pin_cutedsl_arch()
@@ -890,9 +889,8 @@ class Worker(WorkerBase):
             non_torch=profile_result.non_torch_increase,
             transient_headroom=profile_result.transient_peak_headroom,
             cudagraphs=cudagraph_memory_estimate,
-            # Upstream folded the opt-in gate into the estimate itself
-            # (it stays 0 unless VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS),
-            # so a nonzero estimate is exactly "the estimate was applied".
+            # Upstream folds the opt-in gate into the estimate itself, so a
+            # nonzero estimate is exactly "the estimate was applied".
             graphs_applied=bool(cudagraph_memory_estimate),
             kv=self.available_kv_cache_memory_bytes,
             tail=unrequested_memory,

@@ -55,10 +55,8 @@ from vllm.v1.kv_cache_interface import (
 _LAYER_TYPE_SWAONLY = "swaonly"
 _LAYER_TYPE_C4A = "c4a"
 _LAYER_TYPE_C128A = "c128a"
-# v4.1 ratio-1 / ratio-2 indexer layers: same indexer-path shape as C4A, but
-# their compressed page block is block_size // ratio, so each gets its own plan.
-# v4.1 builders classify layer types themselves (ratio 0 is SWA-only there); see
-# deepseek_v41/sparse_mla.py.
+# v4.1 ratio-1 / ratio-2 indexer layers match C4A's shape, but their
+# compressed page block is block_size // ratio, so each needs its own plan.
 _LAYER_TYPE_C1A = "c1a"
 _LAYER_TYPE_C2A = "c2a"
 
@@ -218,10 +216,8 @@ class DeepseekSparseSWAMetadata:
         None  # [num_prefill_tokens, 1, prefill_index_width]
     )
     prefill_swa_lens: torch.Tensor | None = None  # [num_prefill_tokens]
-    # In-image bidirectional visibility (vision variant): per-token counts of
-    # extra visible tokens to the left/right inside an image span. Indexed by
-    # absolute (decode-first) token position; only prefill rows are written.
-    # None when the model is text-only or the batch has no image spans.
+    # In-image bidirectional visibility (vision variant): extra visible
+    # tokens left/right, by absolute token position, prefill rows only.
     prefill_left_visible: torch.Tensor | None = None
     prefill_right_visible: torch.Tensor | None = None
     # SWA bounded replay: [num_reqs] lower bound of the positions a request's
@@ -295,9 +291,7 @@ class DeepseekSparseSWAMetadata:
         assert self.prefill_query_lens_cpu is not None
 
         # Whether the layer gathers a compressed-KV region into the prefill
-        # workspace. v4.0 callers keep the legacy default (ratio <= 1 means
-        # SWA-only); v4.1 passes has_compressed explicitly because its
-        # compress_ratio==1 layers DO have a full-length compressed cache.
+        # workspace; v4.1 ratio == 1 layers do, hence the flag.
         if has_compressed is None:
             has_compressed = compress_ratio > 1
 
@@ -406,10 +400,8 @@ class ComputePrefillMetadataKernel(
         # Context below replay_start has no window KV (SWA bounded replay).
         replay_start = tl.load(replay_start_ptr + num_decodes + safe_offset, mask=mask)
         visible_prefix = tl.maximum(prefix_len - replay_start, 0)
-        # A gather cannot reach before the sequence starts: clamp to seq_len.
-        # Measured 8512 for an 8000-token prompt (512 past the start), which
-        # made the gather kernel read block ids before row 0 and fault
-        # (dsv41 @ 2x3090, 2026-11-14).
+        # A gather cannot reach before the sequence starts; without the clamp
+        # it reads block ids before row 0 and faults.
         gather_len = tl.minimum(
             query_len + tl.minimum(visible_prefix, window_size - 1), seq_len
         )
@@ -569,9 +561,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.int32,
             device=self.device,
         )
-        # In-image visibility side buffers (vision variant only). The span
-        # CSR is uploaded per step from mm_req_doc_ranges; span capacity is
-        # bounded by max_tokens since each span holds at least one token.
+        # In-image visibility side buffers (vision variant). Span capacity is
+        # bounded by max_tokens because each span holds at least one token.
         if self.max_image_tokens > 0:
             self.left_visible = torch.zeros(
                 max_tokens, dtype=torch.int32, device=self.device
@@ -720,9 +711,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     token_offset=0,
                 )
 
-        # Vision variant: per-token in-image visibility for prefill tokens.
-        # Decode tokens are always past the image spans (spans are prefilled
-        # atomically), so the decode path above never needs them.
+        # Vision variant: in-image visibility applies to prefill rows only --
+        # decode tokens sit past the spans, which are prefilled atomically.
         prefill_left_visible: torch.Tensor | None = None
         prefill_right_visible: torch.Tensor | None = None
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
@@ -1023,9 +1013,6 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             result["prefill_seq_lens"] = seq_lens[num_decodes:]
             result["prefill_seq_lens_cpu"] = seq_lens_cpu[num_decodes:]
             if os.environ.get("VLLM_DEBUG_NAN_STAGES"):
-                # What the gather length is actually computed from. The probe
-                # read 8512 for an 8000-token prompt, so one of these inputs
-                # disagrees with the CPU side that sizes the workspace.
                 import torch as _tg
 
                 _q = (
@@ -1153,9 +1140,8 @@ def _compute_swa_indices_and_lens_kernel(
 
     pos = prefix_len + token_idx - query_start
     if HAS_IMAGE:
-        # In-image bidirectional visibility widens the window: the window
-        # starts up to max(left - (window - 1), 0) positions earlier and
-        # extends `right` positions past the query token.
+        # In-image bidirectional visibility widens the window: up to
+        # max(left - (window - 1), 0) earlier, `right` past the query.
         left = tl.load(left_visible_ptr + token_idx)
         right = tl.load(right_visible_ptr + token_idx)
     else:
@@ -1219,9 +1205,7 @@ class ComputeSWAIndicesAndLensKernel(
         block_size: int,
         max_image_tokens: int = 0,
     ) -> list[CompileKey]:
-        # Decode rows always use the plain causal window. Vision models widen
-        # prefill rows by max_image_tokens and additionally need the in-image
-        # bidirectional variant for batches that contain image spans.
+        # Decode rows keep the plain causal window; prefill widens for images.
         width_has_image = [(window_size, 0)]
         if max_image_tokens > 0:
             width_has_image += [

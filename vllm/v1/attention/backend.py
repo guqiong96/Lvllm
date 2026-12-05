@@ -1154,10 +1154,8 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
             "fp8_ds_mla",
             "nvfp4_ds_mla",
         ):
-            # NoPE MLA (pe_dim == 0, e.g. GLM-5.3-Flash): the ds_mla writer
-            # kernels keep the fixed 656B row geometry and a 64-wide rope
-            # span. Zero-filling the rope span is numerically exact for the
-            # rope-free kernel members, which never read those bytes.
+            # ds_mla writers keep the fixed 656B row geometry even for NoPE MLA
+            # (pe_dim == 0); zeroing the rope span is exact: nothing reads it.
             k_pe = k_pe.new_zeros((*k_pe.shape[:-1], 64))
 
         ops.concat_and_cache_mla(

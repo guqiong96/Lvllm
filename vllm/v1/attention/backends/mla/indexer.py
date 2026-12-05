@@ -102,13 +102,8 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
             )
         return True
     if use_fp4:
-        # The MXFP4 indexer needs the packed FP4 conversion
-        # (cvt.rn.satfinite.e2m1x2.f32), available on Blackwell datacenter
-        # (sm_10x) and consumer (sm_12x) as an arch-accelerated/family feature.
-        # The CuTeDSL index-q kernel targets sm_1xxa (the cutlass DSL appends
-        # "a" for major>=9), so sm_120/sm_121 compile it (verified). is_family
-        # compares major only, so family(120) covers both sm_120 and sm_121.
-        # Mirrors sglang's enable_deepseek_v4_fp4_indexer gated by is_sm120.
+        # MXFP4 needs the packed FP4 cvt instruction, on the sm_10x and sm_12x
+        # families; is_family compares major, so 120 also covers 121.
         if not (
             current_platform.is_device_capability_family(100)
             or current_platform.is_device_capability_family(120)
@@ -150,10 +145,8 @@ class PrepareUniformDecodeKernel(
         req_id = idx // max_decode_len
         local_idx = idx % max_decode_len
 
-        # Compute number of KVs attended to by this token. Padding requests have
-        # seq_len == 0, which would otherwise make the first token of each padded
-        # request negative (e.g. next_n=2 gives 0-2+0+1 = -1). Downstream kernels
-        # read these as uint32, turning -1 into ~4e9.
+        # Padding requests have seq_len == 0, so the first token's count
+        # would go negative and kernels read it as uint32 (~4e9).
         seq_len = tl.load(seq_lens_ptr + req_id)
         per_token_seq_len = tl.maximum(seq_len - max_decode_len + local_idx + 1, 0)
         tl.store(decode_seq_lens_ptr + idx, per_token_seq_len)
@@ -333,12 +326,8 @@ class DeepseekV41IndexerBackend(DeepseekV4IndexerBackend):
             current_platform.is_device_capability_family(120)
             or current_platform.is_device_capability_family(121)
         ):
-            # v4.1 pins indexer caches per group to 64 * compress_ratio tokens
-            # so the paged-MQA kernel always sees a 64-row page (DeepGEMM on
-            # arch 12 + fp8 requires block_kv == 64; #59203's 128 assert is
-            # avoided because the kernel page equals the storage page).
-            # Accept any 64-multiple so no physical split is needed, which
-            # the packed BLHNC layout cannot do.
+            # Each group holds 64 * compress_ratio tokens: DeepGEMM fp8 on arch
+            # 12 needs block_kv == 64; the packed BLHNC layout cannot split.
             return [MultipleOf(64)]
         return [64 if current_platform.is_device_capability_family(90) else 128]
 
@@ -1239,9 +1228,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             else self.cp_kv_cache_interleave_size
         )
 
-        # Pre-allocate buffers for CUDA graph compatibility. The logical kernel
-        # page size is selected after builder construction, so ratio-1 layers
-        # can also need the remapped slot buffer.
+        # Sized for CUDA graph capture. The kernel page size is chosen after
+        # construction, so even ratio-1 layers may need the slot buffer.
         self.compressed_slot_mapping_buffer = torch.zeros(
             (token_budget,),
             dtype=torch.int64,
@@ -1463,9 +1451,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         first_rows = row_bounds[:-1]
         # Each request's context, padded to whole DCP shards.
         seq_lens = row_shard_rows[first_rows] * self.dcp_world_size
-        # Every rank holds a full-size chunk of a split request (shorter ones
-        # are replicated), so rows x longest row is the same on every rank,
-        # whichever row holds the short tail.
+        # Every rank holds a full-size chunk of a split request, so rows x the
+        # longest row is the same on every rank, whichever row holds the tail.
         row_query_lens = row_query_lens_cpu.numpy()
         query_lens = np.diff(row_bounds) * np.maximum.reduceat(
             row_query_lens, first_rows
@@ -1605,10 +1592,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 query_start_loc,
                 seq_lens,
                 indexer_block_table,
-                # Upstream semantics: the compressed states that share one
-                # block-table column. num_states already reflects the cache's
-                # block size in compressed units (a second /compress_ratio
-                # walked the table with a 4x-too-small page pitch).
+                # num_states is already in compressed units: states sharing one
+                # block-table column; dividing again shrinks the page pitch.
                 self.kv_cache_spec.num_states,
                 self.compress_ratio,
                 out=self.compressed_slot_mapping_buffer,
@@ -1711,10 +1696,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             req_idx = None
             shard_rows = None
             if self.use_pcp and self.dcp_world_size > 1:
-                # The gathered KV must be packed identically on every PCP rank:
-                # chunk by request from its DCP shard rows, which every rank
-                # holds. A dummy batch bypasses the PCP manager and has one
-                # row per request, so its own extent is the request's.
+                # The gathered KV must pack identically on every PCP rank: it
+                # chunks by request, from DCP shard rows every rank holds.
                 req_idx = common_attn_metadata.req_idx
                 if req_idx is None:
                     req_idx = np.arange(num_reqs)

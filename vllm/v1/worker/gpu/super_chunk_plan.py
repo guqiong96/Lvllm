@@ -148,10 +148,8 @@ def compute_token_bounds(
         ordered = sorted(set(snapped))
 
     bounds: list[tuple[int, int]] = []
-    # Snapping a cut down to its ratio grid can widen the slice before it by up
-    # to cut_align - 1 rows (the reference documents the same bound: "a child
-    # grows by at most cut_align - 1 rows"). Anything beyond that means the
-    # packing or the ratio does not fit the plan.
+    # Snapping a cut down to its grid can widen the slice before it by up
+    # to cut_align - 1 rows; beyond that the ratio does not fit the plan.
     limit = inner + (cut_align - 1 if cut_align > 1 else 0)
     for lo, hi in zip(ordered, ordered[1:]):
         if hi > lo:
@@ -184,16 +182,11 @@ def mamba_slice_bounds(plan, common_attn_metadata, kv_cache_spec):
     checkpoint lives on a separate cache grid and is simply not exported when a
     window cannot host one.
     """
-    # The loop unit is `inner` for every component -- that is the whole point of
-    # a super-chunk: lk_moe sees the full SUB_M batch while everything else
-    # materializes one inner-sized window at a time. The prefill-checkpoint rule
-    # (whole blocks, two per slice) is about *exporting* a state, not about how
-    # wide a kernel call may be; letting it widen the loop did exactly that and
-    # put a 2-block (3200-row) GDN call in place of three 1024-row ones.
+    # The loop unit is `inner` for every component: the checkpoint rule is
+    # about exporting a state, not about how wide a kernel call may be.
     #
-    # Exporting is not lost: MambaPrefillCheckpointBuilder declines per slice when
-    # the alignment cannot hold, and the state still threads slice to slice in the
-    # request's own slot.
+    # Exporting is not lost: the checkpoint builder declines per slice when
+    # alignment fails; the state still threads in the request's own slot.
     return plan
 
 
@@ -291,10 +284,8 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
         consumed = piece_hi - s
         new_seq_lens.append(int(cm.seq_lens[r]) - (total_q - consumed))
         if has_upper:
-            # The bound describes the same row as seq_lens, so it is trimmed by
-            # the same unreached tokens; leaving it at the full request length
-            # would tell builders (e.g. GDN's no-prior-state test) that this
-            # slice already has a context it does not have.
+            # The bound describes the same row as seq_lens, so it trims the
+            # same way: at full length it would claim context this slice lacks.
             new_seq_upper.append(
                 int(cm.seq_lens_cpu_upper_bound[r]) - (total_q - consumed)
             )

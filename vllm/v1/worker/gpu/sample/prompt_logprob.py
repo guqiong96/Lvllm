@@ -351,12 +351,8 @@ def compute_prompt_logprobs_with_chunking(
     # Since materializing the full prompt logits can take too much memory,
     # we compute it in chunks.
     #
-    # Never score past the rows this forward actually produced. A super-chunk
-    # step can hand a buffer narrower than the prompt (the target's per-slice
-    # width) while the row list covers the whole prompt; indexing the rest reads
-    # rows nobody wrote, which is a 400 "nan" for any prompt wide enough to
-    # reach past the buffer. Measured 2026-11-13 on Qwen3.8 / 2x3090: the first
-    # non-finite row was exactly 1024, the buffer's width, not the prompt's.
+    # Never score past the rows this forward produced: a super-chunk step
+    # can hand a buffer narrower than the prompt; the rest is unwritten.
     num_tokens = min(prompt_token_ids.shape[0], prompt_hidden_states.shape[0])
     token_ids: torch.Tensor | None = None
     scores: torch.Tensor | None = None
@@ -369,10 +365,7 @@ def compute_prompt_logprobs_with_chunking(
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
         if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
             # Prompt logprobs never go through the sampler, so the sampler-side
-            # probe cannot see them: this is where a long prompt's rows are
-            # materialized. A chunk whose logits are not finite explains the
-            # API's 400 "nan" with no module ever reporting one
-            # (qwen38_tp2_3090, 2026-11-13).
+            # probe cannot see them: this is where a long prompt's rows land.
             import torch as _t
 
             if not _t.cuda.is_current_stream_capturing():

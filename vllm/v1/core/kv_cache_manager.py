@@ -174,9 +174,8 @@ class KVCacheManager:
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
         )
-        # One predicate, read by both sides of the feature, so the scheduler
-        # cannot end a chunk at a junction the manager would refuse -- a refused
-        # junction costs a forward pass and displaces the block-boundary stop.
+        # One predicate read by both sides, so the scheduler cannot end a chunk
+        # at a junction the manager would refuse (a wasted forward pass).
         self.mamba_shared_prefix_checkpoint = (
             enable_mamba_shared_prefix_checkpoint
             and self.coordinator.enable_partial_hash_hits
@@ -597,17 +596,8 @@ class KVCacheManager:
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
-                # No reclaim path to fall back on, so the only question left is
-                # whether this is a real overflow or a fine-grained-group
-                # livelock. Recycling-aware groups (sliding window / state
-                # caches) enter the gate with their window+in-flight peak,
-                # whose in-flight term scales with the chunk size: for fine
-                # block sizes that peak can exceed the pool even though every
-                # smaller chunk fits. Rejecting would retry the same request
-                # every step forever. Fall through to the chunked path only
-                # if the NON-recycling groups' full-sequence demand still
-                # fits, so over-admission of plain full-attention models
-                # keeps being rejected exactly as before.
+                # Fall through only if the uncapped groups' full demand fits: a
+                # capped group's peak tracks the chunk size, not the prompt.
                 uncapped = self.coordinator.get_num_blocks_to_allocate(
                     request_id=request.request_id,
                     num_tokens=full_num_tokens,

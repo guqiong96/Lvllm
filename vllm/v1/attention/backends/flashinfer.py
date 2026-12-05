@@ -967,10 +967,8 @@ class FIPrefill:
     """Metadata for the native FlashInfer prefill pathway (non-TRTLLM)."""
 
     wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
-    # The plan this slice was built with. Recorded per metadata, not per
-    # wrapper: every slice of a super-chunk step shares one wrapper instance,
-    # so "the wrapper's last plan" is the last slice's, and replaying it for an
-    # earlier slice reproduces the 4096-vs-3466 mismatch.
+    # Recorded per metadata, not per wrapper: the slices of a super-chunk
+    # step share one wrapper, so its last plan is only the last slice's.
     plan_kwargs: dict[str, Any] | None = None
 
 
@@ -2898,9 +2896,8 @@ class FlashInferImpl(AttentionImpl):
                 prefill_wrapper = attn_metadata.prefill.wrapper
                 _own_plan = attn_metadata.prefill.plan_kwargs
                 if _own_plan is not None:
-                    # One metadata per slice is built before any of them runs,
-                    # so the wrapper still holds the last slice's plan; apply
-                    # the one this slice was built with.
+                    # All slices' metadata is built before any of them run; the
+                    # wrapper holds the last slice's plan; apply this slice's.
                     prefill_wrapper.plan(**_own_plan)
                 assert prefill_wrapper is not None
                 if use_dcp:

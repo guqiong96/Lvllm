@@ -527,9 +527,8 @@ class CudaGraphManager:
 
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
-                            # lk_moe's pool pump issues H2D from its own thread;
-                            # overlapping it with an in-flight capture deadlocks
-                            # inside libcuda (sglang parks it the same way).
+                            # lk_moe's pool pump issues H2D on its own thread;
+                            # overlapping it with a capture deadlocks libcuda.
                             lk_pool_pump_parked(),
                             torch.cuda.graph(
                                 graph, pool, stream=self._capture_stream(desc)

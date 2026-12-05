@@ -62,11 +62,8 @@ class FlashMLASparseSM8XImpl(FlashMLASparseImpl):
         attn_metadata: Any,
         layer: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        # The bf16 FlashMLASparse path fuses (q_nope, q_pe) via the CUDA
-        # ``concat_mla_q`` kernel, which hard-requires ``rope_dim == 64``. GLM-5.3
-        # is a NoPE member (qk_rope_head_dim == 0) so that kernel asserts. Concat
-        # in torch instead (q_pe is empty for NoPE), then reuse the inherited bf16
-        # gather / logical->physical topk machinery.
+        # concat_mla_q, the bf16 q fuse this path would use, hard-requires
+        # rope_dim == 64, so a NoPE model concats in torch instead.
         if isinstance(q, tuple):
             q = q[0] if self.qk_rope_head_dim == 0 else torch.cat(q, dim=-1)
         num_actual_toks = q.shape[0]
@@ -85,9 +82,8 @@ class FlashMLASparseSM8XImpl(FlashMLASparseImpl):
         topk_length: torch.Tensor | None = None,
         actual_num_heads: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # ``kv_c_and_k_pe_cache`` arrives as the flat [rows, head_dim] gather view
-        # from ``_forward_bf16_kv``; the physical topk ids are rows into it and
-        # ``topk_length`` is the valid prefix (``-1`` padding is masked by length).
+        # The cache arrives as the flat [rows, head_dim] gather view, so the
+        # topk ids are rows into it and topk_length masks the -1 padding.
         kv = kv_c_and_k_pe_cache.reshape(-1, kv_c_and_k_pe_cache.shape[-1])
         if actual_num_heads is None:
             actual_num_heads = q.shape[1]
@@ -101,13 +97,8 @@ class FlashMLASparseSM8XImpl(FlashMLASparseImpl):
                 dtype=torch.int32,
                 device=q.device,
             )
-        # GLM-5.3 / V3.2 MLA carries no attention sink (``has_sink=False``, as on
-        # the sm120 flashinfer path). The sink-aware kernel folds the sink in as a
-        # pseudo-key with logit ``attn_sink`` and zero value, so "no sink" must be a
-        # very negative logit -- a zero sink would wrongly add ``exp(0-max)`` to the
-        # softmax denominator and dilute every output. Use -1e30: its weight
-        # underflows to 0 for any real score, reducing the kernel to plain softmax;
-        # a fully masked row (capture padding) yields 0/1=0 rather than NaN.
+        # The kernel folds the sink in as a pseudo-key, so "no sink" needs a
+        # very negative logit: a 0 sink would dilute every output.
         if self._sink_buf is None or self._sink_buf.shape[0] < q.shape[1]:
             self._sink_buf = torch.full(
                 (max(q.shape[1], 1),), -1e30, dtype=torch.float32, device=q.device
