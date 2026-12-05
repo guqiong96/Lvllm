@@ -16,8 +16,10 @@ the silent "one wide step" call:
     narrowing also cuts the token-axis context state, not just the dict.
 """
 
+import math
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from vllm.forward_context import ForwardContext
@@ -51,6 +53,43 @@ def test_mrope_positions_are_cut_on_the_token_axis():
         [12, 13, 14, 15],
         [20, 21, 22, 23],
     ]
+
+
+#: Shape -> the axis the tokens live on; None = not per-token, so shared. The
+#: other axis stays wider than the batch so a wrong cut cannot be empty.
+_TOKEN_AXIS_GRID = [
+    ("input_ids", (TOTAL,), 0),
+    ("input_ids", (TOTAL, TOTAL + 4), 0),
+    ("positions", (TOTAL,), 0),
+    ("positions", (TOTAL, TOTAL + 4), 0),
+    ("positions", (3, TOTAL), -1),
+    ("inputs_embeds", (TOTAL, TOTAL), 0),
+    ("inputs_embeds", (TOTAL, TOTAL + 4), 0),
+    ("inputs_embeds", (2, 3), None),
+]
+
+
+@pytest.mark.parametrize(
+    "key,shape,axis",
+    _TOKEN_AXIS_GRID,
+    ids=[f"{k}-{'x'.join(map(str, s))}-axis{a}" for k, s, a in _TOKEN_AXIS_GRID],
+)
+def test_every_token_axis_shape_is_cut_on_its_own_axis(key, shape, axis):
+    """One case per shape the runner hands over, so a new layout that puts the
+    token axis somewhere else cannot slip through as a silent half-batch."""
+    value = torch.arange(math.prod(shape)).reshape(shape)
+    out = slice_model_inputs({key: value}, 4, 8, TOTAL)[key]
+    if axis is None:
+        assert out is value, "a tensor that is not per-token was copied or cut"
+        return
+    expected = value[4:8] if axis == 0 else value[..., 4:8]
+    assert out.shape == expected.shape
+    assert torch.equal(out, expected)
+    if value.ndim >= 2:
+        # Control: the same tensor cut on the other axis is a different batch,
+        # so passing above cannot come from "any cut that drops some rows".
+        other = value[..., 4:8] if axis == 0 else value[4:8]
+        assert out.shape != other.shape or not torch.equal(out, other)
 
 
 def test_the_slice_stops_at_the_real_tokens():
