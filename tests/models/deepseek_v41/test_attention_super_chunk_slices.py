@@ -95,3 +95,28 @@ def test_a_plain_step_is_not_a_super_chunk():
     assert DeepseekV4Attention._super_chunk_own(eng, not_ours) is None
     sliced = type("Ctx", (), {"attn_metadata": {FakeSelf.prefix: [Slice(4)]}})()
     assert DeepseekV4Attention._super_chunk_own(eng, sliced) is not None
+
+
+def test_the_swa_metadata_answers_the_walks_width_question():
+    # slice_forward_context reads num_actual_tokens on every metadata type;
+    # missing it here killed the first prefill with an AttributeError (11-12).
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        DeepseekSparseSWAMetadata,
+    )
+
+    meta = DeepseekSparseSWAMetadata(
+        block_table=torch.zeros(1, dtype=torch.int32),
+        slot_mapping=torch.zeros(1, dtype=torch.int64),
+        block_size=64,
+        num_decode_tokens=3,
+        num_prefill_tokens=2048,
+    )
+    assert meta.num_actual_tokens == 3 + 2048
+    only = DeepseekSparseSWAMetadata(
+        block_table=torch.zeros(1, dtype=torch.int32),
+        slot_mapping=torch.zeros(1, dtype=torch.int64),
+        block_size=64,
+        num_decode_tokens=0,
+        num_prefill_tokens=9,
+    )
+    assert only.num_actual_tokens == 9
