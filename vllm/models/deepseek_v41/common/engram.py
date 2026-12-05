@@ -147,8 +147,7 @@ def build_compressed_token_map(tokenizer) -> tuple[list[int], int]:
     from tokenizers import Regex, normalizers
 
     # A private-use char, so a token that is exactly one space survives
-    # Strip() instead of collapsing to the empty string and merging with
-    # unrelated tokens.
+    # Strip() instead of collapsing and merging with other tokens.
     sentinel = "\ue000"
     normalizer = normalizers.Sequence(
         [
@@ -1755,9 +1754,8 @@ class Engram(nn.Module):
         self.clamp_value = 1e-6
         self.use_sequence_parallel = use_sequence_parallel
 
-        # Named ``embed_tokens`` so the checkpoint's ``engram.embed.weight``
-        # survives the mapper's ``embed.weight`` -> ``embed_tokens.weight``
-        # suffix rule.
+        # Named ``embed_tokens`` so ``engram.embed.weight`` survives the
+        # mapper's ``embed.weight`` -> ``embed_tokens.weight`` suffix rule.
         self.embed_tokens = self._create_embedding(layout, layer_hash_index)
         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
         self.wkv = self._create_wkv(

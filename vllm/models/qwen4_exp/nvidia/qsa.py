@@ -499,10 +499,8 @@ class Qwen4ExpQSAImpl(
         # outputs — same contract as the other attention backends.
         if num_tokens == 0:
             return output
-        # This slice's rows of the top-k buffer. The owner hands them over
-        # explicitly -- its super-chunk walk gives each child its own rows, the
-        # way SGLang's _SLICEABLE_KWARGS does -- and a caller that does not is
-        # asked for the buffer it carries.
+        # This slice's rows of the top-k buffer: the owner hands them over
+        # explicitly (its super-chunk walk gives each child its own rows).
         if topk_indices is None:
             topk_buffer = getattr(layer, "topk_indices_buffer", None)
             if topk_buffer is None:
@@ -934,10 +932,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # MTP skip_topk steps reuse rows frozen from step 0; the valid count
         # is a row column, so compaction/reuse keep it paired with the content.
         self.topk_indices_buffer = topk_indices_buffer
-        # Inner bound of the super-chunk loop. Row-indexed buffers that the
-        # loop slices (the top-k buffer) are sized by the forward width
-        # max(inner, LK_GPU_PREFILL_SUB_M) and indexed by the slice's global
-        # rows, matching SGLang's per-child kwargs.
+        # Inner bound of the super-chunk loop: buffers the loop slices are
+        # sized max(inner, LK_GPU_PREFILL_SUB_M), indexed by global rows.
         self._super_chunk_inner = vllm_config.scheduler_config.max_num_batched_tokens
 
         static_context = vllm_config.compilation_config.static_forward_context
@@ -1275,13 +1271,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # Profiling / no plan: the plain path owns the behaviour.
             return self._forward_attn(0, positions, hidden_states)
         if ctx.super_chunk_parent is None:
-            # A sliced step whose bundle carries no parent (the group's builder
-            # has no registered child view, so the runner built one metadata per
-            # slice without a whole-step copy). There is no shared prepare to run
-            # at full width here, so walk the children and give each its own:
-            # falling through to the plain path left the *list* in the forward
-            # context and died with "'SuperChunkChildren' object has no
-            # attribute 'num_actual_tokens'" (Qwen3.8 + MTP, 2026-11-13).
+            # A sliced step with no parent metadata: the runner built one per
+            # slice, so there is no whole-step prepare to run -- walk children.
             prefixes = [
                 self.layer_name,
                 self.indexer.raw_key_cache.prefix,
@@ -1325,9 +1316,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             query = key = value = gate = None
 
-        # Same invariant as MLA's walk (see mla.py): the slices must account for
-        # exactly the rows in `hidden_states`, otherwise the loop writes part of
-        # the buffer and the rest is read as garbage downstream.
+        # Same invariant as MLA's walk: the slices must account for exactly
+        # the rows in hidden_states, else the rest is read as garbage.
         covered = sum(int(c.num_actual_tokens) for c in children)
         if covered != num_tokens:
             raise ValueError(

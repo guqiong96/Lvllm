@@ -141,9 +141,8 @@ def quantize_and_insert_k_kernel(
             x_scaled = x / scale
             x_clamped = tl.clamp(x_scaled, -fp8_max, fp8_max)
 
-            # Convert to fp8 (FNUZ on gfx942, OCP elsewhere), then bitcast to uint8.
-            # Pre-Ada (SM8x) Triton cannot name fp8e4nv: encode bit-wise instead
-            # (byte-identical to the RNE saturating hardware cast).
+            # Convert to fp8 (FNUZ on gfx942, OCP elsewhere), then bitcast:
+            # SM8x Triton cannot name fp8e4nv, so encode the bits instead.
             if emulate_fp8:
                 x_uint8 = f32_to_e4m3fn_u8(x_clamped)
             else:
@@ -343,9 +342,8 @@ class DequantizeAndGatherKCacheKernel(
                     # Load quantized fp8 values (stored as uint8)
                     x_uint8 = tl.load(token_fp8_ptr + offsets, mask=mask, other=0)
 
-                    # Decode the e4m3 byte (FNUZ on gfx942, OCP elsewhere).
-                    # Pre-Ada (SM8x) Triton cannot name fp8e4nv: decode from the
-                    # uint8 bit pattern in-register (exact widening).
+                    # Decode the e4m3 byte (FNUZ gfx942, OCP elsewhere); SM8x
+                    # Triton cannot name fp8e4nv: decode uint8 bits exactly.
                     if emulate_fp8:
                         x_float = e4m3fn_u8_to_f32(x_uint8)
                     else:
@@ -544,10 +542,8 @@ def dequantize_and_gather_k_cache(
     writes FNUZ on gfx942 and OCP on gfx950).
     """
     if cutedsl_kernels_supported():
-        # lazily import, otherwise some tests fail due to CUDA driver init failure.
-        # SM8x (incl. SM89) stays on the Triton kernel below: the kernel's
-        # bf16 PTX (cvt.bf16.f16, mul.bf16x2) has an sm_90 ISA floor, which
-        # the fp8-support gate alone does not catch on Ada.
+        # SM8x (incl. SM89) stays on the Triton kernel below: its bf16 PTX
+        # (cvt.bf16.f16, mul.bf16x2) needs sm_90, which the fp8 gate misses.
         from vllm.models.deepseek_v4.nvidia.ops.dequant_gather_k_cutedsl import (
             _DEQUANT_GATHER_K_CACHE_CUTEDSL_KERNEL,
         )
@@ -650,9 +646,8 @@ class ComputeGlobalTopkIndicesAndLensKernel(
             is_valid = local_idx >= 0
 
             block_indices = local_idx // block_size
-            # A stale index past the table width must not be dereferenced:
-            # the masked-off lanes read a neighbouring request's rows (or
-            # fault) without the stride bound (upstream #57388).
+            # Dereferencing a stale index past the table width would make the
+            # masked-off lanes read a neighbouring request's rows, or fault.
             block_numbers = tl.load(
                 block_table_ptr + req_idx * block_table_stride + block_indices,
                 mask=mask & is_valid & (block_indices < block_table_stride),
@@ -796,9 +791,8 @@ def combine_topk_swa_indices(
     max_image_tokens: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_tokens = topk_indices.shape[0]
-    # max_image_tokens widens the SWA column region for in-image
-    # bidirectional visibility; the width is fixed per model so the
-    # caller-provided workspace stays valid on image-free batches.
+    # max_image_tokens widens the SWA columns for in-image visibility;
+    # the width is fixed per model, so a caller workspace stays valid.
     combined_topk = (
         (topk + window_size + max_image_tokens + _SPARSE_PREFILL_TOPK_ALIGNMENT - 1)
         // _SPARSE_PREFILL_TOPK_ALIGNMENT
@@ -907,9 +901,7 @@ class CombineTopkSwaIndicesKernel(
             topk_len = tl.minimum((pos + 1) // COMPRESS_RATIO, TOP_K)
             if IMAGE_WIDTH > 0:
                 # In-image bidirectional visibility: the window starts up to
-                # max(left - (window - 1), 0) positions earlier and extends
-                # `right` positions past the query token (both 0 outside
-                # image spans, reducing to the plain causal window).
+                # left - (window - 1) earlier and ends `right` positions later.
                 left = tl.load(left_visible_ptr + token_idx)
                 right = tl.load(right_visible_ptr + token_idx)
             else:
@@ -930,9 +922,7 @@ class CombineTopkSwaIndicesKernel(
                 topk_indices + M * batch_idx,
                 mask=mask,
             )
-            # Index into gathered buffer: N + (position - gather_start)
-            # For positions [swa_start, pos + right], the buffer indices are:
-            # [N + swa_start - gather_start, N + pos + right - gather_start]
+            # Gathered-buffer index: N + (position - gather_start).
             for i in range(0, WINDOW_SIZE + IMAGE_WIDTH, WINDOW_SIZE):
                 swa_offset = i + tl.arange(0, WINDOW_SIZE)
                 tl.store(
@@ -1343,9 +1333,8 @@ class BuildFlashinferMixedSparseIndicesKernel(
         TOPK_BLOCK_SIZE: tl.constexpr,
     ):
         token_idx = tl.program_id(0)
-        # Total SWA column count; > SWA_INDEX_WIDTH only for in-image
-        # bidirectional visibility (vision variant), where the extra columns are
-        # -1-padded for decode rows.
+        # Total SWA column count; above SWA_INDEX_WIDTH only for in-image
+        # bidirectional visibility, where the extra columns are -1-padded.
         SWA_TOTAL_WIDTH: tl.constexpr = SWA_INDEX_WIDTH + IMAGE_WIDTH
 
         if token_idx < NUM_DECODE_TOKENS:

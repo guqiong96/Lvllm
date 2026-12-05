@@ -87,10 +87,8 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
-        # Row budget for one plumbing pass (norm + down/up + gate). A
-        # super-chunk forward (LK_GPU_PREFILL_SUB_M) keeps the residual-stream
-        # tensors CAP-sized but must not materialise CAP-sized copies of the
-        # norm/gate plumbing: SGLang hyperconnection._hc_block_rows parity.
+        # Row budget for one plumbing pass: the super-chunk residual stream
+        # is CAP-sized (LK_GPU_PREFILL_SUB_M); the plumbing copies must not be.
         _cfg = get_current_vllm_config_or_none()
         self._hc_block_rows = (
             int(_cfg.scheduler_config.max_num_batched_tokens) if _cfg else 0
@@ -328,9 +326,8 @@ class GatedResidual(nn.Module):
             )
             for lo in range(0, rows, block):
                 sl = slice(lo, min(lo + block, rows))
-                # hc_combine_norm allocates a fresh [rows, hc*H] pair; running
-                # it per inner-sized slice keeps only the stream buffer itself
-                # at CAP size.
+                # hc_combine_norm allocates a fresh [rows, hc*H] pair, so this
+                # runs per inner-sized slice; only the stream stays CAP-sized.
                 hs_sl, xn = hc_combine_norm(
                     hidden_states[sl],
                     prev_block_output[sl],

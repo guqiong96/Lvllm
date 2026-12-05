@@ -124,9 +124,8 @@ def _wo_a_bf16_from_fp8(layer: torch.nn.Module) -> torch.Tensor | None:
         dequant = weight.float()
     else:
         if scale.dtype in (torch.float8_e8m0fnu, torch.uint8):
-            # The param stores raw ue8m0 exponent bytes as uint8 (mirrors
-            # fp8_utils' ``ws.dtype in (e8m0fnu, uint8)`` gate): bitcast to
-            # e8m0 and upcast to powers of two, never multiply the byte.
+            # The param stores raw ue8m0 exponent bytes as uint8 (same dtype
+            # gate as fp8_utils): bitcast and upcast, never multiply the byte.
             from vllm.model_executor.layers.quantization.utils.fp8_utils import (
                 _upcast_e8m0_to_fp32,
             )
@@ -242,9 +241,8 @@ def deep_gemm_fp8_o_proj(
         f"attn_o[{getattr(wo_a, 'prefix', id(wo_a))}]", o
     )
     if _sm8x_emulate_weight(weight):
-        # Safety net for the load-time hook: if FP8 wo_a survived post-load
-        # (hook missed), dequantize lazily on the first eager run so later
-        # trace/capture sees a stable bf16 tensor.
+        # Safety net: if FP8 wo_a survived post-load (hook missed),
+        # dequantize on the first eager run so capture sees stable bf16.
         logger.info_once(
             "SM8x: wo_a still FP8 at forward (shape=%s, quant_method=%s); "
             "dequantizing to bf16 lazily.",
@@ -253,14 +251,11 @@ def deep_gemm_fp8_o_proj(
         )
         weight = _sm8x_dequant_wo_a_layer(wo_a)
     use_fp8 = weight.dtype == torch.float8_e4m3fn
-    # Two independent reasons to stay on bf16: the card hosting wo_a cannot
-    # name fp8e4nv (hardware fact), or the target this launch would actually
-    # compile for cannot (binding/override hazards on heterogeneous boxes).
+    # Two independent reasons to stay on bf16: the card hosting wo_a
+    # cannot name fp8e4nv, or the launch target cannot (hetero boxes).
     if use_fp8 and not fp8_quant_target_supported(weight.device.index):
-        # Hard gate on the target the QUANTIZE launch actually compiles with
-        # (hardware capability + ambient target + this kernel's bound entry),
-        # so a fp8e4nv store can never reach ptxas on a card that cannot
-        # express it.
+        # Hard gate on the target the QUANTIZE launch compiles for, so a
+        # fp8e4nv store can never reach ptxas on a card that lacks it.
         if torch.cuda.is_available():
             logger.info_once(
                 "SM8x: final hard-gate dequant (weight dev=%s cur=%s/%s "

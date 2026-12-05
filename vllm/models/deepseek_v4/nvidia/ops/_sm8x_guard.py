@@ -56,9 +56,8 @@ def _guard(table: torch.Tensor, loaded: torch.Tensor, limit: int, kind: str,
     if not envs.VLLM_SM8X_GUARD or table.numel() == 0:
         return
     if torch.cuda.is_current_stream_capturing():
-        # CUDA graph capture: a host round-trip is not allowed here (and the
-        # slot tables hold capture-dummy data anyway). Guards therefore cover
-        # eager/prefill launches only; graph replay is host-code-free.
+        # CUDA graph capture: a host round-trip is not allowed here (and
+        # the tables hold capture-dummy data), so guards are eager-only.
         return
     if not _throttle(kind, every):
         return
@@ -134,20 +133,16 @@ def guard_block_table(
     if not envs.VLLM_SM8X_GUARD or block_table.numel() == 0:
         return
     if torch.cuda.is_current_stream_capturing():
-        # Same capture rule as _guard: the width probe below syncs, which is
-        # illegal inside a CUDA graph capture (ab71: stream capture
-        # invalidated at the first FULL_DECODE_ONLY run after ab65).
+        # Same capture rule as _guard: the width probe below syncs, which
+        # is illegal during CUDA graph capture.
         return
     width = block_table.shape[1]
     cols = torch.arange(width, device=block_table.device).unsqueeze(0)
     allowed = (
         context_lens_2d.max(dim=1).values.to(torch.int64) + block_size - 1
     ) // block_size
-    # The kernel indexes ``block_rank = offs_n // block_size`` up to
-    # ``ceil(context_len/block_size)-1``; the ``loaded`` mask below only walks
-    # the *existing* width columns, so it is blind to a request whose context
-    # needs more columns than the block table physically has (block_rank >=
-    # width => reads past the row / into the next row = PDE). Catch it directly.
+    # block_rank = offs_n // block_size can exceed the existing columns
+    # `loaded` walks, so a wide context reads PDE without this check.
     _dev = block_table.device
     _didx = _dev.index if _dev.index is not None else torch.cuda.current_device()
     _need = int(allowed.max()) if allowed.numel() else 0

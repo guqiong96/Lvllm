@@ -68,9 +68,8 @@ class FusedInvRopeFP8QuantKernel(
         num_warps: int
 
     @staticmethod
-    # scale_stride_k = align(num_tokens, 4) is only 4-aligned, so its Triton int
-    # class varies with batch size; not specialized so one warmup key covers all
-    # (int64-cast, so perf-neutral).
+    # scale_stride_k is only 4-aligned, so its Triton int class varies
+    # with batch size; not specialized so one warmup key covers all.
     @triton.jit(do_not_specialize=["num_tokens", "scale_stride_k"])
     def kernel(
         o_ptr,
@@ -98,9 +97,8 @@ class FusedInvRopeFP8QuantKernel(
         BLOCK_H: tl.constexpr,
         launch_pdl: tl.constexpr,
     ):
-        # Cast every stride to int64 — without this, Python-int strides are
-        # inferred as int32 and `pid_token(int64) × stride(int32)` can lower to
-        # int32 arithmetic, wrapping past 2³¹ for large prefill batches → IMA.
+        # Cast every stride to int64: Python-int strides infer as int32 and
+        # pid_token(int64) * stride(int32) can wrap past 2**31 -> IMA.
         pid_token = tl.program_id(0).to(tl.int64)
         pid_hb = tl.program_id(1).to(tl.int64)
         o_stride_token = o_stride_token.to(tl.int64)
@@ -237,9 +235,8 @@ class FusedInvRopeFP8QuantKernel(
                 )
                 tl.store(scale_addrs, scales)
         else:
-            # Positive-form branch on purpose: `if not QUANTIZE: return` does not
-            # prune the fallthrough at compile time, which would leave the
-            # fp8e4nv cast in the IR of the bf16 variant (fatal below SM89).
+            # Positive-form branch: an early return would not prune this
+            # fallthrough, leaving an fp8e4nv cast fatal below SM89 in the IR.
             tl.store(out_ptrs, x)
 
     def dispatch(

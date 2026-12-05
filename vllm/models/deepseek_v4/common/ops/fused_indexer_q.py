@@ -122,10 +122,8 @@ class FusedIndexerQRopeQuantTritonKernel(
         USE_EXPLICIT_FMA: tl.constexpr = False,
         emulate_fp8: tl.constexpr = False,
     ):
-        # Layout matches the unfused reference (DeepseekV4ScalingRotaryEmbedding
-        # + per_token_group_quant_fp8): GPT-J interleaved RoPE applied to the
-        # LAST rope_dim dims of each head; the leading [0, NOPE_DIM) is passed
-        # through unchanged.
+        # Layout matches the unfused reference: GPT-J interleaved RoPE on
+        # the LAST rope_dim dims of each head; [0, NOPE_DIM) passes through.
         INDEX_Q_ROT_DIM: tl.constexpr = 2 * INDEX_Q_HALF_ROT_DIM
         INDEX_Q_NOPE_DIM: tl.constexpr = INDEX_Q_HEAD_DIM - INDEX_Q_ROT_DIM
         tl.static_assert(INDEX_Q_NOPE_DIM >= 0)
@@ -169,10 +167,8 @@ class FusedIndexerQRopeQuantTritonKernel(
         index_q_scale = tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)
         index_q_scale = tl.math.exp2(tl.math.ceil(tl.math.log2(index_q_scale)))
 
-        # Store quantized values to index_q_fp8. FNUZ (e4m3fnuz) on gfx942, OCP
-        # (e4m3fn) elsewhere -- matches the K cache. Pre-Ada (SM8x) Triton cannot
-        # name fp8e4nv even as a pointer: the launcher passes a uint8 view and
-        # the byte is encoded bit-wise (identical to the RNE hardware cast).
+        # Store to index_q_fp8 (FNUZ on gfx942, OCP elsewhere, as in the K
+        # cache). SM8x cannot name fp8e4nv: uint8 view plus bit-wise encode.
         fp8_base_ptr = (
             index_q_fp8_ptr
             + tok_idx * index_q_fp8_stride0
@@ -210,14 +206,8 @@ class FusedIndexerQRopeQuantTritonKernel(
                 tl.div_rn(r_odd, index_q_scale).to(fp8_dtype),
             )
 
-        # FP8 weight-fold contract:
-        #   index_weights_out = index_weights * q_scale * softmax_scale * head_scale
-        # The per-token-per-head q_scale (fp32) IS folded into the output weights
-        # here because FP8 Q is stored WITHOUT a companion scale tensor — the
-        # downstream fp8_fp4_mqa_logits/fp8_fp4_paged_mqa_logits kernels use
-        # `weights` to apply per-token Q scale inline. See the MXFP4 kernel below for
-        # contrasting convention (scales live with the Q values, weights are NOT
-        # q-scaled).
+        # Weight-fold contract: weights carry q_scale because FP8 Q has no
+        # scale tensor -- the MQA-logits kernels apply it via `weights`.
         index_weights = tl.load(
             index_weights_ptr + tok_idx * index_weights_stride + head_idx
         )
@@ -465,13 +455,8 @@ class FusedIndexerQRopeMxFp4TritonKernel(
             tl.store(out_base + rope_byte_off + half_off, packed)
             tl.store(scale_base + NUM_NOPE_BLOCKS + b, ue8m0)
 
-        # MXFP4 weight-fold contract:
-        #   index_weights_out = index_weights * softmax_scale * head_scale
-        # NOTE: q_scale is NOT folded here (contrast with the FP8 kernel above).
-        # MXFP4 Q emits a separate ue8m0 scale tensor of shape
-        # (T, H, HEAD_DIM // MXFP4_BLOCK) alongside the packed values, so each
-        # per-block scale is applied by the downstream MXFP4 logits kernel when
-        # dequantizing Q — there is no per-token scalar to fold into `weights`.
+        # Weight-fold contract: no q_scale here -- MXFP4 Q emits ue8m0
+        # per-block scales the downstream logits kernel applies itself.
         index_weights = tl.load(
             index_weights_ptr + tok_idx * index_weights_stride + head_idx
         ).to(tl.float32)
@@ -657,9 +642,8 @@ def fused_indexer_q_rope_quant(
             device=index_q.device,
         )
         if cutedsl_kernels_supported():
-            # lazily import, otherwise some tests fail due to CUDA driver init failure.
-            # SM8x (incl. SM89) keeps the Triton path: the kernels' bf16 PTX has
-            # an sm_90 ISA floor, which the fp8 gate alone misses on Ada.
+            # SM8x (incl. SM89) keeps the Triton path: the kernels' bf16 PTX
+            # has an sm_90 floor the fp8-support gate alone misses on Ada.
             from vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl import (
                 _INDEXER_Q_MXFP4_KERNEL,
             )
@@ -717,9 +701,8 @@ def fused_indexer_q_rope_quant(
     fp8_max = 224.0 if use_fnuz else 448.0
     index_q_fp8 = torch.empty_like(index_q, dtype=fp8_dtype)
     if cutedsl_kernels_supported():
-        # lazily import, otherwise some tests fail due to CUDA driver init failure.
-        # SM8x (incl. SM89) keeps the Triton path: the kernels' bf16 PTX has
-        # an sm_90 ISA floor, which the fp8 gate alone misses on Ada.
+        # SM8x (incl. SM89) keeps the Triton path: the kernels' bf16 PTX
+        # has an sm_90 floor the fp8-support gate alone misses on Ada.
         from vllm.models.deepseek_v4.nvidia.ops.fused_indexer_q_cutedsl import (
             _INDEXER_Q_FP8_KERNEL,
         )

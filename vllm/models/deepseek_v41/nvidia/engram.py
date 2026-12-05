@@ -211,11 +211,8 @@ def load_deferred_engram_tables(
                 for name in names:
                     yield name, sf.get_tensor(name)
 
-    # The generator yields raw HF checkpoint names, so resolve them with the
-    # model's *checkpoint* mapper (its normal pass-1 mapper).  Under the VL
-    # wrapper the live ``hf_to_vllm_mapper`` is deliberately identity (the
-    # outer wrapper already re-rooted names), so fall back to the stashed
-    # checkpoint mapper when present.
+    # The generator yields raw HF checkpoint names, so resolve them with
+    # the checkpoint mapper: the live one is identity under the VL wrapper.
     mapper = getattr(root_module, "_checkpoint_hf_to_vllm_mapper", None)
     if mapper is None:
         mapper = getattr(root_module, "hf_to_vllm_mapper", None)
@@ -459,17 +456,10 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
         # page-locked buffer is created in flush_deferred_host_fills().
         self._host_table_deferred = False
         # (param, checkpoint-view) pairs recorded when host fills are deferred
-        # past the checkpoint sweep (VLLM_ENGRAM_DEFER_HOST_FILL). The views
-        # keep their mmap alive through reference counting, so filling later
-        # is safe; the page cache just gets dropped first.
+        # past the sweep; the views keep their mmap alive, so filling is safe.
         self._pending_host_fills: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
-        # Forward the placement flags: the base assigns self.cpu_offload /
-        # dp_shared_memory / use_thp itself, so calling it without them reset
-        # what this constructor had just set, and the table below was allocated
-        # in HBM even though EngramConfig asked for the host table (~46 GiB per
-        # rank here, which is why a 16 GB card died in _allocate_weights while
-        # the "offloaded to pinned host memory" line still printed: it reads the
-        # local argument, not the attribute the base overwrote).
+        # Forward the placement flags: the base assigns these attributes
+        # itself, so omitting them allocates the host table in HBM instead.
         super().__init__(
             num_embeddings,
             dim,
@@ -479,9 +469,8 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
             dp_shared_memory=dp_shared_memory,
             use_thp=use_thp,
         )
-        # Nothing else to do here: the base already tags the host tables with
-        # the constant dummy values and logs the offload, so repeating that
-        # here only trips set_weight_attrs' no-overwrite assert.
+        # Nothing else here: the base tags host tables with dummy values
+        # and logs the offload; repeating it trips the no-overwrite assert.
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:
@@ -502,13 +491,8 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
         if not self.cpu_offload:
             return super()._allocate_weights()
         if envs.VLLM_ENGRAM_DEFER_HOST_FILL:
-            # Do not commit or page-lock ~189 GiB at construction. Hand back a
-            # lazy, untouched CPU shape (device="cpu" so a surrounding meta
-            # device context cannot make it a meta tensor; ~0 resident RSS) and
-            # record the true pinned buffer's shape. flush_deferred_host_fills
-            # () creates the real page-locked tensor right after the page-cache
-            # drop, so the table no longer sits allocated across the whole
-            # expert sweep -- matching sglang's allocate-late peak.
+            # Lazy placeholder: device="cpu" stops a meta context making it
+            # meta; flush_deferred_host_fills() pins it after the drop.
             self._host_table_deferred = True
             self._wrap_weight_loader_with_drop()
             return (
@@ -586,16 +570,8 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
             )
         _drop_page_cache_once("fill")
         if self._host_table_deferred:
-            # The drop just freed the checkpoint page cache; take that memory
-            # now for the page-locked table, in place of the lazy placeholder
-            # handed back at construction, so CUDA's UVA helper never has to
-            # make a private pinned copy of it.
-            # Page-locked host memory takes the *calling thread's* memory
-            # policy, and lk_moe's worker threads bind to one node: a 189 GiB
-            # table built from such a thread was OOM-killed on a box with 549 GB
-            # free (2026-11-12, "constraint=CONSTRAINT_MEMORY_POLICY,
-            # nodemask=2"). Spread it over every node, which is what
-            # LK_NUMA_INTERLEAVE=1 asks for anyway.
+            # Allocate the pinned table right after the page-cache drop, and
+            # interleave: pinned memory follows the calling thread's mempolicy.
             from vllm.utils.numa_utils import interleaved_host_policy
 
             with interleaved_host_policy():
@@ -623,9 +599,8 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
 
     def _storage(self) -> tuple[torch.Tensor, torch.Tensor]:
         if getattr(self, "_pending_host_fills", None) or self._host_table_deferred:
-            # A post-load hook did not flush the deferred fills (or the table is
-            # still a lazy placeholder); do it at first use so a lookup never
-            # reads an empty or un-pinned table.
+            # A post-load hook missed the deferred fills, or the table is still
+            # a placeholder: flush at first use, never read an un-pinned table.
             self.flush_deferred_host_fills()
         if self._shared_memory is not None:
             return self._shared_memory.get_views(self.weight, self.weight_scale_inv)

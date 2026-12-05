@@ -289,9 +289,8 @@ def _dequantize_and_gather_k_kernel(
                 # Load quantized fp8 values (stored as uint8)
                 x_uint8 = tl.load(token_fp8_ptr + offsets, mask=mask, other=0)
 
-                # Decode the e4m3 byte (FNUZ on gfx942, OCP elsewhere).
-                # Pre-Ada (SM8x) Triton cannot name fp8e4nv: decode from the
-                # uint8 bit pattern in-register (exact widening).
+                # Decode the e4m3 byte (FNUZ gfx942, OCP elsewhere); SM8x
+                # Triton cannot name fp8e4nv: decode uint8 bits exactly.
                 if emulate_fp8:
                     x_float = e4m3fn_u8_to_f32(x_uint8)
                 else:
@@ -710,10 +709,8 @@ def dequantize_and_gather_k_cache(
     if cutedsl_kernels_supported() and (
         k_cache.shape[-1] != V41_NVFP4_BYTES_PER_TOKEN
     ):
-        # lazily import, otherwise some tests fail due to CUDA driver init failure.
-        # SM8x (incl. SM89) stays on the Triton kernel below: the kernel's
-        # bf16 PTX (cvt.bf16.f16, mul.bf16x2) has an sm_90 ISA floor, which
-        # the fp8-support gate alone does not catch on Ada.
+        # SM8x (incl. SM89) stays on the Triton kernel below: its bf16 PTX
+        # (cvt.bf16.f16, mul.bf16x2) needs sm_90, which the fp8 gate misses.
         from vllm.models.deepseek_v4.nvidia.ops.dequant_gather_k_cutedsl import (
             _DEQUANT_GATHER_K_CACHE_CUTEDSL_KERNEL,
         )
@@ -830,11 +827,8 @@ def _compute_global_topk_indices_and_lens_kernel(
     tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
 
 
-# FlashMLA sparse prefill asserts `params.topk % B_TOPK == 0` (see
-# flashmla/csrc/sm100/prefill/sparse/fwd/head{64,128}/phase1.cuh). B_TOPK is
-# 64 for the h_q=64 kernel and 128 for h_q=128; pad to 128 to satisfy both.
-# The extra slots stay as -1 sentinels and `combined_lens` caps the valid
-# range via `topk_length`, so padding is a no-op at kernel level.
+# FlashMLA sparse prefill asserts topk % B_TOPK == 0 (64 or 128 by h_q),
+# so pad to 128: the extra -1 slots are cut by topk_length in-kernel.
 _SPARSE_PREFILL_TOPK_ALIGNMENT = 128
 
 
@@ -971,25 +965,21 @@ class CombineTopkSwaIndicesKernel(
         seq_len = tl.load(seq_lens_ptr + batch_idx)
         gather_len = tl.load(gather_lens_ptr + batch_idx)
         start_pos = seq_len - query_len
-        # The SWA portion of the gathered buffer starts from position
-        # (seq_len - gather_len), not position 0. We need this offset
-        # to correctly index into the gathered buffer.
+        # The SWA part of the gathered buffer starts at (seq_len - gather_len),
+        # not position 0; this offset indexes into it.
         gather_start = seq_len - gather_len
 
         for token_idx in range(query_start + worker_id, query_end, num_workers):
-            # topk_len is fully determined by the query token's absolute position:
-            # the indexer emits min((pos + 1) // compress_ratio, topk_tokens)
-            # valid entries. Caller passes TOP_K=0 for SWA-only layers to zero
-            # this out.
+            # topk_len follows the token's absolute position: the indexer emits
+            # min((pos + 1) // compress_ratio, topk_tokens) valid entries.
             token_idx_in_query = token_idx - query_start
             pos = start_pos + token_idx_in_query
             if COMPRESS_RATIO > 0:
                 # Warmup batches can put pos below zero; keep the length >= 0.
                 topk_len = tl.maximum(tl.minimum((pos + 1) // COMPRESS_RATIO, TOP_K), 0)
             else:
-                # SWA-only layers pass TOP_K=0; skip the division entirely
-                # (integer div by constexpr 0 is UB and yields garbage, which
-                # turns the store index below negative).
+                # SWA-only layers pass TOP_K=0; skip the division: integer div
+                # by constexpr 0 is UB and yields a negative store index.
                 topk_len = 0
             swa_start = tl.maximum(pos - (WINDOW_SIZE - 1), 0)
             # gather_len already excludes context below the request's replay
@@ -1193,13 +1183,8 @@ def build_flashinfer_mixed_sparse_indices(
     if decode_compressed_topk_lens is None:
         decode_compressed_topk_lens = token_to_req_indices
 
-    # The FlashInfer TRTLLM-gen sparse-MLA kernels require every per-token topk
-    # index row to start on a 16-byte boundary: the kernel loads the compressed
-    # indices with 128-bit (16-byte) vectorized loads, so a misaligned row would
-    # fault or read across rows. 16 bytes = 4 int32 indices, so round the topk
-    # width (and hence the row stride, since the SWA columns are fixed-width) up
-    # to a multiple of 4. The extra columns are filled with -1 (invalid) and bounded
-    # by ``sparse_topk_lens``, so padding never changes the attention result.
+    # TRTLLM-gen sparse-MLA loads index rows with 16-byte vector loads, so
+    # round the width up to 4 int32s; -1 padding is bounded by topk_lens.
     padded_topk = max(topk, decode_compressed_topk)
     padded_topk = (padded_topk + 3) // 4 * 4
     sparse_indices = torch.empty(

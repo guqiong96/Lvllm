@@ -104,9 +104,8 @@ def _dequantize_combined_slots_kernel(
     blk = slot.to(tl.int64) // bs
     off = slot.to(tl.int64) % bs
     if packed_584:
-        # SM120 FlashInfer packed pool: one 584B row per token
-        # [0:448 fp8 | 448:576 rope | 576:584 ue8m0 scales] interleaved
-        # in-row, vs the 576B block-pooled layout (scale tail after rows).
+        # SM120 FlashInfer packed pool: one 584B row per token,
+        # [0:448 fp8 | 448:576 rope | 576:584 ue8m0], vs 576B blocks.
         addr_data = cptr + blk * stride + off * 584
         addr_scale = cptr + blk * stride + off * 584 + 576
     else:
@@ -236,9 +235,8 @@ def sm8x_decode_attention(
     num_heads: int,
     packed_584: bool = False,
 ) -> None:
-    # SWA indices arrive as the builder's (T, next_n, width) buffer; this path
-    # wants rows of candidates, so drop the singleton query axis (mirrors the
-    # comp_indices handling below). next_n > 1 must be flattened by the caller.
+    # SWA indices arrive as (T, next_n, width); this path wants rows,
+    # so the singleton query axis goes. next_n > 1: caller flattens.
     if swa_indices.dim() == 3 and swa_indices.shape[1] == 1:
         swa_indices = swa_indices.squeeze(1)
     if comp_indices is not None and comp_indices.dim() == 3:

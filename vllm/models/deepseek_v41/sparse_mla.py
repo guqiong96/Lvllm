@@ -31,11 +31,8 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
-# v4.1 per-layer compress ratios: 0 = pure sliding window, 1 = full-length
-# compressed cache, 2 = ratio-2 compressed cache. Ratio-1 and ratio-2 layers
-# both attend over indexer topk indices into a shared compressed cache but
-# differ in compressed page block size (block_size // ratio), so each needs its
-# own FlashMLA tile-scheduler plan.
+# Ratio-1 and ratio-2 layers share one compressed cache but differ in
+# page block size (block_size // ratio), so each needs its own plan.
 _V41_LAYER_TYPES: dict[int, str] = {
     0: _LAYER_TYPE_SWAONLY,
     1: _LAYER_TYPE_C1A,
@@ -119,10 +116,8 @@ class DeepseekV4SparseMLABackend(AttentionBackend):
         floor = current_platform.group_capability_floor()
         family = -1 if floor is None else floor.to_int() // 10
         if family == 12:
-            # v4.1 pins each cache group to 64 * compress_ratio tokens on
-            # SM120/121 (see attention._sm120_paged_block_size) so the FlashInfer
-            # decode sees a 64-state page; accept any 64-multiple so the kernel
-            # page equals the storage page (no physical split on BLHNC).
+            # v4.1 pins groups to 64 * compress_ratio on SM12x so FlashInfer
+            # decode sees a 64-state page; accept any 64-multiple (no split).
             return [MultipleOf(64)]
         return [64 if family == 9 else 128]
 
@@ -132,9 +127,8 @@ class DeepseekV4SparseMLABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type[Any]:
-        # DeepSeek-V4.1 runs its attention through ``DeepseekV4Attention.forward``,
-        # not the generic ``Attention``/``MLAAttention`` layer, so the backend's
-        # impl class is never instantiated.
+        # V4.1 runs attention through ``DeepseekV4Attention.forward``, not the
+        # generic Attention/MLAAttention layer, so there is no impl class.
         raise NotImplementedError(
             "DeepseekV4SparseMLABackend has no separate impl class; DeepSeek-V4.1 "
             "attention runs through DeepseekV4Attention."
@@ -159,9 +153,8 @@ class DeepseekV4SparseMLABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        # major==8: sm8x selects this backend for its metadata/KV layout, but
-        # runs attention through the Triton SM80 path in nvidia/flashmla.py
-        # (the FlashMLA CUDA kernels themselves stay sm90+ only).
+        # major==8 selects this backend for its metadata/KV layout, but
+        # runs the Triton SM80 path: the FlashMLA kernels stay sm90+ only.
         return capability.major in [8, 9, 10]
 
 

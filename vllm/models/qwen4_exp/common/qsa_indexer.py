@@ -499,10 +499,7 @@ def build_qsa_metadata_triton(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build QSA indexer cache and optional pre-indexer work metadata."""
     num_tokens = common_attn_metadata.num_actual_tokens
-    # How many requests the metadata was built for: query_start_loc carries one
-    # boundary per request plus the leading zero.  The write dump below reports it,
-    # and upstream's rewrite of this function derives the request count inside the
-    # kernel instead, so the name has to be spelled out here for the dump's sake.
+    # One query_start_loc boundary per request plus the leading zero.
     num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
     token_to_req = token_to_req_buffer[:num_tokens]
     logical_positions = logical_positions_buffer[:num_tokens]
@@ -782,9 +779,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         else:
             self.compress_ratio = 1
         self.storage_block_size = kv_cache_spec.num_states
-        # Token-axis buffers cover the largest step a super-chunk forward
-        # can schedule (LK_GPU_PREFILL_SUB_M), not just
-        # max_num_batched_tokens; the QSA layer slices these per sub-chunk.
+        # Token-axis buffers cover the widest step a super-chunk forward can
+        # schedule (get_forward_token_width), not just max_num_batched_tokens.
         max_tokens = get_forward_token_width(
             vllm_config.scheduler_config.max_num_batched_tokens
         )

@@ -204,9 +204,8 @@ def _qsa_mqa_paged_prefill_kernel(
             other=0.0,
             eviction_policy="evict_first",
         )
-        # With an fp8 cache, SM90 lowers this dot to reduced-precision wgmma
-        # accumulation; SM100 tcgen05 accumulates in fp32. The SM90 error
-        # (~1e-4 relative) is far below the e4m3 quantization noise floor.
+        # With an fp8 cache, SM90 lowers this dot to reduced-precision wgmma;
+        # SM100 tcgen05 stays fp32. The SM90 error is below the e4m3 floor.
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.reshape(scores, (BLOCK_N, TILE_R, NUM_HEADS_PADDED))
         score = tl.sum(tl.maximum(scores, 0.0), axis=2)
@@ -269,10 +268,8 @@ def _expand_qsa_indices_kernel(
         tl.where(valid, token, -1),
         mask=columns < OUTPUT_WIDTH,
     )
-    # TRAILING COUNT COLUMN: the packed buffer is OUTPUT_WIDTH+1 wide; the
-    # last column holds this row's valid-entry count (expanded blocks plus
-    # causal tail). It is NOT a token index — the sparse attention kernel
-    # reads it as the row's tile-loop bound.
+    # TRAILING COUNT COLUMN: column OUTPUT_WIDTH holds this row's valid-
+    # entry count, not a token index; attention reads it as the tile bound.
     if tl.program_id(1) == 0:
         tl.store(
             output_ptr + row * stride_output_row + OUTPUT_WIDTH * stride_output_column,
@@ -451,9 +448,8 @@ def expand_qsa_block_indices(
     output_width = token_topk + compress_ratio - 1
     assert block_indices.shape == (query_positions.numel(), block_topk)
     assert visible_blocks.shape == query_positions.shape
-    # +1: the packed buffer's trailing column holds each row's valid-entry
-    # count (never a token index); the index region below only writes
-    # columns [0, output_width).
+    # +1: the trailing column holds each row's valid-entry count (never a
+    # token index); the index region below writes [0, output_width).
     assert out.shape == (block_indices.shape[0], output_width + 1)
     column_block = 256
     grid = (block_indices.shape[0], triton.cdiv(output_width, column_block))

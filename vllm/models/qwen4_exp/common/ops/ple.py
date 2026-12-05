@@ -259,9 +259,8 @@ def ple_gate(
         raise ValueError("key, value, and hidden must have the same dtype")
     if key.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("PLE gate supports BF16 and FP16 inputs")
-    # The two outputs are CAP-wide by construction (they are the residual /
-    # conv inputs for the whole step). Callers that own those buffers pass
-    # them in so this op never allocates a second copy.
+    # The two outputs are CAP-wide by construction (residual / conv
+    # inputs for the whole step), so callers pass them in; no copy.
     gated = gated_out if gated_out is not None else torch.empty_like(hidden)
     normed = normed_out if normed_out is not None else torch.empty_like(hidden)
     assert gated.shape == hidden.shape and normed.shape == hidden.shape

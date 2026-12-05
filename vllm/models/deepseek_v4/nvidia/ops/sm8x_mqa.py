@@ -450,10 +450,8 @@ def _fp8_mqa_logits_prefill_kernel(
     logits = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     scale = tl.load(scale_ptr + offs_n, mask=valid_n, other=0.0)
 
-    # With one D block the K tile is loop-invariant: load and software-decode
-    # it ONCE for all heads (the uint8->f32 decode is the VALU bottleneck;
-    # re-running it per head made the head loop ~64x more VALU than tensor
-    # core work). Otherwise keep the per-d0 reload.
+    # With one D block the K tile is loop-invariant: decode it ONCE for
+    # all heads; the uint8->f32 decode is the VALU bottleneck.
     if BLOCK_D >= head_dim:
         k_tile = e4m3fn_u8_to_f32(
             tl.load(
@@ -530,9 +528,8 @@ def _fp8_mqa_logits_prefill_kernel(
     )
 
 
-# Wide K tiles keep the per-program K re-stream down (BN=256 was ~1.4x of
-# BN=128 on sm86); fall back one notch on devices whose dynamic shared
-# memory cannot hold the K stage. Winner cached per resolved device index.
+# Wide K tiles keep the per-program K re-stream down; fall back one
+# notch when dynamic shared memory cannot hold the K stage.
 _MQA_LOGITS_BN_CANDIDATES = (256, 128)
 _mqa_logits_bn_by_device: dict[int, int] = {}
 

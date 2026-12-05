@@ -201,17 +201,8 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
     return index_head_dim + index_head_dim // 128 * 4
 
 
-# SM120 (RTX 50 / GB10) has one hard page constraint per paged kernel family,
-# and v4.1's *mixed* compress_ratios ([0,0,2..,1..]) mean a single global block
-# size cannot satisfy all three at once on the packed BLHNC layout:
-#   * FlashInfer SM120 sparse-MLA decode: page == 64 states exactly.
-#   * DeepGEMM paged MQA (indexer), arch 12 + fp8: block_kv == 64 exactly.
-#   * BLHNC packs the indexer page inside the MLA block, so a block CANNOT be
-#     split into smaller kernel pages (no dense page to subdivide).
-# => every paged cache group must carry its OWN block = 64 * tokens_per_state,
-# so each holds exactly 64 states/page (num_states == 64 -> block_kv == 64) and
-# the kernel page equals the storage page (no split). Off SM120 -> None so the
-# group keeps the global block size (SWA=32, Hopper aligns to 64 globally).
+# SM120 FlashInfer decode and DeepGEMM paged MQA (arch 12 fp8) need a
+# 64-state page; block = 64 * tokens_per_state (BLHNC cannot split).
 _SM120_PAGED_KERNEL_STATES = 64
 
 
@@ -232,9 +223,8 @@ def _sm120_paged_block_size(tokens_per_state: int) -> int | None:
         return None
     block = _SM120_PAGED_KERNEL_STATES * max(1, int(tokens_per_state))
     if envs.VLLM_DSV41_SM120_PATH_CHECKS:
-        # DeepGEMM/FlashInfer arch12 asserts block_kv == block //
-        # tokens_per_state == 64; anything else reintroduces the
-        # "block_kv=32 != 64" page-size crash this pinning exists to fix.
+        # DeepGEMM/FlashInfer arch12 needs block_kv == block //
+        # tokens_per_state == 64; anything else trips that page assert.
         assert block % _SM120_PAGED_KERNEL_STATES == 0 and (
             block // max(1, int(tokens_per_state)) == _SM120_PAGED_KERNEL_STATES
         ), f"SM120 paged block {block} does not yield a 64-state page"
@@ -332,17 +322,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     backend_cls: ClassVar[type[AttentionBackend]]
     # Backend for the SWA cache layer; None uses the default SWA backend.
     swa_backend_cls: ClassVar[type[AttentionBackend] | None] = None
-    # KV-cache per-token block format (both layouts are paged). True (default)
-    # = fp8_ds_mla (UE8M0 block-scaled fp8 packed as uint8); False = plain
-    # bf16 / per-tensor fp8 KV row. Backends can override the instance hook when
-    # a single attention class dispatches across arch-specific layouts.
+    # KV-cache per-token block format (both paged). True = fp8_ds_mla
+    # (UE8M0 block-scaled fp8 as uint8); False = bf16 / per-tensor fp8.
     use_fp8_ds_mla_layout: ClassVar[bool] = True
     # The compressor of kv-source layers; a platform subclass swaps in one
     # that writes its compressed KV record with its own kernel.
     compressor_cls: ClassVar[type[DeepseekCompressor]] = DeepseekCompressor
-    # Prefill is processed in fixed-size chunks; this bounds the bf16 kv-gather
-    # workspace allocated in _forward_prefill and is also read by the dummy-run
-    # path to pre-reserve that workspace.
+    # Prefill runs in fixed-size chunks; this bounds the bf16 kv-gather
+    # workspace in _forward_prefill, also pre-reserved by dummy runs.
     PREFILL_CHUNK_SIZE: ClassVar[int] = 4
 
     # ---- attention-interface contract, declared by the platform subclass ----
@@ -458,13 +445,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.n_groups = config.o_groups
         self.n_local_groups = self.n_groups // tp_size
         self.window_size = config.sliding_window
-        # ---- v4.1 sparse-attention topology ----
-        # compress_ratios has one entry per layer (MTP layers included):
-        # 0 = pure sliding window, 1 = full-length compressed cache,
-        # 2 = ratio-2 compressed. Compressors and compressed-KV caches live
-        # only on ``kv_source_layer_ids``; indexers only on
-        # ``index_source_layer_ids``. Consumers reuse the most recently
-        # published source below them.
+        # 0 = pure sliding window, 1/2 = compressed cache; compressors live
+        # only on kv_source_layer_ids, indexers on index_source_layer_ids.
         compress_ratios = getattr(config, "compress_ratios", None)
         if compress_ratios is not None and layer_id < len(compress_ratios):
             self.compress_ratio = int(compress_ratios[layer_id])
@@ -576,9 +558,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.topk_indices_buffer = topk_indices_buffer
         self.candidate_block_buffer = candidate_block_buffer
 
-        # Register with compilation context for metadata lookup. Done before
-        # indexer/compressor creation so consumers can resolve their source
-        # layers through it.
+        # Register with the compilation context before indexer/compressor
+        # creation so consumers can resolve their source layers through it.
         compilation_config = vllm_config.compilation_config
         if prefix and prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -590,9 +571,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         self.indexer = None
         if self.is_index_source:
             index_k_cache: DeepseekV4IndexerCache | None
-            # Index K cache: owned only by kv-source layers (their indexer has
-            # wk/k_norm); non-owning index sources share the K cache of the
-            # latest kv source below them (its indexer produces the keys).
+            # Owned only by kv-source layers (their indexer has wk/k_norm);
+            # other index sources share the latest kv source's K cache below.
             if self.is_kv_source:
                 index_k_cache = self._indexer_cache_cls()(
                     head_dim=_indexer_k_cache_head_dim(
@@ -641,9 +621,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
         self.aux_stream_list = aux_stream_list
-        # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
-        # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
-        # before post-GEMM starts.
+        # [0]: GEMM start / post-GEMM event0; [1..3]: GEMM done events,
+        # [1] doubling as post-GEMM event1. Safe: GEMM joins before it runs.
         self.ln_events = [torch.cuda.Event() for _ in range(4)]
 
         assert cache_config is not None, "DeepseekV4 attention requires cache_config"
@@ -678,9 +657,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "decodes only on SM100."
             )
 
-        # Determine block_size based on the TP group's floor capability so the
-        # SWA geometry stays identical across ranks (hetero groups take the
-        # weaker 32). Defaults to 32 if platform info is unavailable.
+        # block_size from the TP group's floor capability keeps the SWA
+        # geometry identical across ranks (hetero: take the weaker 32).
         _floor = current_platform.group_capability_floor()
         _floor_family = -1 if _floor is None else _floor.to_int() // 10
         swa_block_size = 64 if _floor_family in (12,) else 32
@@ -1232,11 +1210,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if aux_streams is not None:
             aux_streams = aux_streams[:2]
 
-        # fused_wqa_wkv (heaviest) on default; the two lighter input GEMMs on
-        # aux streams 0/1 when their owning module exists. ln_events[0] is the
-        # fan-out start event; ln_events[1..2] are per-aux done events. The
-        # v4.1 indexer derives K from the kv-source compressor's latent, so
-        # unlike v4.0 there is no indexer K GEMM over hidden_states here.
+        # fused_wqa_wkv (heaviest) on the default stream, the two lighter
+        # input GEMMs on aux 0/1; ln_events[0] fans out, [1..2] signal done.
         aux_fns: list[Callable[[], Any] | None] = [None, None]
 
         if self.compressor is not None:
@@ -1408,10 +1383,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         assert not self.accepts_unnormed_unroped_query, (
             "the chunk-interleaved Q layout only pairs with a packed KV record"
         )
-        # Plain-row path: the [num_blocks, block_size, 512] cache stores the KV
-        # row in its element dtype (no Q padding). bf16 rewrites q in place;
-        # per-tensor fp8 writes a separately-allocated fp8 q and quantizes the
-        # KV row.
+        # Plain-row path: the [num_blocks, block_size, 512] cache holds the
+        # KV row in its element dtype, with no Q padding.
         block_size = swa_metadata.block_size
         assert swa_kv_cache.shape[1:] == (block_size, self.head_dim)
         swa_kv_cache_3d = swa_kv_cache
@@ -1455,10 +1428,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         return self.backend_cls
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
-        # Only kv-source layers own a compressed-KV cache; consumers read the
-        # source's cache through the forward context, and cr==0 layers are
-        # pure SWA. The SWA cache is allocated separately as
-        # DeepseekV4SWACache.
+        # Only kv-source layers own a compressed-KV cache; consumers read
+        # it through the forward context, cr==0 layers are pure SWA.
         if not self.is_kv_source:
             return None
         return FullAttentionManager.layer_config(
@@ -1548,9 +1519,8 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             576 if uses_fp8_ds_mla_layout and not _use_v41_mxfp8_kv_record() else 512
         )
         spec = MLAAttentionSpec(
-            # SM120: 64 * compress_ratio so the indexer page holds exactly 64
-            # states => DeepGEMM paged-MQA block_kv == 64 (arch 12 fp8 requires
-            # exactly 64); elsewhere global.
+            # SM120: 64 * compress_ratio so the indexer page is a 64-state page
+            # (arch-12 fp8 needs block_kv == 64); elsewhere the global block.
             block_size=(
                 _sm120_paged_block_size(self.compress_ratio)
                 or self.cache_config.block_size
@@ -1795,8 +1765,7 @@ class DeepseekV4Indexer(nn.Module):
         assert self.owns_k
         indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
         # ReplicatedLinear returns (output, bias); bias is None. Rows at
-        # non-boundary tokens hold garbage latent and are skipped by the
-        # store kernel.
+        # non-boundary tokens hold garbage latent, skipped by the store.
         k_pre, _ = self.wk(latent)
         indexer_k_norm_rope_store(
             k_pre,

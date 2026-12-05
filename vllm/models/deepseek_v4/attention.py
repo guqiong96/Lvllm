@@ -711,21 +711,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         raw = get_forward_context().attn_metadata
         own = raw.get(self.swa_cache_layer.prefix) if isinstance(raw, dict) else None
         if isinstance(own, list):
-            # Super-chunk step: the SWA metadata is one entry per slice, and
-            # this stage is per row (indexer, MQA and the KV insert), so walk
-            # the slices with their own metadata instead of reading attributes
-            # off the list. Measured 2026-11-12 on DeepSeek-V4-Flash 0731.
+            # Super-chunk step: SWA metadata is one entry per slice while this
+            # stage is per row, so each slice is walked with its own metadata.
             from vllm.forward_context import (
                 override_forward_context,
                 slice_forward_context,
                 slice_token_count,
             )
 
-            # forward_mqa writes into the padded out buffer, so q has to carry
-            # the padded head width here too: the non-sliced paths pad through
-            # _pad_q_heads, and this branch used to hand over the raw width
-            # (TP2: 32 local heads against a 64-head buffer -> the same
-            # "output buffer shape must match q shape" assertion).
+            # forward_mqa writes into the padded out buffer, so q must carry
+            # the padded head width here too, as _pad_q_heads does elsewhere.
             q = self._pad_q_heads(q)
             ctx = get_forward_context()
             offset = 0
@@ -782,9 +777,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if isinstance(attn_metadata, dict):
             _own = attn_metadata.get(self.swa_cache_layer.prefix)
             if isinstance(_own, list):
-                # Super-chunk step: one metadata per slice, and the insert is a
-                # per-row operation (q/kv/positions/slot_mapping), so walk the
-                # slices in order and write into the same q buffer.
+                # Super-chunk step: one metadata per slice, and the insert is
+                # per row (q/kv/positions/slot_mapping): walk the slices.
                 from vllm.forward_context import (
                     override_forward_context,
                     slice_forward_context,
@@ -1275,9 +1269,8 @@ class DeepseekV4Indexer(nn.Module):
         ] = []
         offset = 0
         for index, metadata in enumerate(slices):
-            # Each slice's metadata describes its own rows, while the forward
-            # holds the whole batch, so the tensors are cut with a running
-            # offset.
+            # Each slice's metadata covers its own rows; the forward holds the
+            # whole batch, so tensors are cut with a running offset.
             lo, hi = offset, offset + slice_token_count(metadata)
             with override_forward_context(
                 slice_forward_context(context, index, [self.k_cache.prefix])

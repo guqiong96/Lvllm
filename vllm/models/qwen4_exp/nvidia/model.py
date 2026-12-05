@@ -471,8 +471,7 @@ class Qwen4ExpModel(nn.Module):
         self.topk_indices_buffer: torch.Tensor | None
         if self._qsa_layer_ids:
             # One row per token of the *forward*, not of the inner slice: the
-            # runner hands each slice its own global row range
-            # (topk_indices_buffer[lo:hi]).
+            # runner hands each slice its own global row range.
             forward_tokens = get_forward_token_width(
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
@@ -719,10 +718,8 @@ class Qwen4ExpModel(nn.Module):
                     ),
                     flush=True,
                 )
-                # Which layer first leaves a row of a wide step non-finite.
-                # A step can be 3200 rows (two Mamba blocks) while the model's
-                # inner width is 1024, and qwen38_tp2_3090 shows rows past 1024
-                # going NaN there -- this names the layer, not the symptom.
+                # Which layer first leaves a row of a wide step non-finite: the
+                # step can be wider than the model's inner chunk width.
                 import torch as _t
 
                 if not _t.cuda.is_current_stream_capturing():

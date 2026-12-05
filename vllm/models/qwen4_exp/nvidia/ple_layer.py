@@ -448,10 +448,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ctx_wide = get_forward_context()
         parent_wide = getattr(ctx_wide, "super_chunk_parent", None)
         if parent_wide is not None and self.prefix in parent_wide:
-            # Whole step in one pass, on the parent metadata -- the same call a
-            # plain step makes. A convolution over the residual stream reads
-            # neighbouring rows, so it is not a row-local kernel and the
-            # reference keeps such components on the parent ForwardBatch.
+            # Whole step in one pass on the parent metadata: a convolution over
+            # the residual reads neighbouring rows, so it is not row-local.
             with override_forward_context(
                 replace(ctx_wide, attn_metadata=parent_wide)
             ):
@@ -490,14 +488,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         raw = get_forward_context().attn_metadata
         metas = raw.get(self.prefix) if isinstance(raw, dict) else None
         if isinstance(metas, list):
-            # A planned step stores this group's metadata as a list of per-slice
-            # children (`SuperChunkChildren`). This pass reads the WHOLE-STEP
-            # fields and slices the row axis itself, so the entry it wants is
-            # the parent's -- the same lookup `_run_short_conv` makes right
-            # below, and the reason the lean path used to never run under a
-            # plan (two CAP-wide [rows, hc*H] buffers, 625 MiB each at 32000
-            # rows, plus the 625 MiB contiguous request that OOMed 250K twice
-            # on 2x5060Ti on 2026-11-14).
+            # A planned step stores per-slice children, but this pass reads the
+            # WHOLE-STEP fields and slices rows itself: it wants the parent's.
             parent = getattr(get_forward_context(), "super_chunk_parent", None)
             if parent is None or self.prefix not in parent:
                 vram_ledger.gate(
@@ -562,15 +554,8 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             if lo == 0:
                 init = has_init[:1]
             else:
-                # The prefix is already in the slot: the previous block left its
-                # own tail there (see the write after `ple_conv`). Indexing
-                # `conv_in` with absolute row offsets -- the old code -- cannot
-                # work: `conv_in` is BLOCK-local (`empty_like(hidden_states[sl])`),
-                # so with `block_rows` = the inner chunk it read rows of the
-                # current block, or none at all
-                # ("size of tensor a (9) must match tensor b (0) at dim 2",
-                # 2x5060Ti 2026-11-14). The pass was only ever correct for a
-                # one-block step, which `forward` never calls it for.
+                # The prefix is already in the slot: the prior block wrote its
+                # tail there. conv_in is BLOCK-local: no absolute row offsets.
                 init = torch.ones(1, dtype=torch.bool, device=hidden_states.device)
             ple_conv(
                 inputs=conv_in,
@@ -588,9 +573,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             )
             if hi < num_tokens:
                 # Leave THIS block's tail in the slot: it is the next window's
-                # prefix. Idempotent with what the kernel itself writes as the
-                # block's final state, and never done for the last block (that
-                # value must come from the kernel, spec slots included).
+                # prefix. Never for the last block -- the kernel writes that.
                 conv_state[slot, :, -state_len:].copy_(
                     conv_in[-state_len:].transpose(0, 1)
                 )
@@ -625,20 +608,11 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         assert embeddings.shape[0] == hidden_states.shape[0]
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
         # Super-chunk: gated/normed are CAP-wide outputs, but the kv_proj
-        # intermediate ([T, hc*H + H] = 800 MiB at CAP=32768) is a pure
-        # temporary. Run the projection + gate per inner-sized row block
-        # (SGLang engram super_chunk_token_plan parity) so only the two
-        # outputs stay CAP-sized.
+        # intermediate is a pure temporary, so run it per inner-sized block.
         num_tokens = hidden_states.shape[0]
         block_rows = int(self._ple_gate_block_rows) if self._ple_gate_block_rows else 0
-        # Whole-token windowed pass (reference split): every block convolves
-        # itself inside a window prefixed by the previous `state_len` rows, and
-        # the gated result is written straight back into the residual. That is
-        # what keeps the two CAP-wide buffers from existing at all -- peak is
-        # the residual plus one block. SGLang: "Each pass convolves one
-        # token-axis block per row, prefixed by a gather of the state_len tokens
-        # right before the window ... outputs and the final state match the
-        # single dense conv column for column" (engram/qwen4_exp _forward_rows).
+        # Whole-token windowed pass: one block per row group, window prefixed
+        # by state_len rows; matches the dense conv, peak = residual + block.
         if (
             block_rows
             and num_tokens > block_rows

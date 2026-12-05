@@ -81,9 +81,8 @@ def _probe_cache_nan_rows(tag: str, cache: torch.Tensor, rows: torch.Tensor) -> 
     idx = idx[idx >= 0]
     if idx.numel() == 0:
         return
-    # NEVER materialize via reshape: a packed pool has stride(0) > rows per
-    # block, so reshape would copy the whole multi-GiB pool. Gather by
-    # (block, offset) instead.
+    # NEVER materialize via reshape: a packed pool has stride(0) > rows
+    # per block, so reshape copies the pool. Gather by (block, offset).
     if cache.dim() == 4:
         n_blocks, blk_sz = cache.shape[0], cache.shape[1]
         n_rows = n_blocks * blk_sz
@@ -232,23 +231,12 @@ def _emulate_sparse_mla(
     )
 
 
-# The SM120 sparse-MLA op auto-selects: a standalone *decode* instantiation
-# while num_tokens <= 64 (built only for the (heads, topk) pairs in
-# flashinfer _DECODE_DSV4_DISPATCH), otherwise the paged prefill orchestrator,
-# which asserts num_tokens > 64 in C++. A v4.1 prefill index row is
-# ``window + max_image_tokens`` wide, so a VL variant hands 1152-wide rows to a
-# short prefill (<= 64 tokens: a 2-token warmup batch, a chunk tail, a short
-# prompt) and neither specialization matches -> "no decode kernel for this
-# shape". Index rows are prefix-filled and -1 padded, so cutting the width to
-# the smallest instantiated width that covers max(len) is lossless; the rare
-# row that genuinely needs > 1024 candidates crosses the token threshold
-# instead by replaying row 0 into scratch rows.
+# SM120 picks decode at <= 64 tokens else the prefill orchestrator, and
+# both accept only compiled widths: snap rows (padding is lossless).
 _SM120_DECODE_MAX_TOKENS = 64
 _SM120_DECODE_TOPK_FALLBACK = (128, 192, 256, 512, 1024)
 # topk widths compiled into sparse_mla_sm120_prefill.cu's
-# dispatch_dsv4_single (the dual-cache variant additionally requires exactly
-# 128, which the width snap below satisfies whenever no row exceeds the
-# window; >128 candidate rows only exist inside image spans).
+# dispatch_dsv4_single (the dual-cache variant needs exactly 128).
 _SM120_PREFILL_TOPK_WIDTHS = (128, 192, 256, 512, 1024, 2048)
 
 
@@ -376,10 +364,8 @@ def _sm120_prefill_dispatch_view(
     if rows == 0:
         return q, swa_indices, swa_lens, out, None, 0
     if rows > _SM120_DECODE_MAX_TOKENS:
-        # Paged prefill orchestrator region: its DSV4 specializations are
-        # compiled for their own width list, so a wide VL row (window +
-        # image) needs the same snap here as short rows do in the decode
-        # table -- the 1152-wide rows crash the orchestrator too.
+        # Prefill orchestrator: its DSV4 specializations have their own width
+        # list, so wide VL rows need the same snap as short decode rows.
         widths = _SM120_PREFILL_TOPK_WIDTHS
         region = "prefill-orchestrator"
     else:
@@ -406,9 +392,8 @@ def _sm120_prefill_dispatch_view(
         return q, swa_indices, swa_lens, out, None, 0
     pad = _SM120_DECODE_MAX_TOKENS + 1 - rows
     if rows <= _SM120_DECODE_MAX_TOKENS:
-        # The padded rows land in the *orchestrator*, so snap the width to
-        # the prefill list (rows needing > 1024 candidates take the 2048
-        # template) instead of leaving an unsupported width there.
+        # The padded rows land in the orchestrator, so snap to the prefill
+        # list (rows needing > 1024 candidates take the 2048 template).
         prefill_cover = [w for w in _SM120_PREFILL_TOPK_WIDTHS if w >= needed]
         if prefill_cover:
             _sm120_assert_rows_fit(
@@ -461,11 +446,8 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
         # Platform.group_capability_floor).
         floor = current_platform.group_capability_floor()
         if floor is not None and floor.to_int() // 10 == 12:
-            # SM120 sparse-MLA decode is compiled for a 64-state page; v4.1
-            # pins each cache group to 64 * compress_ratio tokens (see
-            # deepseek_v4_1.attention._sm120_paged_block_size), so accept any
-            # 64-multiple rather than pinning the global block size (which
-            # would force a physical page split the BLHNC layout cannot do).
+            # SM120 sparse-MLA decode wants a 64-state page; v4.1 pins groups
+            # to 64 * compress_ratio, so accept any 64-multiple (no split).
             return [MultipleOf(64)]
         return [128]
 
@@ -668,9 +650,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         positions: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
-        # The TRTLLM-gen kernel requires h_q in {64, 128}, so the output buffer
-        # is allocated at the padded head count while q arrives at the local
-        # head count; _forward pads q to match before the launcher.
+        # TRTLLM-gen needs h_q in {64, 128}: output is allocated at the padded
+        # head count, q arrives at the local count and _forward pads it.
         assert output.shape[0] == q.shape[0] and output.shape[-1] == q.shape[-1], (
             f"output buffer shape {output.shape} incompatible with q shape {q.shape}"
         )
@@ -800,9 +781,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         query_start_loc = swa_metadata.query_start_loc[: num_reqs + 1]
         seq_lens = swa_metadata.seq_lens[:num_reqs]
         assert seq_lens.dtype == torch.int32
-        # SWA-only layers all build the same mixed sparse indices, so the first
-        # one caches them for the step; indexer layers depend on their own topk
-        # indices and stay uncached.
+        # SWA-only layers build identical mixed sparse indices, so the first
+        # caches them for the step; indexer layers stay uncached.
         cached_sparse = (
             swa_metadata.flashinfer_sparse_index_cache.get("swa_only")
             if swa_only
@@ -888,9 +868,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             assert query.dtype == torch.bfloat16
             query = query.contiguous()
 
-        # The TRTLLM-gen sparse-MLA kernel requires h_q in {64, 128}; zero-pad
-        # the query heads to the allocated output head count. Padded heads attend
-        # to the shared KV and are sliced off downstream (output is padded too).
+        # TRTLLM-gen needs h_q in {64, 128}: zero-pad the query heads to the
+        # output head count; padded heads are sliced off downstream.
         padded_heads = output.shape[1]
         if query.shape[1] < padded_heads:
             padded_query = query.new_zeros(
@@ -1379,9 +1358,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 window_size=self.window_size,
                 has_image=swa_metadata.prefill_left_visible is not None,
             )
-            # DIAGNOSTIC (NaN hunt): sanitize -1 padding to VALID indices
-            # after snap/assert so the prefix-filled invariant check still
-            # sees the raw rows.
+            # DIAGNOSTIC: sanitize -1 padding after the snap/assert so the
+            # prefix-filled invariant check still sees the raw rows.
             swa_indices_chunk = _sanitize_negative_indices(swa_indices_chunk)
             if pad_rows and extra_sparse_indices_chunk is not None:
                 # Scratch rows must exist in every segment of this call.

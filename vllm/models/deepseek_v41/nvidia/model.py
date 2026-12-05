@@ -683,9 +683,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                 if mhc_stream is not None
                 else mhc_pre_delayed_tilelang
             )
-        # The reference collapses each sublayer's input with the *previous*
-        # sublayer's pre-mix: attention uses the pre-mix carried in (identity
-        # for the first layer), the FFN uses this layer's attention pre-mix.
+        # The reference collapses each sublayer's input with the previous
+        # sublayer's pre-mix: attention uses the incoming one, FFN this one.
         if residual is None:
             assert isinstance(x, torch.Tensor)
             if x.dim() == 2:
@@ -962,9 +961,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.rms_norm_eps = config.rms_norm_eps
 
         # Three aux streams: one per non-default input GEMM in
-        # DeepseekV4Attention._run_parallel_input_projections
-        # (compressor kv_score, indexer.weights_proj). fused_wqa_wkv stays on
-        # the default stream.
+        # _run_parallel_input_projections; fused_wqa_wkv stays on default.
         aux_stream_list = [torch.cuda.Stream() for _ in range(3)]
         # Keep mHC independent of the streams used inside attention.
         mhc_overlap = supports_mhc_overlap(vllm_config)
@@ -1001,10 +998,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             dtype=torch.int32,
         )
 
-        # Two-level candidate filtering: the indexer at
-        # candidate_source_layer_id publishes the top candidate blocks of
-        # compressed positions here; later ratio-1 indexers (24/28/32/36)
-        # mask their scores with it.
+        # Two-level filtering: the indexer at candidate_source_layer_id
+        # publishes candidate blocks that later ratio-1 indexers mask with.
         candidate_source_layer = getattr(config, "candidate_source_layer_id", -1)
         candidate_topk_blocks = getattr(config, "candidate_topk_blocks", 0)
         if candidate_source_layer >= 0 and candidate_topk_blocks > 0:
@@ -1171,9 +1166,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
 
         # The n-gram hash needs a slot-keyed rolling store of compressed ids
-        # (chunked prefill / decode lookback); key it off the first local
-        # layer's sliding-window KV cache. Only PP ranks owning an engram
-        # layer need it.
+        # for lookback, so key it off the first local layer's SWA cache.
         self.engram_hash: NgramHashState | None = None
         self.engram_dp_shared_memory = bool(
             vllm_config.engram_config and vllm_config.engram_config.dp_shared_memory
@@ -1228,12 +1221,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
-        # PP intermediate tensors carry the multi-stream hidden_states
-        # of shape (num_tokens, hc_mult, hidden_size) — V4 expands the
-        # token embedding to hc_mult streams before the first decoder
-        # layer and keeps that shape until the final hc collapse — plus the
-        # (num_tokens, hc_mult) pre-mix the next rank's first layer needs
-        # for its attention collapse.
+        # PP intermediates: (tokens, hc_mult, hidden) streams plus the
+        # (tokens, hc_mult) pre-mix the next rank's first layer collapses with.
         tensors = {
             "hidden_states": torch.zeros(
                 (batch_size, self.hc_mult, self.config.hidden_size),
@@ -1317,11 +1306,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             count = len(own) if isinstance(own, list) else None
             if count is not None:
-                # The hash is per token: each plan slice is hashed with its own
-                # SWA metadata (request rows, slot mapping, block table) and the
-                # pieces are concatenated back into token order. Request rows
-                # advance slice by slice because a slice never straddles a
-                # request.
+                # Per token: hash each slice with its own SWA metadata; a slice
+                # never straddles a request, so the rows just advance as we go.
                 if lookback_token_ids is None and not self.engram_hash.use_slot_cache:
                     raise NotImplementedError(
                         "engram needs `lookback_token_ids` from the model "
@@ -1372,8 +1358,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     "DeepseekSparseSWAMetadata", attn_metadata[self.engram_swa_prefix]
                 )
                 # Image-span tokens are dead: they break n-grams (hash op
-                # takes True=dead) and their gate is zeroed (Engram.forward
-                # takes True=keep).
+                # takes True=dead) and their gate is zeroed (gate True=keep).
                 image_mask = image_sentinel_mask(input_ids)
                 engram_mask = ~image_mask
                 if lookback_token_ids is None:
@@ -1518,8 +1503,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
         # Collapse the hc copies with the pre-mix from the last layer's FFN
-        # mixes — the mix the reference applies via
-        # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
+        # mixes; v4.1 has no learned hc_head.
         assert pre_mix is not None
         hidden_states = hc_collapse_triton(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
@@ -1745,9 +1729,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Pre-compute expert mapping ONCE.
         expert_mapping = self.get_expert_mapping()
 
-        # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
-        # block count so the standard loaders below slice it evenly (trailing
-        # ranks land on the zero pad). SP / unquantized ones need no padding.
+        # Block-FP8 shared experts: pad the intermediate to the TP-uniform
+        # block count so the loaders slice it evenly (trailing ranks = pad).
         pad_shared_expert = (
             getattr(self.quant_config, "weight_block_size", None) is not None
             and not self.use_sequence_parallel
@@ -1793,10 +1776,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 break
             else:
                 if ".experts." in name:
-                    # E8M0 scales are stored as float8_e8m0fnu in
-                    # checkpoints but the MoE param is uint8. copy_()
-                    # would do a numeric conversion (e.g. 2^-7 → 0),
-                    # destroying the raw exponent bytes.
+                    # E8M0 scales are float8_e8m0fnu in checkpoints but the MoE
+                    # param is uint8: copy_() would convert 2^-7 to 0.
                     if (
                         "weight_scale" in name
                         and loaded_weight.dtype == torch.float8_e8m0fnu
@@ -1811,9 +1792,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         if is_pp_missing_parameter(name_mapped, self):
                             continue
                         param = params_dict[name_mapped]
-                        # We should ask the weight loader to return success or not
-                        # here since otherwise we may skip experts with other
-                        # available replicas.
+                        # Ask the loader if it succeeded: otherwise experts
+                        # with other replicas could be skipped.
                         weight_loader = typing.cast(
                             Callable[..., bool], param.weight_loader
                         )
@@ -1927,25 +1907,22 @@ def _make_deepseek_v4_weights_mapper(
     expert_dtype: str, linear_scale_name: str = "weight_scale_inv"
 ) -> WeightsMapper:
     if expert_dtype == "fp4":
-        # MXFP4 experts use Mxfp4MoEMethod, which registers scales as
-        # ``w{1,2,3}_weight_scale`` (no _inv suffix). Linear scales use the
-        # parameter name registered by their quantization method.
+        # MXFP4 experts (Mxfp4MoEMethod) register ``w{1,2,3}_weight_scale``,
+        # no _inv; linear scales use their method's own parameter name.
         scale_regex = {
             # ``.base_layer.``-namespace variant (LoRA-wrapped experts).
             re.compile(
                 r"(\.experts\.\d+\.w[123]\.base_layer)\.scale$"
             ): r"\1.weight_scale",
             re.compile(r"(\.experts\.\d+\.w[123])\.scale$"): r"\1.weight_scale",
-            # The ``embed.weight`` -> ``embed_tokens.weight`` suffix rule
-            # renames the engram fp8 table but not its scale; route the
-            # scale explicitly to the same module.
+            # The embed.weight -> embed_tokens.weight suffix rule renames the
+            # engram fp8 table but not its scale; route the scale here too.
             re.compile(r"(engram\.embed)\.scale$"): r"\1_tokens.weight_scale_inv",
             re.compile(r"\.scale$"): f".{linear_scale_name}",
         }
     else:
-        # FP8 experts use Fp8MoEMethod (block_quant=True), which registers
-        # scales as ``w{13,2}_weight_scale_inv``. Map all ``.scale`` keys
-        # there.
+        # FP8 experts use Fp8MoEMethod (block_quant=True), registering
+        # ``w{13,2}_weight_scale_inv``; map every ``.scale`` key there.
         scale_regex = {
             # ``.base_layer.``-namespace variant of the above.
             re.compile(
@@ -2174,8 +2151,7 @@ class DeepseekV41LLMForCausalLM(
                     layer.engram.embed_tokens.collapse_huge_pages()
 
     # The huge engram hash tables are skipped by the main sweep (read
-    # pre-filter in the safetensors iterator) and loaded by a dedicated
-    # post-load pass; see process_weights_after_loading / nvidia/engram.py.
+    # pre-filter) and loaded by the deferred post-load pass below.
     weight_load_skip_patterns = (re.compile(r"engram\.embed\.(weight|scale)$"),)
 
     def load_deferred_weights(self, model_config) -> None:

@@ -240,10 +240,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             kv_cache = kv_cache.unsqueeze(-2)
 
         if _is_sm8():
-            # Triton SM80/86 path: single-pass combined dequant of the SWA +
-            # compressed candidates into gathered bf16, then bmm scores +
-            # sink-aware finish. No fp8e4nv types anywhere (uint8 byte-decode
-            # in-kernel), so it compiles on Ampere.
+            # Triton SM80/86 path: single-pass dequant of SWA + compressed
+            # candidates into bf16, uint8 byte-decode (no fp8e4nv) on Ampere.
             if not hasattr(self, "_sm8x_buffers"):
                 self._sm8x_buffers = Sm8xAttnBuffers()
             sm8x_decode_attention(
@@ -359,14 +357,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         combined_topk = round_up(top_k + self.window_size + self.max_image_tokens, 128)
         for chunk_start, chunk_end, chunk_N, chunk_M in chunk_plan:
             chunk_size = chunk_end - chunk_start
-            # Same reason as deepseek_v41/nvidia/flashmla.py: the plan's
-            # `chunk_M` is a CPU upper bound, while the kernels use the exact
-            # per-request gather length, and a bound one window too small lets
-            # the SWA gather write past the workspace.
+            # chunk_M is a CPU upper bound while the kernels use the exact
+            # gather length: a bound a window short overruns the workspace.
             chunk_M = chunk_N + int(gather_lens[chunk_start:chunk_end].max())
-            # One row per token of THIS chunk, not per inner-sized batch: a
-            # super-chunk forward carries thousands of tokens and the buffer
-            # below is written per token (see the v4.1 twin).
+            # One row per token of THIS chunk, not per inner-sized batch:
+            # a super-chunk forward carries thousands of tokens.
             query_start = (
                 query_start_loc_cpu[num_decodes + chunk_start] - prefill_token_base
             )
@@ -441,9 +436,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             )
             if _is_sm8():
                 if sm8x_tiled_prefill_enabled():
-                    # Tiled port (query chunk x topk chunk x head block):
-                    # each gathered KV row is loaded once per 8 heads instead
-                    # of once per (query, head). Same contract as below.
+                    # Tiled port (query x topk x head block): each gathered KV
+                    # row is loaded once per 8 heads, same contract as below.
                     sm8x_tiled_sparse_mla_prefill(
                         q=q[query_start:query_end],
                         kv_flat=kv.view(-1, q.shape[-1]),
@@ -456,8 +450,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     )
                 else:
                     # Triton flash-style sparse prefill over the gathered rows;
-                    # same contract as flash_mla_sparse_fwd (flat row ids +
-                    # per-query topk_length, -1 = padding).
+                    # same contract as flash_mla_sparse_fwd (-1 = padding).
                     sparse_mla_fwd_with_sink(
                         q=q[query_start:query_end],
                         kv=kv.view(-1, q.shape[-1]),

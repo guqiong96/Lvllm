@@ -147,9 +147,8 @@ class DeepseekV41ForCausalLM(
     # The MTP draft head is not LoRA-adapted.
     lora_skip_prefixes = ["mtp."]
 
-    # The MoE router needs raw token ids to detect image-span tokens
-    # (all carrying image_token_id, see common/mm_preprocess.py) and apply
-    # bias_vl.
+    # The MoE router needs raw token ids to spot image-span tokens
+    # (all carry image_token_id) and apply bias_vl.
     requires_raw_input_tokens = True
 
     @classmethod
@@ -191,15 +190,8 @@ class DeepseekV41ForCausalLM(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
-        # The outer mapper (see load_weights) fully resolves HF names into
-        # this wrapper's namespace before AutoWeightsLoader strips the
-        # "language_model." prefix and delegates to the child's load_weights,
-        # so the child's own mapper must be a no-op. Its suffix rules are not
-        # idempotent (e.g. "lm_head.weight".endswith("head.weight") would
-        # re-fire "head.weight" -> "lm_head.weight").  Keep the real checkpoint
-        # mapper for the deferred Engram pass: its generator yields raw HF text
-        # names (``layers.N.engram.embed.weight``), not the VL-re-rooted
-        # ``language_model.`` names that pass 1 hands this child.
+        # The outer mapper resolves HF names, so the child's must be a no-op:
+        # its suffix rules are not idempotent. Raw HF names stay for Engram.
         self.language_model._checkpoint_hf_to_vllm_mapper = (
             self.language_model.hf_to_vllm_mapper
         )
@@ -349,9 +341,8 @@ class DeepseekV41ForCausalLM(
         )
 
     def process_weights_after_loading(self) -> None:
-        # Model-level post-load hook (called by the loader after any load
-        # format). Under DummyModelLoader the child's load_weights — and
-        # hence its finalize step — is bypassed, so run it here instead.
+        # Post-load hook: DummyModelLoader bypasses the child's load_weights
+        # (and its finalize step), so run finalization from here too.
         if getattr(self, "_weights_finalized", False):
             return
         self.language_model.process_weights_after_loading()

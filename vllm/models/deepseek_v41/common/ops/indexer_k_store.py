@@ -77,12 +77,8 @@ def indexer_k_norm_rope_store(
         token_stride = head_dim
         scale_dim = 4  # single float32 scale
 
-    # ROCm reads this cache back with the 16x16-tiled ("SHUFFLE") value
-    # layout: cp_gather_indexer_k_quant_cache_triton on prefill and aiter's
-    # deepgemm_fp8_paged_mqa_logits(Preshuffle=True) on decode both select it
-    # from ``block_size > 1``, matching the v4.0 writer
-    # (indexer_k_quant_and_cache_triton). Writing row-major here would hand
-    # both readers permuted key bytes.
+    # ROCm reads this cache back with the 16x16-tiled ("SHUFFLE")
+    # layout; writing row-major here hands both readers permuted bytes.
     block_size = k_cache.shape[1]
     shuffle = current_platform.is_rocm() and block_size > 1
     if shuffle:
@@ -174,8 +170,7 @@ def _indexer_k_norm_rope_quant_store_kernel(
     k = k.to(tl.float32)
 
     # ── Register-based GPT-J forward RoPE in fp32 ─────────────────────
-    # A latent stands for the first token of its group, so group j takes
-    # position j * compress_ratio.
+    # A latent stands for its group's first token: position j * ratio.
     NUM_PAIRS: tl.constexpr = HEAD_SIZE // 2
     NOPE_HEAD_DIM: tl.constexpr = HEAD_SIZE - ROPE_HEAD_DIM
     NOPE_PAIRS: tl.constexpr = NOPE_HEAD_DIM // 2

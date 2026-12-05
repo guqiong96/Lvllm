@@ -17,9 +17,8 @@ if current_platform.is_rocm():
 else:
     _ON_GFX950 = False
 
-# The ring and raw rows a ratio-2 request program pools are not adjacent, so
-# reading them as one tile means joining two pointers. ROCm's Triton fails to
-# legalize `tt.join` on pointers, so there the two rows are loaded separately.
+# The ring and raw rows a ratio-2 request program pools are not
+# adjacent, and ROCm's Triton cannot legalize `tt.join` on pointers.
 _JOIN_ROW_PTRS = not current_platform.is_rocm()
 
 

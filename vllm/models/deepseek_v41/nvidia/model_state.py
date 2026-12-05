@@ -393,12 +393,8 @@ class DeepseekV41ModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-        # Accepted for interface parity with the other model states. This state
-        # builds one metadata per group for the whole step: it does not narrow
-        # per super-chunk slice, so the plan only changes the layers that slice
-        # themselves. Dropping the argument here killed every DeepSeek-V4.1 boot
-        # ("prepare_attn() got an unexpected keyword argument
-        # 'super_chunk_plan'", 2026-11-13).
+        # Accepted for interface parity: this state builds one metadata per
+        # group for the whole step, so it never narrows per super-chunk.
         super_chunk_plan: Any | None = None,
     ) -> dict[str, Any]:
         if self._replay is None:

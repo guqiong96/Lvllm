@@ -448,11 +448,7 @@ class DeepseekCompressor(nn.Module):
         own = attn_metadata.get(self.state_cache.prefix)
         if isinstance(own, list):
             # Super-chunk step: one metadata per slice, so the window is
-            # compressed slice by slice under its own context. Reading
-            # slot_mapping off the list is what failed with "'list' object has
-            # no attribute 'slot_mapping'" on DeepSeek-V4-Flash 0731
-            # (2026-11-12/13); every other stage of this model already walks
-            # the slices the same way.
+            # compressed slice by slice under its own context.
             from vllm.forward_context import (
                 override_forward_context,
                 slice_forward_context,
