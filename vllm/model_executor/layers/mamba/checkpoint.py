@@ -11,6 +11,51 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
+
+_CKPT_DUMP_LEFT = lk_diag_dump_budget(40)
+_CKPT_WHY_LEFT = lk_diag_dump_budget(10)
+
+# The scheduler decides checkpoints now, so a step that exports none has to name
+# the guard that declined it here instead of re-deriving the rules.
+
+
+def _ckpt_why(tag, m, cache_config, ckpt_align=None, extra=None):
+    """Which guard declined every checkpoint in this step."""
+    global _CKPT_WHY_LEFT
+    if _CKPT_WHY_LEFT <= 0:
+        return
+    _CKPT_WHY_LEFT -= 1
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "[ckpt-why] %s n=%d reqs=%d hash=%s align_tok=%s ckpt_align=%s extra=%s",
+        tag,
+        m.num_actual_tokens,
+        m.num_reqs,
+        cache_config.hash_block_size,
+        cache_config.cache_hit_alignment_tokens,
+        ckpt_align,
+        extra,
+    )
+
+
+def _ckpt_dump(tag: str, m, request_rows, offsets, state_idx):
+    """What this batch was told to export, row by row."""
+    global _CKPT_DUMP_LEFT
+    if _CKPT_DUMP_LEFT <= 0:
+        return
+    _CKPT_DUMP_LEFT -= 1
+    import logging
+
+    logging.getLogger(__name__).warning(
+        "[ckpt] %s n=%d rows=%s offsets=%s state_idx=%s",
+        tag,
+        m.num_actual_tokens,
+        request_rows,
+        offsets,
+        state_idx.tolist() if hasattr(state_idx, "tolist") else state_idx,
+    )
 
 
 def align_mamba_prefill_checkpoints(
@@ -65,9 +110,28 @@ class MambaPrefillCheckpointBuilder:
             or self.checkpoint_alignment is None
             or not m.mamba_prefill_checkpoints
         ):
+            _ckpt_why(
+                "declined",
+                m,
+                self.vllm_config.cache_config,
+                self.checkpoint_alignment,
+                extra={
+                    "prefix_caching": (
+                        self.vllm_config.cache_config.enable_prefix_caching
+                    ),
+                    "planned": bool(m.mamba_prefill_checkpoints),
+                },
+            )
             return None
         ckpts = m.mamba_prefill_checkpoints
         if ckpts.keys().isdisjoint(request_rows):
+            _ckpt_why(
+                "no-row-planned",
+                m,
+                self.vllm_config.cache_config,
+                self.checkpoint_alignment,
+                extra=len(ckpts),
+            )
             return None
         checkpoint_offsets = [0] * len(request_rows)
         state_indices = [NULL_BLOCK_ID] * len(request_rows)
@@ -77,6 +141,7 @@ class MambaPrefillCheckpointBuilder:
         all_query_lens = m.query_start_loc_cpu.diff().tolist()
         query_lens = [all_query_lens[row] for row in request_rows]
         device = m.query_start_loc.device
+        _ckpt_dump("built", m, request_rows, checkpoint_offsets, state_indices)
         return MambaPrefillCheckpointMetadata(
             async_tensor_h2d(checkpoint_offsets, dtype=torch.int32, device=device),
             async_tensor_h2d(state_indices, dtype=torch.int32, device=device),
