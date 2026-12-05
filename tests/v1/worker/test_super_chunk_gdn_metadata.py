@@ -71,6 +71,42 @@ def test_a_later_slice_says_it_has_an_initial_state():
     assert has_initial == [False, True, True, True], has_initial
 
 
+def test_a_slice_keeps_only_the_checkpoints_inside_its_own_piece():
+    """The scheduler plans one checkpoint per request against the step's query
+    start; a slice reads offsets off its own first row, so an unconverted pair
+    would store a window at rows this slice never ran -- and into another
+    request's block."""
+    # 600 + 3000 + 300 rows: the middle request is cut by every boundary, the
+    # first and last fit inside one slice each.
+    cm = _cm([600, 3000, 300], [0, 0, 0]).replace(
+        mamba_prefill_checkpoints={0: (512, 40), 1: (2000, 41), 2: (256, 42)},
+    )
+    got = []
+    for lo, hi in _slices(3900):
+        m = narrow_common_attn_metadata(cm, lo, hi)
+        got.append((dict(m.mamba_prefill_checkpoints or {}), m.req_idx.tolist()))
+    assert got == [
+        ({0: (512, 40)}, [0, 1]),
+        # The middle slices hold no checkpoint of their own: nothing to export.
+        ({}, [1]),
+        ({0: (552, 41)}, [1]),
+        ({1: (256, 42)}, [1, 2]),
+    ], got
+    # Control: a child that simply kept the step's map would pass nothing here,
+    # because those keys and offsets address the step, not this slice.
+    assert got[2][0] != cm.mamba_prefill_checkpoints
+
+
+def test_the_whole_step_keeps_every_checkpoint_where_the_scheduler_put_it():
+    """Control for the conversion above: narrowing to the whole batch is the
+    identity, so the slice case cannot pass by dropping everything."""
+    cm = _cm([600, 3000, 300], [0, 0, 0]).replace(
+        mamba_prefill_checkpoints={0: (512, 40), 1: (2000, 41), 2: (256, 42)},
+    )
+    m = narrow_common_attn_metadata(cm, 0, 3900)
+    assert m.mamba_prefill_checkpoints == cm.mamba_prefill_checkpoints
+
+
 def test_a_slice_never_reports_more_rows_than_it_has():
     """Control: a widened slice would make the layer read rows it was not given.
     Comparing against the wrong expectation must fail, which is what makes the

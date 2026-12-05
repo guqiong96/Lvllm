@@ -266,6 +266,14 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
     qsl = cm.query_start_loc_cpu.tolist()
     starts, ends = qsl[:-1], qsl[1:]
     reqs = [r for r in range(len(starts)) if ends[r] > lo and starts[r] < hi]
+    # A scheduled checkpoint's offset is read off the step's query start, which a
+    # slice does not share; uncut, that start is the row's own.
+    step_starts = (
+        cm.parent_query_starts if cm.parent_query_starts is not None else starts
+    )
+    checkpoints: dict[int, tuple[int, int]] | None = (
+        {} if cm.mamba_prefill_checkpoints else None
+    )
 
     new_qsl = [0]
     new_seq_lens: list[int] = []
@@ -290,6 +298,14 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
                 int(cm.seq_lens_cpu_upper_bound[r]) - (total_q - consumed)
             )
         token_pieces.append(slice(piece_lo, piece_hi))
+        if checkpoints is not None and (
+            ckpt := cm.mamba_prefill_checkpoints.get(r)
+        ) is not None:
+            # Keys are the step's rows and offsets its positions; a child that
+            # stored one outside its own piece would write rows it never ran.
+            position = step_starts[r] + ckpt[0]
+            if piece_lo <= position < piece_hi:
+                checkpoints[len(new_qsl) - 2] = (position - piece_lo, ckpt[1])
 
     if len(new_qsl) == 1:
         # compute_token_bounds never emits an empty slice, so reaching this
@@ -362,7 +378,15 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
         ),
         req_idx=req_idx,
         parent_query_starts=parent_starts,
+        causal=(
+            per_row(cm.causal) if isinstance(cm.causal, torch.Tensor) else cm.causal
+        ),
         rswa_prefix_lens=per_row(cm.rswa_prefix_lens),
+        encoder_seq_lens=per_row(cm.encoder_seq_lens),
+        encoder_seq_lens_cpu=(
+            None if cm.encoder_seq_lens_cpu is None else cm.encoder_seq_lens_cpu[req_idx]
+        ),
+        mamba_prefill_checkpoints=checkpoints or None,
         mm_req_doc_ranges=mm,
         logits_indices_padded=None,
         num_logits_indices=None,

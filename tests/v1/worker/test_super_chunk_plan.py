@@ -10,6 +10,11 @@ request snaps down to the backend's compression grid measured from that
 request's own start.
 """
 
+import ast
+import dataclasses
+import inspect
+import textwrap
+
 import numpy as np
 import torch
 
@@ -202,3 +207,23 @@ def test_layer_disagreement_raises():
         assert "disagrees across" in str(exc)
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_the_narrow_names_every_field_of_the_common_metadata():
+    """replace() carries whatever this function does not name, so a field added
+    to CommonAttentionMetadata later reaches every slice with the step's value:
+    the quiet way a child ends up addressed by the parent's axes."""
+    named: set[str] = set()
+    source = textwrap.dedent(inspect.getsource(narrow_common_attn_metadata))
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "replace":
+            assert all(k.arg for k in node.keywords), "replace(**kwargs) hides names"
+            named |= {k.arg for k in node.keywords if k.arg}
+    fields = {f.name for f in dataclasses.fields(CommonAttentionMetadata)}
+    # Control: the sweep reports the names it actually found, so a narrow that
+    # stopped calling replace() at all cannot pass this.
+    assert {"slot_mapping", "seq_lens", "positions"} <= named
+    assert fields - named == set(), (
+        f"{sorted(fields - named)} reach a slice unchanged: narrow them here or "
+        "say in this function why they are step-wide"
+    )
