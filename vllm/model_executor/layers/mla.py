@@ -43,9 +43,8 @@ class MLAModules:
     indexer_rotary_emb: torch.nn.Module | None = None
     g_proj: torch.nn.Module | None = None
     index_group_builder: "SparseMLAIndexGroupBuilder | None" = None
-    # Optional explicit attention backend, bypassing the platform candidate
-    # pool. Used e.g. by glm5next to reach the SM8x Triton sparse-MLA impl,
-    # which is not in the generic pool. None = normal selection.
+    # Explicit attention backend, bypassing the platform candidate pool, for
+    # impls absent from it (e.g. SM8x Triton sparse-MLA). None = normal path.
     attn_backend: "type[AttentionBackend] | None" = None
 
 
@@ -180,12 +179,8 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         llama_4_scaling: torch.Tensor | None = None,
         skip_o_proj: bool = False,
     ) -> torch.Tensor:
-        # Super-chunk: run the whole layer (projections, indexer, attention)
-        # once per slice. The indexer must be interleaved with the attention it
-        # feeds: it writes the top-k rows (buffer rows start at 0 for the batch
-        # it is given), so scoring every slice up front would leave slice 0
-        # reading the last slice's rows. Recursing under the sliced context
-        # makes the count check below see a plain step.
+        # Super-chunk: run the whole layer once per slice. Scoring must stay
+        # interleaved: the indexer's top-k rows restart at 0 for every batch.
         ctx = get_forward_context()
         # A profile run has no batch (attn_metadata is None); slice_count_of
         # answers "plain step" for that, which is what the warm-up needs.
@@ -194,12 +189,8 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         count = slice_count_of(ctx.attn_metadata, self.mla_attn.layer_name)
         if count is not None:
             own = ctx.attn_metadata[self.mla_attn.layer_name]
-            # SGLang's logprob path keeps one invariant that this walk needs too:
-            # the rows the slices account for must be exactly the rows of the
-            # buffer. When they disagree the loop below writes only the slices it
-            # was told about and leaves the rest of the buffer holding whatever
-            # is there, which downstream reads as garbage -- the 2026-11-13
-            # qwen38_tp2_3090 "nan" that no module ever reported.
+            # The slices must cover the buffer exactly or out keeps garbage
+            # rows; slice_row_ranges is what enforces that here.
             from vllm.v1.worker.gpu.super_chunk_plan import slice_row_ranges
 
             ranges = slice_row_ranges(

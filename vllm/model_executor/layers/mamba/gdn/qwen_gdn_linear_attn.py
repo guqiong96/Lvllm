@@ -980,8 +980,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.gdn_prefill_backend != "sycl"
         ):
             # The exporter's checkpoint grid must cover the largest single
-            # prefill step, which a super-chunk forward raises to the CAP
-            # (LK_GPU_PREFILL_SUB_M).
+            # prefill step, which super-chunking raises to the CAP width.
             self._max_num_batched_tokens = get_forward_token_width(
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
@@ -1493,19 +1492,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         from vllm.v1.worker.gpu.super_chunk_plan import slice_row_ranges
 
         ctx = get_forward_context()
-        # The plan owns the row ranges. Trusting each slice's own
-        # `num_actual_tokens` let a walk stay aligned on the total while being
-        # off by 9 rows per slice, which writes rows nobody read.
+        # The plan owns the row ranges: per-slice num_actual_tokens can sum to
+        # the total yet be misaligned per slice, writing rows nobody reads.
         ranges = slice_row_ranges(
             [m.num_actual_tokens for m in metas],
             hidden_states.shape[0],
             getattr(ctx, "super_chunk_plan", None),
         )
         out = torch.empty_like(hidden_states)
-        # Debug (VLLM_DEBUG_NAN_STAGES): a slice whose kernel left rows
-        # unwritten shows up as NaN inside out[lo:hi] while the rows before it
-        # are fine. Print the slice index, its row range and the first bad row,
-        # so the failing slice can be compared with the one before it.
+        # Debug (VLLM_DEBUG_NAN_STAGES): NaN in out[lo:hi] with the earlier
+        # rows finite means this slice's kernel left rows unwritten.
         probe = bool(os.environ.get("VLLM_DEBUG_NAN_STAGES"))
         _seen = getattr(self, "_dbg_seen", None)
         if _seen is None:

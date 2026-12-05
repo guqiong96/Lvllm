@@ -296,13 +296,8 @@ def get_quant_config(
                 f"{quant_cls}"
             )
 
-    # Raw unambiguous online quantization doesn't read from checkpoint configs
-    # We must continue to load/read the config below in two cases:
-    # 1. composed online quantization, before `maybe_compose_online_quantization`,
-    # 2. Ambiguous online shorthands as `"mxpf4"`, `"mxfp8"`, for which `online_args`
-    # is not set yet.
-    # `quant_cls` is the class registered for this method name, which an
-    # out-of-tree platform may have overridden with its own subclass.
+    # Raw online quantization needs no checkpoint config and returns here;
+    # composed and shorthand ones still fall through to read it below.
     if issubclass(quant_cls, OnlineQuantizationConfig) and online_args is not None:
         assert isinstance(online_args, QuantizationConfigArgs)
         # Activation-only overrides apply to pre-quantized checkpoints; without

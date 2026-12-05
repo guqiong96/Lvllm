@@ -285,17 +285,8 @@ class FlashInferB12xExperts(mk.FusedMoEExpertsModular):
         wrapper = self._wrapper
         assert wrapper is not None
 
-        # ``max_num_tokens`` is the width the wrapper pre-slices its output and
-        # workspace at, i.e. the inner chunk. A super-chunk forward hands the MoE
-        # the whole SUB_M batch (scheduler admits SUB_M, see
-        # vllm/utils/lk_moe_env.get_super_chunk_size), which tripped the
-        # wrapper's guard: "num_tokens (32768) exceeds max_num_tokens (4096)",
-        # measured 2026-11-11 on qwen3.6 2x5060 Ti during the profile run.
-        # Run the wrapper once per inner-sized slice instead of widening it: the
-        # kernel is a per-row function -- routing is already computed and the FP4
-        # scales are static tensors, nothing is reduced across tokens -- so
-        # cutting rows cannot change a value, while SUB_M-wide buffers per MoE
-        # layer are memory this card does not have.
+        # The wrapper pre-sizes output/workspace at max_num_tokens, so a wider
+        # batch runs in row slices: per-row kernel, routing already computed.
         cap = self.max_num_tokens
         num_tokens = hidden_states.size(0)
         if cap <= 0 or num_tokens <= cap:

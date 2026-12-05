@@ -42,11 +42,8 @@ def _hc_prenorm_gemm_outputs(
             _HC_PRENORM_GEMM_TILELANG_KERNEL,
         )
 
-        # K is derived from x, not from the caller's hc_mult: the broadcast
-        # first-layer variant feeds x=(T,H) with fn_broadcast=(n_out,H), so
-        # its stacked-K factor is 1 while hc_mult (used for everything else)
-        # stays the model's value. Same value as hc_mult whenever x is the
-        # full (T, hc_mult*H) stack.
+        # K comes from x, not hc_mult: the broadcast first-layer variant feeds
+        # x=(T,H), a K factor of 1, while hc_mult keeps the model's value.
         _HC_PRENORM_GEMM_TILELANG_KERNEL(
             x,
             fn,
@@ -747,10 +744,8 @@ def mhc_pre_broadcast_tilelang(
         fn_broadcast,
         hidden_size=hidden_size,
         hc_mult=hc_mult,
-        # DeepGEMM's broadcast prenorm only exists on sm90+; on anything
-        # else the tilelang prenorm (K taken from x, see
-        # _hc_prenorm_gemm_outputs) is the route, matching how sglang
-        # treats the prenorm as an optional DeepGEMM off-ramp.
+        # DeepGEMM's broadcast prenorm only exists on sm90+; below that the
+        # tilelang prenorm is the route (K taken from x, see the helper).
         use_tilelang_fallback=True,
     )
     _MHC_PRE_BIG_FUSE_TILELANG_KERNEL(

@@ -451,8 +451,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             replace_parameter(layer, "w2_bias", w2_bias)
 
         # CPU fused_experts_cpu and the RDNA3 HIP kernel require zero points
-        # even for symmetric quant (the oracle synthesizes them).
-        # EMULATION bakes ZP into the dequantized bf16 weights — ZP is None.
+        # even for symmetric quant; EMULATION bakes ZP into the bf16 weights.
         if (
             not self.symmetric
             or self.wna16_backend in (WNA16MoEBackend.CPU, WNA16MoEBackend.RDNA3)

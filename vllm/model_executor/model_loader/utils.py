@@ -222,11 +222,8 @@ def process_weights_after_loading(
 
     finalize_model_weights(model, target_device)
 
-    # Last load step: weights the main sweep skipped pre-read (e.g. the
-    # Engram host tables, see weight_load_skip_patterns) are read here -
-    # after a one-shot page-cache drop - and streamed through their
-    # weight_loaders, so the huge pinned tables fault into freed memory
-    # once, sequentially, with every bulk loader already finished.
+    # Last, once every bulk loader is done: the weights the main sweep skipped
+    # are read here, after a page-cache drop, faulting into freed memory.
     deferred = getattr(model, "load_deferred_weights", None)
     if callable(deferred):
         deferred(model_config)

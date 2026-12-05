@@ -50,9 +50,8 @@ def compute_mamba_prefill_checkpoints(
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
             alignment_tokens=cache_hit_alignment_tokens,
         )
-        # A slice starts mid-query; the checkpoint rules are defined on the
-        # step's query start (hash alignment, at least one hash block in, the
-        # checkpoint strictly inside the step).
+        # A slice starts mid-query: the checkpoint rules (alignment, hash
+        # lookahead, strictly-inside) are defined on the step's query start.
         step_start = (
             parent_query_starts[index]
             if parent_query_starts is not None

@@ -378,11 +378,8 @@ class MoERunner(MoERunnerInterface):
             return _moe_forward if self._shared_experts is None else _moe_forward_shared
 
         if current_platform.is_cpu():
-            # CPU never touches the workspace manager (Monolithic experts
-            # skip it entirely; Modular experts' _allocate_buffers bypasses
-            # it too, see modular_kernel.py) -- the ContextVar-based lane
-            # lookup was the only part of this call graph Dynamo can't
-            # trace, so CPU can always call the fused-MoE op directly.
+            # CPU never touches the workspace manager, whose ContextVar lane
+            # lookup is the only Dynamo-untraced part of this call graph.
             return _moe_forward if self._shared_experts is None else _moe_forward_shared
 
         return (

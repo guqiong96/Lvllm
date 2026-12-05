@@ -714,9 +714,7 @@ def sparse_attn_indexer(
             )
             profile_specs.extend(gather_spec * 2)
         # SM8x reuses a persistent workspace buffer for the prefill logits,
-        # so its full budget must be reserved (and then locked) during
-        # profiling. Elsewhere DeepGEMM allocates the logits itself and the
-        # peak is simulated with a dummy tensor instead.
+        # so its full budget is reserved, then locked, during profiling.
         reserve_ws_logits = use_sm8x_mqa_fallback() and not use_fp4_cache
         if reserve_ws_logits:
             profile_specs.append(_indexer_prefill_logits_ws_spec())
@@ -736,16 +734,8 @@ def sparse_attn_indexer(
                     cfg.scheduler_config.max_num_batched_tokens,
                 ) * (1 + cfg.num_speculative_tokens)
 
-            # Needed with the fused kernel too: chunks fused_mqa_topk_chunk keeps
-            # dense take this path (row-split to stay within the budget).
-            # Dummy allocation for the peak logits memory during inference: a
-            # prefill chunk's, or the decode logits, which eager and piecewise
-            # steps allocate outside the CUDA graph pools. DeepGEMM emits them in
-            # `logits_dtype`, each row holding whole KV splits at a 1024-byte
-            # stride; an FP32 copy of BF16 logits keeps that stride. The chunk
-            # splitter caps prefill logits at the budget in FP32. DeepSelect ranks
-            # BF16 logits without the copy, but the bound keeps it for chunks that
-            # DeepSelect does not take (e.g. under DCP).
+            # Dummy for the peak logits memory: eager and piecewise steps
+            # allocate it outside the graph pools; rows keep a 1024B stride.
             split_kv = 384 if current_platform.is_device_capability_family(100) else 256
             row_align = math.lcm(split_kv, 1024 // logits_dtype.itemsize)
             copy_bytes = 0 if logits_dtype == torch.float32 else torch.float32.itemsize
@@ -919,9 +909,8 @@ def sparse_attn_indexer(
                 gather_specs.extend(
                     _gather_workspace_shapes(rows, head_dim, fp8_dtype, use_fp4_cache)
                 )
-        # The SM8x prefill logits buffer must come from the same
-        # simultaneous request as the gather buffers to stay disjoint
-        # from live views held across the chunk loop.
+        # The SM8x prefill logits buffer must come from the same simultaneous
+        # request as the gather buffers to stay disjoint from live chunk views.
         ws_logits = use_sm8x_mqa_fallback() and not use_fp4_cache
         buf_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
             values_spec,
@@ -1056,9 +1045,8 @@ def sparse_attn_indexer(
                         )
                         logits_out = None
                         if use_sm8x_mqa_fallback():
-                            # SM8x Triton fallback returns dense [rows, all_k]
-                            # fp32 logits addressed by absolute row windows;
-                            # reuse the bounded workspace buffer when it fits.
+                            # SM8x Triton fallback: dense [rows, all_k]
+                            # fp32, absolute rows; reuse the bounded ws.
                             n_rows = q_slice_cast[rows].shape[0]
                             cols = k_quant.shape[0]
                             if ws_logits and n_rows * cols <= logits_ws.numel():
@@ -1302,10 +1290,8 @@ def sparse_attn_indexer(
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
         if candidate_blocks is not None:
-            # Two-level selection (v4.1) on the decode logits; columns are
-            # request-local compressed positions. seq_lens is (B, next_n)
-            # for native spec decode (per-row effective lens) and (B, 1)
-            # otherwise.
+            # Two-level selection; columns are request-local compressed
+            # positions. seq_lens is (B, next_n) with spec decode, else (B, 1).
             vis = seq_lens.reshape(-1)
             row_repeat = next_n if vis.numel() != num_rows else 1
             vis = vis[:num_rows]
@@ -1531,9 +1517,8 @@ class SparseAttnIndexer(CustomOp):
                 pack_dtype = current_platform.fp8_dtype()
                 pack_pad = -float("inf")
             else:
-                # SM8x: pack_seq_triton packs e4m3 bytes through the uint8
-                # path (see _FP8_NEG_MAX_BYTE); the key must match what the
-                # runtime actually launches.
+                # SM8x: pack_seq_triton packs e4m3 bytes via the uint8 path
+                # (see _FP8_NEG_MAX_BYTE); the key must match the runtime.
                 from vllm.v1.attention.ops.common import _FP8_NEG_MAX_BYTE
 
                 pack_dtype = torch.uint8
@@ -1646,9 +1631,8 @@ class SparseAttnIndexer(CustomOp):
         if (
             rocm_aiter_ops.is_enabled()
             or rocm_aiter_ops.is_rdna_aiter_enabled()
-            # The so-called AITER sparse indexer op has a native gfx950 path:
-            # its cache insert, MQA logits, and top-k fallbacks are implemented
-            # by local Triton/C++ kernels and do not require the aiter package.
+            # The "AITER" indexer op has a native gfx950 path: cache insert,
+            # MQA logits and top-k are local kernels, no aiter package.
             or on_gfx950()
         ):
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
@@ -1738,9 +1722,7 @@ class SparseAttnIndexer(CustomOp):
 
         if not self.skip_k_cache_insert:
             # Only reachable via DeepseekV32Attention with
-            # prefill_context_parallel_size > 1 on CPU -- set_k_cpu/set_s_cpu
-            # (the kernels this used to call) have been removed as unused/
-            # untested (csrc/cpu/sgl-kernels/store_cache.cpp).
+            # prefill_context_parallel_size > 1 on CPU.
             raise NotImplementedError(
                 "SparseAttnIndexer.forward_cpu: skip_k_cache_insert=False "
                 "(prefill context parallel on CPU) is not supported."
@@ -1760,10 +1742,8 @@ class SparseAttnIndexer(CustomOp):
                 "DeepseekV4CPUIndexerMetadataBuilder._split_indexer_prefill_chunks."
             )
             chunk = prefill_metadata.chunks[0]
-            # kv_cache is a per-layer view into vLLM's shared multi-layer
-            # cache allocation, so its block stride generally exceeds
-            # block_size * page_width; fp8_paged_mqa_logits_cpu reads
-            # kv_view.stride(0) explicitly, so no copy is needed here.
+            # The shared multi-layer cache makes the block stride exceed
+            # block_size * page_width; the kernel reads stride(0) directly.
             kv_view = kv_cache.view(kv_cache.shape[0], -1)
             block_size = kv_cache.shape[1]
             q_slice = q_quant[chunk.token_start : chunk.token_end]
@@ -1776,10 +1756,8 @@ class SparseAttnIndexer(CustomOp):
                 assert chunk.local_cu_seq_lens is not None
                 # Each token's own (per-request, DCP-local) causal length.
                 local_seq_lens = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
-                # Recover each token's owning request from its row-start
-                # tag. Ties (from zero-length requests) are harmless: those
-                # tokens have local length 0 and never dereference
-                # page_table.
+                # Each token's owning request comes from its row-start tag.
+                # Ties from zero-length requests never touch page_table.
                 req_idx = (
                     torch.searchsorted(
                         chunk.local_cu_seq_lens, chunk.cu_seqlen_ks, right=True
@@ -1787,10 +1765,8 @@ class SparseAttnIndexer(CustomOp):
                     - 1
                 )
                 page_table = chunk.block_table[req_idx]
-                # The true max over this chunk's own rows, NOT
-                # chunk.max_local_total_seq_lens (that field sums every
-                # request's length in the chunk, bounding the old
-                # flat-gather buffer this paged path no longer allocates).
+                # The true max over this chunk's rows, not the sum
+                # max_local_total_seq_lens makes across requests.
                 max_seq_len = int(local_seq_lens.max().item())
 
                 logits = cpu_ops.fp8_paged_mqa_logits_cpu(
@@ -1825,10 +1801,8 @@ class SparseAttnIndexer(CustomOp):
             )
             batch_size = decode_metadata.decode_lens.shape[0]
             if batch_size > 0:
-                # No native MTP on CPU (asserted above) => exactly one
-                # query token per decode request, so the flat slice below
-                # is already the batch-major layout
-                # fp8_paged_mqa_logits_cpu wants.
+                # No native MTP on CPU => one query token per decode request,
+                # so the flat slice below is already batch-major.
                 assert num_decode_tokens == batch_size, (
                     "CPU sparse indexer decode path expects exactly one query "
                     "token per decode request."
@@ -1855,10 +1829,7 @@ class SparseAttnIndexer(CustomOp):
                 )
 
                 # out_page_indices is a required kernel output but unused:
-                # the indexer's topk output must stay local/compressed-
-                # context positions (resolved later by
-                # DeepseekV4CPUAttention.forward_mqa via
-                # map_local_to_global_slots_cpu).
+                # topk stays in local compressed positions, mapped later.
                 out_page_scratch = torch.empty(
                     (batch_size, topk_tokens),
                     dtype=torch.int32,

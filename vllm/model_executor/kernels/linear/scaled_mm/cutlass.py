@@ -371,9 +371,8 @@ class CutlassFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         out_dtype = self.config.out_dtype
         b = B.T
         if _SM120_STRIDED_GEMM_BUG():
-            # Pack strided views: the SM120 kernel reads them per #56659's
-            # description (shape-rebuilt strides) until the .cuh fix ships;
-            # packed operands behave identically on both builds.
+            # The SM120 kernel reads strided operands by strides rebuilt from
+            # the shape, so a view would be silently misread without packing.
             A, b = _pack_sm120_operands(A, b)
         return ops.cutlass_scaled_mm(
             A,

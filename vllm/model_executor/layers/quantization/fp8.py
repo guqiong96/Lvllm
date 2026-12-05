@@ -379,10 +379,8 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if is_weights_pre_processed():
-            # Weights are already in runtime format; the only state tensor
-            # export cannot carry is the `input_scale = None` stamp that dynamic
-            # activation quantization relies on, since create_weights never
-            # registered that parameter.
+            # Weights are already in runtime format; the export cannot carry
+            # the `input_scale = None` stamp dynamic act-quant relies on.
             if not self.act_q_static and not hasattr(layer, "input_scale"):
                 layer.input_scale = None
             return

@@ -233,9 +233,8 @@ def lk_row_contract(ngk: int, ks: int) -> tuple[int, int]:
     return (ngk, ks) if _LK_POOL_ROW_CONTRACT else (0, 0)
 
 
-# Pool-decode determinism: publish the claimed batch and make the GPU half
-# stream-wait on that batch's copy fence before reading slots (same contract as
-# the sglang integration).
+# Pool-decode determinism: publish the claimed batch, and the GPU half
+# stream-waits on that batch's copy fence before reading slots.
 _LK_POOL_DET_SPLIT = bool(
     is_lk_moe_feature_enabled() and is_lk_pool_det_split_enabled()
 )
@@ -440,16 +439,8 @@ class RoutedExperts(PluggableLayer):
                 f"must be less than or equal to max_num_batched_tokens "
                 f"({vllm_config.scheduler_config.max_num_batched_tokens})"
             )
-        # Two different budgets:
-        #   moe_batch_size  -> inner chunk (what SGLang puts in cfg.max_batch_size)
-        #   max_num_batched_tokens -> super-chunk CAP, used for both the vLLM
-        #                      token-axis buffers and cfg.max_batch_size.
-        # Measured 2026-11-08 (qwen38 TP2/3090, cutlass tier): cfg.max_batch_size
-        # = CAP keeps the driver on the single-pass arena path (24K prefill
-        # 2260 tok/s); = inner makes it walk 1024-token blocks through the
-        # caller-side fp32 buffer (288 tok/s) and still OOMs at 64K. The
-        # CAP path overruns the booked rows somewhere past ~24K tokens, so
-        # 64K+ prefill is still blocked on the lk_moe side.
+        # lk_moe's cfg.max_batch_size gets the CAP (max_num_batched_tokens),
+        # not the inner chunk, or the driver leaves the single-pass arena path.
         self.moe_batch_size = vllm_config.scheduler_config.max_num_batched_tokens
         self.max_num_batched_tokens = get_forward_token_width(
             vllm_config.scheduler_config.max_num_batched_tokens
@@ -1939,8 +1930,7 @@ class RoutedExperts(PluggableLayer):
     
     def process_weights_after_loading(self):
         # Idempotent: the loader and the first forward both reach here, and a
-        # second pass must not tear down an already-built lk_moe (the expert
-        # tensors are released at the end of the first pass).
+        # rebuild would read expert tensors freed by the first pass.
         if getattr(self, "lk_moe", None) is not None:
             return
         if self.is_gpu_resident_layer:
@@ -2790,9 +2780,8 @@ class RoutedExperts(PluggableLayer):
         return output_gpu
 
     def _gpu_prefill(self, hidden_states, topk_weights, topk_ids):
-        # lk_moe 2.8.x/2.9.x: the GPU-prefill tier is a per-layer driver
-        # (CutlassPrefill / TritonPrefill), not a method on the MOE object
-        # (SGLang _init_pool / _gpu_prefill parity).
+        # The GPU-prefill tier is a per-layer driver (CutlassPrefill /
+        # TritonPrefill), not a method on the lk_moe MOE object.
         drv = self._gpu_prefill_driver
         if drv is None:
             raise RuntimeError(
@@ -2802,10 +2791,8 @@ class RoutedExperts(PluggableLayer):
         if _GPU_PREFILL_CHECK:
             problems, detail = gpu_prefill_arg_problems(
                 hidden_states, topk_weights, topk_ids, getattr(drv, "topk", 0))
-            # Keyed by shape, not by the whole line: allocation addresses change
-            # every call, so including them says it again thousands of times and
-            # buries the one line that matters.  A problem is always reported,
-            # however often it recurs.
+            # Keyed by shape, not the whole line: addresses change every call.
+            # A problem is always reported, however often it recurs.
             key = (self.layer_name, int(hidden_states.size(0)),
                    tuple(topk_ids.shape), str(topk_ids.dtype))
             if problems or key not in _GPU_PREFILL_CHECK_LOGGED:
@@ -2832,17 +2819,13 @@ class RoutedExperts(PluggableLayer):
             )
         if is_sync_stages():
             # Stage marker: everything queued before the MoE prefill must have
-            # finished. The last "[sync-stage] ok" line names the stage the
-            # asynchronous fault is *after* (see flashmla._sync_stage).
+            # finished; the last ok line names the stage a fault came after.
             _seen = getattr(self, "_sync_seen", None)
             if _seen is None:
                 _seen = set()
                 self._sync_seen = _seen
-            # The one-shot key carries the row count on purpose: keyed by tag
-            # alone, the first call to claim "moe.prefill.enter" -- the profile
-            # run's bucket width -- silences every later call, and the run then
-            # reads as "all 80 MoE entries clean" while the wide call never
-            # printed at all.
+            # The key carries the row count: keyed by tag alone, the profile
+            # run's width would claim it and silence every later call.
             _tag = f"moe.prefill.enter:{int(hidden_states.shape[0])}"
             if _tag not in _seen:
                 _seen.add(_tag)
@@ -2871,9 +2854,8 @@ class RoutedExperts(PluggableLayer):
 
             drv = CutlassPrefill.probe(self.lk_moe)
         elif engine == "flashinfer":
-            # SM120 NVFP4-only engine (sglang parity). It shares the staging
-            # tier's pool infrastructure; probe() raises for a non-draft layer
-            # whose format/shape cannot use it.
+            # SM120 NVFP4-only engine sharing the staging tier's pool; probe()
+            # raises for a layer whose format/shape it cannot serve.
             from lk_moe.prefill_flashinfer import FlashinferPrefill
 
             drv = FlashinferPrefill.probe(self.lk_moe)

@@ -158,17 +158,14 @@ from vllm.utils.math_utils import cdiv
 
 logger = init_logger(__name__)
 
-# ``FP8_PB_WO`` is ModelOpt's canonical 2D block-FP8 name. Early composed
-# Qwen3.8-Flash-Next checkpoints used ``FP8_BLOCK_SCALES`` for the same tensor
-# layout, so retain it as a checkpoint-compatibility alias.
+# ``FP8_BLOCK_SCALES`` is an alias for ``FP8_PB_WO`` (ModelOpt's canonical 2D
+# block-FP8 name): some composed checkpoints emitted only the alias.
 _BLOCK_FP8_MOE_ALGOS = ("FP8_PB_WO", "FP8_BLOCK_SCALES")
 
 # Single source of truth for the ModelOpt linear algos.
 #
-# Each entry is (owning config's name, mixed-precision sub-config attribute).
-# ``resolve`` turns the algo into a QuantSpec; this table only records which
-# config object holds the checkpoint parameters resolve may read -- today just
-# group_size, for the NVFP4 family and INT8_PB_WO.
+# Entries say which config object holds the checkpoint parameters resolve()
+# may read (today only group_size); resolve() itself maps algo -> QuantSpec.
 #
 # To add a format: one row here plus one row in resolve(). Every consumer below
 # is derived, so nothing else needs editing.
@@ -216,9 +213,8 @@ class ModelOptKVCacheMethod(BaseKVCacheMethod):
 
 
 class ModelOptQuantConfigBase(QuantizationConfig):
-    # ModelOpt quant-algo string, set by each subclass. Fed to resolve() to
-    # build the QuantSpec for the generic ModelOptLinearMethod. The mixed
-    # config resolves the algo per-prefix instead and does not set this.
+    # ModelOpt quant-algo string, set by each subclass and fed to resolve();
+    # the mixed config resolves per-prefix instead and leaves this unset.
     quant_method: str
 
     FusedMoEMethodCls: type = FusedMoEMethodBase
@@ -473,10 +469,8 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
             )
 
     def has_blocked_weights(self) -> bool:
-        # Gates "+quant_fp8" in VllmConfig. FP8_PB_WO runs the block-scaled
-        # kernels, whose DeepGEMM path needs UE8M0-packed group scales; without
-        # the op enabled QuantFP8 falls back to forward_native, which emits
-        # unpacked fp32 scales and the GEMM fails to launch.
+        # Gates "+quant_fp8" in VllmConfig: the block-scaled DeepGEMM path
+        # needs UE8M0-packed scales; forward_native emits unpacked fp32 ones.
         return self.quant_method == "FP8_PB_WO"
 
     def get_name(self) -> QuantizationMethods:
@@ -804,8 +798,6 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
             self.kv_cache_quant_algo = kv_cache_quant_algo
 
         # Validate the quant_algo; resolve() maps it to a QuantSpec at dispatch.
-        # NVFP4       -> W4A4: cutlass NVFP4 GEMM with input quantization
-        # W4A16_NVFP4 -> W4A16: FP4 Marlin GEMM with bf16/fp16 activations
         supported = algos_owned_by("modelopt_fp4")
         if quant_method not in supported:
             raise ValueError(
@@ -2261,11 +2253,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             group_size=group_size,
             quantization_args=quantization_args,
         )
-        # Sibling config for layers that declare quant_algo: "W4A16_NVFP4".
-        # get_quant_method resolves this sub-config to the (kNvfp4Static, None)
-        # QuantSpec (W4A16) for the generic ModelOptLinearMethod. The MoE side
-        # reads quant_config.quant_method == "W4A16_NVFP4" to set use_a16 →
-        # Marlin backend in ModelOptNvFp4FusedMoE.__init__.
+        # Sibling config for layers declaring quant_algo "W4A16_NVFP4": the
+        # generic method resolves it to (kNvfp4Static, None), MoE to Marlin.
         w4a16_nvfp4_config = ModelOptNvFp4Config(
             quant_method="W4A16_NVFP4",
             is_checkpoint_nvfp4_serialized=True,
@@ -2472,10 +2461,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return ModelOptNvFp4EmbeddingMethod()
 
         if isinstance(layer, (LinearBase, ParallelLMHead)):
-            # Per-prefix algo -> its sub-config, then the generic linear method.
-            # resolve() reads group_size off whichever sub-config it is handed.
-            # Read-only — never write back, or a linear-only change leaks into
-            # the MoE method that shares the sub-config.
+            # Per-prefix algo -> its sub-config, then the generic method; the
+            # sub-config is shared with the MoE method, so never write to it.
             if quant_algo is None or quant_algo not in LINEAR_ALGOS:
                 # Layer not in quantized_layers — leave unquantized
                 return UnquantizedLinearMethod()
@@ -2527,22 +2514,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
 # ===========================================================================
 # Generic QuantKey-driven linear method
 #
-# ``ModelOptLinearMethod`` serves every ModelOpt linear format. It composes a
-# per-QuantKey weight scheme + activation scheme (the ``QuantSpec`` pair that
-# ``resolve`` produces from the checkpoint's quant_algo), runs a fixed
-# create/process lifecycle, selects the kernel from the pair, and applies.
+# ``ModelOptLinearMethod`` serves every ModelOpt linear format: it composes
+# the per-QuantKey scheme pair that ``resolve`` yields from the quant_algo.
 #
-# Adding a format:
-#   * Composes as a (weight, activation) key pair -> add a QuantKeyScheme per
-#     new key to SCHEME_FOR, plus a resolve() row returning the QuantSpec. No
-#     new method class; this is how every current format is built.
-#   * Needs format-wide state but the same lifecycle -> also return a
-#     FormatScheme subclass from that resolve() row (extra_weights / pre_process
-#     / post_process hooks).
-#   * Needs a different lifecycle entirely -> write a LinearMethodBase and
-#     register it in LINEAR_METHOD_BUILDERS by algo.
-#   In all cases accept the algo in the owning config's quant_method validation,
-#   so get_quant_method can dispatch it.
+# Adding a format: a QuantKeyScheme per new key in SCHEME_FOR and a resolve()
+# row (+ a FormatScheme for state); the owning config must accept the algo.
 # ===========================================================================
 
 
@@ -2651,9 +2627,8 @@ class KNvfp4Static(QuantKeyScheme):
             PerTensorScaleParameter,
             wl,
         )
-        # Per-block (group_size) weight scale. Initialized to NaN (rather than
-        # left as torch.empty garbage) so an unloaded scale is unambiguously
-        # detectable in process() below, matching the sentinel pattern in #45320.
+        # Per-block (group_size) weight scale, NaN-filled so an unloaded
+        # scale is unambiguously detectable in process() below.
         self.register_params(
             layer,
             "weight_scale",
@@ -2672,11 +2647,8 @@ class KNvfp4Static(QuantKeyScheme):
     def process(self, layer, role) -> None:
         if role is not WEIGHT:
             self.reject(role)
-        # Sanity-check: weight_scale must have been overwritten by the weight
-        # loader. A value still equal to the NaN sentinel it was created with
-        # means the FP4 weights were never actually loaded (e.g. the
-        # checkpoint stores this layer as BF16 and the weight loader silently
-        # skipped it).
+        # Still the NaN sentinel means the loader never wrote these weights,
+        # e.g. the checkpoint stores this layer as BF16 and skipped it.
         if torch.isnan(layer.weight_scale.float()).any():
             raise RuntimeError(
                 f"NVFP4 weight_scale for layer "
@@ -2868,11 +2840,8 @@ class KFp8Block128(QuantKeyScheme):
             self.reject(role)
         out = shapes.output_size_per_partition
         in_ = shapes.input_size_per_partition
-        # Scale sized by cdiv to match the checkpoint's block grid (the last
-        # output block may be partial). Weight is registered at its logical
-        # size; a non-128 output width is padded to a block boundary by the
-        # _Fp8PbWoPartialBlock format scheme. Input must be 128-aligned (same as
-        # #53132, which only pads the output).
+        # Scale uses cdiv: the last output block may be partial. The weight
+        # stays logical, the scheme pads N; the input must be 128-aligned.
         if in_ % 128 != 0:
             raise ValueError(f"FP8_PB_WO requires in divisible by 128, got {in_}")
         self.register_params(
@@ -2903,9 +2872,8 @@ class KFp8Block128(QuantKeyScheme):
         if role is not WEIGHT:
             self.reject(role)
         layer.weight = Parameter(layer.weight.data, requires_grad=False)
-        # getattr: after the 2-D-convention normalization the FormatScheme
-        # keeps only weight_scale_inv, so there is nothing left to squeeze —
-        # re-reading it here would resurrect a stale weight_scale parameter.
+        # getattr: the FormatScheme's 2-D normalization keeps only
+        # weight_scale_inv, so re-reading weight_scale here would be stale.
         s = getattr(layer, "weight_scale", None)
         if s is None:
             return
@@ -2979,10 +2947,8 @@ class KMxfp8Static(QuantKeyScheme):
     def process(self, layer, role) -> None:
         if role is not WEIGHT:
             self.reject(role)
-        # Idempotency: the emulation kernel's post-load may replace the 1-byte
-        # MXFP8 weight with BF16 (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD, default
-        # on). On a weight reload process runs again after that swap, so skip
-        # the fp8 asserts when the weight is already >=2-byte.
+        # Idempotent across reloads: the emulation post-load may swap the
+        # 1-byte MXFP8 weight for BF16, so only assert fp8 on a 1-byte one.
         if layer.weight.element_size() >= 2:
             return
         if getattr(layer, "is_bmm", False) and layer.weight.ndim == 3:
@@ -3335,9 +3301,8 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.fmt = format_scheme or FormatScheme()
         self.wkey = SCHEME_FOR[spec.weight]
         self.akey = None if spec.activation is None else SCHEME_FOR[spec.activation]
-        # Only the fp8/mxfp8 kernels read input_dtype; nvfp4 ignores it. During
-        # real serving model_config is always set; fall back defensively when
-        # there is no config context (bare unit-test dispatch).
+        # fp8/mxfp8 kernels read input_dtype, nvfp4 ignores it. The default
+        # dtype is the fallback when no config context exists.
         model_config = getattr(get_current_vllm_config_or_none(), "model_config", None)
         dtype = (
             model_config.dtype
@@ -3393,9 +3358,8 @@ class ModelOptLinearMethod(LinearMethodBase):
         # Contract of the legacy ModelOpt linear methods, read by the FP8
         # Marlin fallback's prepare (sm8x block-FP8 W8A16 path).
         layer.orig_dtype = params_dtype
-        # Humming reads both off the layer in
-        # prepare_humming_linear_layer_config. LinearBase sets them itself;
-        # ParallelLMHead does not, so supply them here.
+        # Humming's prepare_humming_linear_layer_config reads both off the
+        # layer; ParallelLMHead, unlike LinearBase, does not set them itself.
         layer.output_partition_sizes = output_partition_sizes
         if not hasattr(layer, "has_bias"):
             layer.has_bias = getattr(layer, "bias", None) is not None
@@ -3528,12 +3492,8 @@ def resolve(algo: str, subcfg, prefix: str):
             None,
         )
     if algo == "FP8_PB_WO":
-        # PbWo: 128x128 block-static weight, dynamic per-block activation (W8A8).
-        # The block kernel's post-load runs here; CompressedTensors block-FP8
-        # is the reference for this path. The FormatScheme accepts both scale
-        # serializations (4-D weight_scale / 2-D weight_scale_inv), and pads a
-        # non-128 output width to a block boundary and trims the output back
-        # (#53132) -- a no-op for the common block-aligned case.
+        # PbWo: 128x128 block-static weight, dynamic per-block act (W8A8).
+        # Either scale serialization is accepted; a non-aligned N is padded.
         ctx = CkptCtx()
         return (
             QuantSpec(weight=kFp8Static128BlockSym, activation=kFp8Dynamic128Sym),
@@ -3565,17 +3525,13 @@ def resolve(algo: str, subcfg, prefix: str):
     raise NotImplementedError(f"resolve: unsupported ModelOpt linear algo {algo!r}")
 
 
-# Bespoke-method escape hatch. Almost every ModelOpt linear format is a
-# (weight, activation) QuantKey pair handled by the generic ModelOptLinearMethod
-# (optionally + a FormatScheme), so this stays empty. A format that genuinely
-# cannot be expressed that way — a fundamentally different create/process/apply
-# lifecycle — registers its own LinearMethodBase here, keyed by algo:
+# Bespoke-method escape hatch: stays empty because every linear format is a
+# (weight, activation) QuantKey pair; a foreign lifecycle registers here.
 #
 #     LINEAR_METHOD_BUILDERS["FOO"] = lambda cfg, prefix: ModelOptFooLinearMethod(cfg)
 #
-# Keep the ModelOpt* class-name prefix and decorate the class with
-# @register_weight_loader_v2_supported_method if it uses BasevLLMParameter
-# params. Also add the algo to the owning config's quant_method validation.
+# Keep the ModelOpt* name prefix, decorate for BasevLLMParameter params,
+# and accept the algo in the owning config's quant_method validation.
 LINEAR_METHOD_BUILDERS: dict[str, Callable[..., LinearMethodBase]] = {}
 
 

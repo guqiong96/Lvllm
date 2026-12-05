@@ -94,10 +94,8 @@ class DefaultModelLoader(BaseModelLoader):
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         self.local_expert_ids: set[int] | None = None
-        # Regexes from ``model.weight_load_skip_patterns``: matched weights
-        # are not read during the main sweep; the model's
-        # ``load_deferred_weights`` hook reloads them at the end of
-        # process_weights_after_loading (see VLLM_ENGRAM_DEFER_HOST_FILL).
+        # Regexes from ``model.weight_load_skip_patterns``: matched weights are
+        # not read in the main sweep; load_deferred_weights reloads them last.
         self.weight_skip_patterns = None
         self.ep_filter_enabled = False
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.

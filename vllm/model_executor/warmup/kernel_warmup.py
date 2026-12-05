@@ -389,9 +389,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         minimax_m3_msa_warmup(worker)
 
-    # Allocate the exact decode-sized workspace, autotune cache misses, and
-    # resolve every CUDA Graph bucket before capture begins.
-    # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
+    # Lazy import: flashinfer_pcie_ipc_all_reduce pulls in flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
     if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
         from vllm.distributed.device_communicators import (
@@ -430,19 +428,8 @@ def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
     for module in runner.get_model().modules():
         for holder_name in ("quant_method", "scheme"):
             kernel = getattr(getattr(module, holder_name, None), "kernel", None)
-            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
-            # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            # The sm120 CUTLASS NVFP4 linear is skipped for a different reason:
-            # its ``choose_one`` runs a cross-rank timing all_reduce, but the
-            # generic autotune dummy run is also the first place the FlashInfer
-            # sparse-MLA sm120 prefill kernel is touched. That cold
-            # ``cuKernelGetFunction`` lazy-load needs the GPU quiet, while the
-            # sibling rank's in-flight fp4_gemm collective keeps it busy, so
-            # neither rank reaches the next collective (TP startup hang, seen on
-            # both the V1 and V2 runners). fp4_gemm tactic tuning gives no
-            # decode benefit on these MoE-host-resident sm120 models, so the
-            # heuristic fallback loses nothing.
+            # mm_fp4 backends share the "fp4_gemm" op name: skip per kernel.
+            # cute-dsl tuning JITs every tactic; its fallback is the heuristic.
             if isinstance(
                 kernel,
                 (
@@ -450,6 +437,8 @@ def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
                     FlashInferCutlassNvFp4LinearKernel,
                 ),
             ):
+                # sm120 CUTLASS choose_one runs a cross-rank timing all_reduce
+                # while this run cold-loads the MLA kernel: TP startup hangs.
                 skip_ops.add("fp4_gemm")
     return skip_ops or None
 

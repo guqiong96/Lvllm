@@ -1036,8 +1036,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
             layer_slot_mapping = slot_mapping.get(self.layer_name)
             # A super-chunk step carries one metadata per slice, a plain step
-            # one for the whole batch: the batch-level stage runs once either
-            # way, and the write sees only the rows its own slice owns.
+            # one for the whole batch; the batch-level stage runs just once.
             slices = list(_super_chunk_slices(attn_metadata))
             sliced = len(slices) > 1
             if mqa_q_prepared is None and not sliced:
@@ -1114,8 +1113,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         if isinstance(attn_metadata, list):
             # Super-chunk: one metadata per slice, run in order so slice c+1
-            # attends to the KV slice c wrote. The batch is already the full
-            # admitted width; there is no single-call path to fall back to.
+            # attends to the KV slice c wrote; there is no single-call path.
             total = sum(m.num_actual_tokens for m in attn_metadata)
             if q.shape[0] != total:
                 raise ValueError(
@@ -2702,13 +2700,8 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
 
-        # This is a *chunk* of context, not the whole context: the up-projection
-        # walks the context in pieces of this size, so a smaller piece costs
-        # iterations, not correctness. 64k tokens of up-projected context is
-        # ~2.8 GiB at a 320-wide MLA head, and that single allocation is what
-        # kept dsv4.1 from serving 262144 on a 16 GiB card (measured
-        # 2026-11-12: peak 4.47 GiB, available -0.84). Bound it by the engine's
-        # own step budget instead of a context-scaled constant.
+        # A *chunk* of context, not the whole: smaller costs up-projection
+        # iterations; bound it by the engine's step budget, not context length.
         chunked_prefill_workspace_size = min(
             # Try for 8 full length request or at least 4 pages per-request
             max(
