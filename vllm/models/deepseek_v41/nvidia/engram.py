@@ -718,7 +718,8 @@ class Engram(BaseEngram):
         engram_config = config.engram_config
         assert engram_config is not None
         row_source = None
-        if is_lk_engram_nvme_enabled():
+        nvme = is_lk_engram_nvme_enabled()
+        if nvme:
             validate_configuration(
                 pp_size=config.parallel_config.pipeline_parallel_size
             )
@@ -734,8 +735,10 @@ class Engram(BaseEngram):
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
             tuple(size for order in layout.primes[layer_hash_index] for size in order),
-            cpu_offload=engram_config.cpu_offload,
-            dp_shared_memory=bool(engram_config.dp_shared_memory),
-            use_thp=engram_config.use_thp,
+            # The rows come from the shard, so this wins over every arm that
+            # would materialize a table to read them from.
+            cpu_offload=engram_config.cpu_offload and not nvme,
+            dp_shared_memory=bool(engram_config.dp_shared_memory) and not nvme,
+            use_thp=engram_config.use_thp and not nvme,
             row_source=row_source,
         )

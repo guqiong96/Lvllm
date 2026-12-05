@@ -15,6 +15,7 @@ import pytest
 
 import torch
 
+from vllm.models.deepseek_v41.common import engram as common
 from vllm.models.deepseek_v41.nvidia.engram_nvme import NvmeEngramStore, _header
 
 ROWS = 1024
@@ -170,6 +171,81 @@ def test_a_row_that_never_lands_is_loud(tmp_path):
             store.lookup(ids, out)
     finally:
         os.truncate(shard, whole)
+
+
+class _Recorder:
+    """A row source that only records what it was asked for."""
+
+    def __init__(self) -> None:
+        self.looked: list[tuple] = []
+        self.finished = 0
+
+    def lookup(self, ids, out) -> None:
+        self.looked.append((ids, out))
+
+    def finish_load(self) -> None:
+        self.finished += 1
+
+
+NUM_EMBEDDINGS = 4096
+SEAM_DIM = 128
+HEAD_SIZES = (1024, 1024, 1024, 1024)
+
+
+@pytest.fixture()
+def seam(monkeypatch):
+    monkeypatch.setattr(common, "get_engram_dp_size", lambda: 1)
+    monkeypatch.setattr(common, "is_uva_available", lambda: True)
+    monkeypatch.setattr(common, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(common, "get_tensor_model_parallel_rank", lambda: 0)
+
+
+def _build(**kwargs):
+    with torch.device("cuda"):
+        return common.ParallelEngramEmbedding(
+            NUM_EMBEDDINGS, SEAM_DIM, HEAD_SIZES, block_size=32, **kwargs
+        )
+
+
+@requires_cuda
+def test_a_row_source_gets_the_layer_own_split(seam):
+    seen = []
+
+    def source(row_start, shard_rows, block):
+        seen.append((row_start, shard_rows, block))
+        return _Recorder()
+
+    emb = _build(row_source=source)
+    assert seen == [(emb.vocab_start_idx, emb.part_num_embeddings, 32)], (
+        "the row source was handed a split of its own instead of the layer's"
+    )
+    assert emb.weight.numel() == 0 and emb.weight_scale_inv.numel() == 0, (
+        "a row source still allocated a table to serve rows it does not own"
+    )
+    ids = torch.zeros((4, emb.part_n_hash_cols), dtype=torch.int64, device="cuda")
+    out = torch.zeros((4, emb.part_n_hash_cols, SEAM_DIM), dtype=torch.bfloat16,
+                      device="cuda")
+    emb.lookup(ids, out)
+    assert emb.nvme_table.looked and emb.nvme_table.looked[0][0] is ids, (
+        "lookup did not reach the row source"
+    )
+
+
+@requires_cuda
+def test_a_row_source_refuses_the_arms_that_materialize(seam):
+    for name, kwargs in (
+        ("cpu_offload", {"cpu_offload": True}),
+        ("dp_shared_memory", {"cpu_offload": True, "dp_shared_memory": True}),
+        ("packed_fp4", {"packed_fp4": True}),
+    ):
+        try:
+            _build(row_source=lambda *_: _Recorder(), **kwargs)
+        except ValueError:
+            continue
+        pytest.fail(
+            f"a row source accepted the {name} arm, which serves rows out of a "
+            "table it never allocated"
+        )
 
 
 @requires_cuda
