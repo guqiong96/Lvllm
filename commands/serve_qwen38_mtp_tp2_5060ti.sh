@@ -7,8 +7,8 @@
 # cutlass: flashinfer SM12x top-k atomic_add varies results per run.
 # Never a `#` on a line ending in `\`: it silently truncates the command.
 #
-# util comes from this boot's own [vram] line, not the plain mirror's: MTP
-# adds draft KV and an fp32 propose head on top of the same act floor.
+# KV is pinned in bytes: 262144 tokens need 3.98 GiB and this boot's [vram]
+# line leaves 2.83 GiB, so the context is 160000 and util no longer sizes KV.
 
 #
 # The port is a literal, not an env-with-default: an overridable port hides
@@ -51,7 +51,8 @@ vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 262144 \
+  --max-model-len 160000 \
+  --kv-cache-memory-bytes 2952790016 \
   --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
