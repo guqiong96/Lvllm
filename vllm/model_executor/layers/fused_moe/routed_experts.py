@@ -61,6 +61,7 @@ from vllm.utils.lk_moe_env import (
     is_lk_pool_row_contract_enabled,
     is_lk_pool_step_log_enabled,
     is_lk_prefill_debug,
+    is_sync_stages,
     lk_pool_id,
     lk_pool_split_probe_enabled,
     regist_lk_pool_member,

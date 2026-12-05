@@ -239,3 +239,109 @@ def test_the_switches_the_leaf_declares_are_the_only_names_read(monkeypatch):
                 offenders.append(f"{path.name}:{node.lineno} {name}")
     assert not offenders, "a declared knob is parsed outside the leaf: " + "; ".join(
         offenders)
+
+
+def leaf_accessor_names() -> set[str]:
+    """Every predicate/reader the leaf defines over its declared knobs."""
+    import ast
+    from pathlib import Path
+
+    import vllm
+
+    leaf = Path(vllm.__file__).parent / "utils" / "lk_moe_env.py"
+    tree = ast.parse(leaf.read_text())
+    declared = {n for n in dir(lk_moe_env.envs) if n.startswith("LK_")}
+    names = set()
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        read_names = {
+            n.attr for n in ast.walk(node)
+            if isinstance(n, ast.Attribute) and n.attr in declared
+        }
+        called = {
+            getattr(n.func, "id", "") for n in ast.walk(node)
+            if isinstance(n, ast.Call)
+        }
+        if read_names or called & {"get_lk_moe_config"}:
+            names.add(node.name)
+    return names
+
+
+def test_no_file_calls_a_leaf_accessor_without_importing_it():
+    # An accessor call without an import is a boot crash no forward-path gate
+    # can see, and the knob-name scan is blind to it: the name never appears.
+    import ast
+    from pathlib import Path
+
+    import vllm
+
+    accessors = leaf_accessor_names()
+    assert "is_sync_stages" in accessors, (
+        "the accessor inventory stopped seeing is_sync_stages; the case below "
+        "is scanning a smaller set than it claims")
+    root = Path(vllm.__file__).parent
+    offenders = []
+    for path in sorted(root.rglob("*.py")):
+        if path.name == "lk_moe_env.py":
+            continue
+        tree = ast.parse(path.read_text(errors="replace"))
+        imported = set()
+        defined = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                imported.update(a.name for a in node.names)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined.add(node.name)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in accessors
+                and node.func.id not in imported
+                and node.func.id not in defined
+            ):
+                offenders.append(f"{path.name}:{node.lineno} {node.func.id}")
+    assert not offenders, (
+        "a leaf accessor is called where it is not imported (NameError on the "
+        f"first forward that gets there): {offenders}")
+
+
+def test_the_accessor_import_scan_is_not_vacuous():
+    # Control for the case above: a file calling is_sync_stages() without
+    # importing it must be reported.
+    import ast
+    from pathlib import Path
+
+    import vllm
+
+    root = Path(vllm.__file__).parent
+    decoy = root / "_accessor_decoy.py"
+    decoy.write_text("def mark():\n    return is_sync_stages()\n")
+    accessors = leaf_accessor_names()
+    try:
+        offenders = []
+        for path in sorted(root.rglob("*.py")):
+            if path.name == "lk_moe_env.py":
+                continue
+            tree = ast.parse(path.read_text(errors="replace"))
+            imported = {
+                a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+                for a in n.names
+            }
+            defined = {
+                n.name for n in ast.walk(tree)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            offenders += [
+                f"{path.name}:{n.lineno} {n.func.id}"
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.func.id in accessors
+                and n.func.id not in imported
+                and n.func.id not in defined
+            ]
+        assert any("_accessor_decoy.py" in o for o in offenders), (
+            f"the scan walked past the decoy; offenders: {offenders}")
+    finally:
+        decoy.unlink()
