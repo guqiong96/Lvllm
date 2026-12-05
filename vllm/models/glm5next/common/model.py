@@ -197,10 +197,8 @@ class Glm5NextMLP(nn.Module):
     ) -> None:
         super().__init__()
 
-        # If is_sequence_parallel, the input and output tensors are sharded
-        # across the ranks within the tp_group. In this case the weights are
-        # replicated and no collective ops are needed.
-        # Otherwise we use standard TP with an allreduce at the end.
+        # In SP the inputs/outputs are sharded across the tp_group, so the
+        # weights are replicated and this proj needs no collective.
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
@@ -448,9 +446,8 @@ class Glm5NextMoE(nn.Module):
         if self.is_sequence_parallel and not already_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
-        # MoERunner holds the gate (passed to FusedMoEFactory) and computes
-        # the router logits itself, so nothing is precomputed here (matches
-        # DeepseekV2MoE; `router_logits` is a placeholder).
+        # MoERunner owns the gate and computes the router logits itself, so
+        # `router_logits` here is a placeholder the experts ignore.
         final_hidden_states = self.experts(
             hidden_states=hidden_states, router_logits=hidden_states
         )
@@ -481,13 +478,8 @@ class Glm5NextDecoderLayer(nn.Module):
         quant_config = vllm_config.quant_config
         parallel_config = vllm_config.parallel_config
 
-        # The GLM-5.3-Flash checkpoint stores the MTP/nextn draft heads in
-        # BF16 -- the exporter quantized the ``num_hidden_layers`` base stack
-        # (fp4 experts) but left ``num_nextn_predict_layers`` unquantized (the
-        # modelopt ``ignore`` list stops at layer 44). Building the draft with
-        # the fp4 quant method would allocate packed w2/w13 params that the
-        # BF16 checkpoint tensors cannot fill (``512 must match 1024``), so the
-        # draft must be constructed unquantized.
+        # The checkpoint stores the MTP/nextn draft heads unquantized (BF16):
+        # an fp4 method would allocate packed w2/w13 the tensors cannot fill.
         if is_mtp_layer:
             quant_config = None
 
@@ -539,9 +531,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 shardq_eligible=not is_mtp_layer,
             )
 
-        # MTP layers sit past the base model's hidden layers (layer_idx >=
-        # num_hidden_layers), so they're outside mlp_layer_types; default them
-        # to the last base layer's MLP type (sparse/MoE for these checkpoints).
+        # MTP layers sit past the base model (layer_idx >= num_hidden_layers),
+        # outside mlp_layer_types, so default them to the last base layer's.
         mlp_layer_types = config.mlp_layer_types
         mlp_type = (
             mlp_layer_types[layer_idx]
@@ -568,10 +559,8 @@ class Glm5NextDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         # Cached for the hot forward path (isinstance per layer per step).
         self._mlp_is_moe = isinstance(self.mlp, Glm5NextMoE)
-        # In SP, the attention output projection leaves a partial sum; the
-        # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
-        # MTP layers use the non-mHC path which has no sp_reduce_scatter, so
-        # their o_proj must still reduce normally.
+        # In SP, the decoder layer's post-attention reduce_scatter finishes
+        # o_proj's partial sum; non-mHC MTP layers have none, so reduce.
         if self.is_sequence_parallel and not is_mtp_layer:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(
@@ -725,18 +714,14 @@ class Glm5NextDecoderLayer(nn.Module):
             )
             hidden_states = self.mlp(hidden_states)
             if self.is_mtp_layer:
-                # Return the unsummed pair: the MTP caller feeds it straight
-                # into shared_head's fused_add_rms_norm (one kernel instead of
-                # a separate residual-add + norm). The sum itself is unchanged
-                # (fp32-accumulated inside the fused kernel).
+                # Unsummed pair on purpose: shared_head's fused_add_rms_norm
+                # does the residual add (fp32-accumulated) in one kernel.
                 return hidden_states, residual, None, None
             hidden_states = residual + hidden_states
             return hidden_states, residual, None, None
 
-        # mHC start. `post`/`comb` carry the previous layer's deferred
-        # hc_post inputs (its ffn-pre outputs); when present, fuse that
-        # hc_post with this layer's attn hc_pre into one kernel (inter-layer
-        # fusion). Layer 0 has no incoming state -> standalone hc_pre.
+        # mHC start. `post`/`comb` carry the previous layer's deferred hc_post
+        # inputs, so they fuse with this layer's attn hc_pre into one kernel.
         x = hidden_states
         if post is None:
             if self.layer_idx == 0:
@@ -797,9 +782,8 @@ class Glm5NextDecoderLayer(nn.Module):
         else:
             x = self.mlp(x)
 
-        # mHC end. The last mHC layer materializes its final hc_post (nothing
-        # to fuse with) then contracts; every other layer defers its hc_post to
-        # the next layer's fused pre, returning the state.
+        # mHC end: only the last layer materializes hc_post (nothing to
+        # fuse it with) and contracts; others defer it to the next pre.
         if self.layer_idx == self.num_hidden_layers - 1:
             x = self.hc_post(x, residual, post, comb)
             x = hc_contract(x, self.n)
@@ -1034,11 +1018,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             )
 
         if not get_pp_group().is_last_rank:
-            # PP is gated off for GLM-5.3-Flash (no make_empty_intermediate_tensors),
-            # so this branch is not exercised. post/comb are the deferred
-            # hc_post state of this rank's last mHC layer; a future PP path
-            # would need to propagate them, but for now they are dropped (the
-            # receiving rank's first layer would fall back to standalone pre).
+            # PP is gated off (no make_empty_intermediate_tensors), so this
+            # branch is dead; a real PP path must propagate post/comb here.
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
@@ -1083,8 +1064,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             (".conv1d", ".v_conv1d", 2),
         ]
         if _is_moe(self.config):
-            # Params for weights, fp8 weight scales, fp8 activation scales
-            # (param_name, weight_name, expert_id, shard_id)
             # EPLB: the mapping enumerates physical experts, so it must cover
             # the redundant replicas or their slots are never loaded.
             num_redundant_experts = next(
@@ -1155,12 +1134,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
-                # We have mlp.experts[0].gate_proj in the checkpoint.
-                # Since we handle the experts below in expert_params_mapping,
-                # we need to skip here BEFORE we update the name, otherwise
-                # name will be updated to mlp.experts[0].gate_up_proj, which
-                # will then be updated below in expert_params_mapping
-                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
+                # mlp.experts.*.gate_proj is handled below by
+                # expert_params_mapping, so skip it here before renaming.
                 if ("mlp.experts." in name) and name not in params_dict:
                     continue
                 name_mapped = name.replace(weight_name, param_name)
@@ -1191,9 +1166,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 ) in expert_params_mapping:
                     if weight_name not in name:
                         continue
-                    # A checkpoint expert may map to several physical replicas
-                    # under EPLB; keep `name` intact and try the next entry
-                    # when this physical expert is not local to the rank.
+                    # EPLB maps one checkpoint expert to several physical
+                    # replicas; keep `name` so the next entry can match.
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
                     if is_pp_missing_parameter(name_mapped, self):
@@ -1383,10 +1357,8 @@ class Glm5NextForConditionalGeneration(
     MixtureOfExperts,
     SupportsEagle3,
 ):
-    # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
-    # multimodal wrapper must declare the same interfaces so vLLM treats it as
-    # hybrid (auto-aligns mamba/attention block sizes, sizes the mamba state
-    # cache); the mamba-state classmethods delegate to the text model.
+    # The text model (KDA + dense-MLA + MoE) is hybrid mamba, so this
+    # wrapper must declare the same interfaces (block/state sizing).
     has_inner_state: ClassVar[Literal[True]] = True
     is_hybrid: ClassVar[Literal[True]] = True
     supports_mm_device_do_normalize = False
@@ -1474,12 +1446,8 @@ class Glm5NextForConditionalGeneration(
                 config.text_config,
                 config.vision_config,
                 norm_eps=_VISION_RMS_NORM_EPS,
-                # Vision tower ships BF16 weights in this fp8 checkpoint (no
-                # weight_scale_inv for visual.*), so it must NOT inherit the
-                # global fp8 quant_config -- doing so incorrectly quantizes
-                # the tower
-                # and yields NaN image features. Mirrors the MLA/KDA proj
-                # pattern (quant_config=None for BF16 submodules).
+                # The vision tower ships BF16 weights in this fp8 checkpoint
+                # (no weight_scale_inv for visual.*); inheriting fp8 gives NaN.
                 quant_config=None,
                 input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
@@ -1495,9 +1463,8 @@ class Glm5NextForConditionalGeneration(
 
         self.set_moe_parameters()
 
-        # Glm5NextForCausalLM does not implement make_empty_intermediate_tensors,
-        # so pipeline parallelism is gated off (consistent with the text-only
-        # model) and we intentionally do not alias it here.
+        # Glm5NextForCausalLM has no make_empty_intermediate_tensors, so PP
+        # stays gated off (as for the text-only model) and nothing is aliased.
 
     def get_model_state_cls(self) -> "type[ModelState]":
         return self.language_model.get_model_state_cls()

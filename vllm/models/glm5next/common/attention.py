@@ -57,11 +57,8 @@ from vllm.v1.kv_cache_interface import (
 
 logger = init_logger(__name__)
 
-# Shared torch.compile config for the indexer's small-kernel leaves. The MLA
-# indexer runs under breakable-CG (CompilationMode.NONE), which blocks FX-graph
-# fusion of the surrounding eager ops; carving each cluster into its own
-# @torch.compile leaf (backend==inductor) still fuses them. Matches the
-# grouped_topk / _cast_sigmoid leaf pattern.
+# The MLA indexer runs under breakable-CG (CompilationMode.NONE): FX-graph
+# fusion of the eager ops is blocked; only per-leaf @torch.compile fuses.
 _INDEXER_COMPILE = dict(
     dynamic=True,
     backend=current_platform.simple_compile_backend,
@@ -89,8 +86,7 @@ def _fused_indexer_weight_scale(
 @torch.compile(**_INDEXER_COMPILE)
 def _pad_indexer_heads(x: torch.Tensor, pad: int) -> torch.Tensor:
     # DeepGEMM MQA-logits needs num_heads in {32,64}; zero-pad the head dim.
-    # Fuse new_zeros + cat (was 2 kernels) into one. Pad values are zero (exact
-    # in fp8 e4m3 and zero-weight in the logits sum), so numerically a no-op.
+    # Pad values are zero (exact in fp8 e4m3, zero-weight in the logits sum).
     return torch.cat([x, x.new_zeros(x.shape[0], pad, *x.shape[2:])], dim=1)
 
 
@@ -249,10 +245,8 @@ class Indexer(nn.Module):
         self.vllm_config = vllm_config
         self.config = config
         self.quant_config = quant_config
-        # self.indexer_cfg = config.attn_module_list_cfg[0]["attn_index"]
-        # Indexer is only constructed for v32 configs, where these sparse-indexer
-        # fields are guaranteed populated; narrow away the `int | None` declared
-        # on Glm5NextTextConfig for the optional-indexer case.
+        # Indexer is only built for v32 configs, where these sparse-indexer
+        # fields are populated; the asserts narrow their `int | None` types.
         assert config.index_topk is not None
         assert config.index_n_heads is not None
         assert config.index_head_dim is not None
@@ -301,9 +295,8 @@ class Indexer(nn.Module):
         self.quant_block_size = 128  # TODO: get from config
         self.topk_indices_buffer = topk_indices_buffer
 
-        # NOTE: (zyongye) we use fp8 naive cache,
-        #       where we store value in fp8 and scale in fp32
-        #       per self.quant_block_size element
+        # fp8 naive cache: values in fp8, one fp32 scale per quant_block_size
+        # elements (hence the extra head_dim / quant_block_size * 4 bytes).
         self.k_cache = Glm5NextIndexerCache(
             head_dim=self.head_dim + self.head_dim // self.quant_block_size * 4,
             dtype=torch.uint8,
@@ -311,10 +304,8 @@ class Indexer(nn.Module):
             cache_config=cache_config,
             index_kpool=self.index_kpool,
         )
-        # Paged tail cache (in-progress pool's raw K + gate score). Written by
-        # prefill (seeds the boundary pool) and decode (per-step stash); read by
-        # the decode kernel to compress the boundary pool. Transferred across PD
-        # so the decode side sees the prefill tail. See CircularBufferManager.
+        # Paged tail cache (in-progress pool's raw K + gate score): prefill
+        # seeds it, decode stashes per step, PD transfer carries it to peer.
         self.tail_cache = Glm5NextTailCache(
             head_dim=self.head_dim,
             dtype=torch.bfloat16,
@@ -341,11 +332,8 @@ class Indexer(nn.Module):
             tail_cache=self.tail_cache,
         )
         if vllm_config.kernel_config.enable_jit_warmup:
-            # Pre-compile the kpool prefill cache-write and tail-seed kernels.
-            # No earlier stage launches them (decode bs < index_kpool, profiling
-            # skips attention), so without this their first Triton JIT lands
-            # inside the FlashInfer-autotune dummy run and the per-rank compile
-            # skew can hang TP startup on collectives.
+            # Pre-compile the kpool cache-write and tail-seed kernels: their
+            # first JIT must not land in the autotune dummy run (rank skew).
             kpool_prefill_write_warmup.register_warmup()
             kpool_seed_tail_warmup.register_warmup()
 
@@ -385,14 +373,11 @@ class Indexer(nn.Module):
             q = torch.cat([q_pe, q_nope], dim=-1)
             # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
             k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
-        # else: qk_rope_head_dim=0 — no rope component. q is already
-        # [num_tokens, n_head, head_dim] and k is [num_tokens, head_dim] (all
-        # nope), so skip the rope split / rotary / cat entirely; otherwise the
-        # split/reshape would build 0-element tensors (breaks dynamo tracing).
+        # else: qk_rope_head_dim=0, so q/k are already all-nope; the rope
+        # split would build 0-element tensors that break dynamo tracing.
 
-        # Rotate Q into the cached K basis before computing fp8 MQA logits.
-        # Fusing the fp32 FWHT and quantization avoids an intermediate HBM
-        # round-trip and bf16 matrix-rounding bias.
+        # Rotate Q into the cached K basis before the fp8 MQA logits; fusing
+        # fp32 FWHT with quantization avoids an HBM round-trip and bf16 bias.
         assert self.head_dim == 128 and self.quant_block_size == 128
         assert self.scale_fmt == "ue8m0"
         q = q.view(-1, self.head_dim)
@@ -404,16 +389,12 @@ class Indexer(nn.Module):
             weights, q_scale, self.softmax_scale * self.n_head**-0.5
         )
 
-        # kpool: per-token gate score driving the softmax-weighted pool. Computed
-        # from the same hidden_states that produced `k`, so it stays token-aligned.
-        # F.linear(x, gate) = x @ gate.T  with gate [head_dim, hidden_size].
+        # kpool: per-token gate score driving the softmax-weighted pool, from
+        # the same hidden_states that produced `k`, so it stays token-aligned.
         gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
 
-        # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
-        # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
-        # checkpoint uses index_n_heads=16. Zero-pad q and the per-head
-        # weights: logits are a weights-weighted sum over heads, so
-        # zero-weight padded heads contribute exactly nothing.
+        # DeepGEMM's MQA-logits kernels require num_heads in {32, 64}; this
+        # checkpoint has 16, and zero-weight heads contribute nothing.
         if self.n_head < 32:
             pad = 32 - self.n_head
             q_fp8 = _pad_indexer_heads(q_fp8, pad)
@@ -577,16 +558,12 @@ class Glm5NextMLAAttention(nn.Module):
             from vllm.v1.attention.ops.flashmla import sm8x_sparse_mla_enabled
 
             # The sm8x Triton route only serves a bf16 KV cache. An explicit
-            # fp8/fp4 request must stay on the normal (empty-pool) path so it
-            # fails closed with the standard "no valid backend" error instead of
-            # building this bf16 impl against a packed cache.
+            # fp8/fp4 request must stay on the normal path to fail closed.
             kv_dtype = getattr(cache_config, "cache_dtype", "auto")
             sm8x_kv_ok = kv_dtype is None or not is_quantized_kv_cache(kv_dtype)
             if sm8x_sparse_mla_enabled() and sm8x_kv_ok:
-                # No sm8x sparse-MLA entry exists in the platform candidate pool
-                # (all generic sparse-MLA backends are SM90+; the dsv4 enum is a
-                # model-driven marker). Bind the SM8x Triton backend explicitly so
-                # the DSA layers build on Ampere/Ada; KV stays bf16.
+                # No sm8x sparse-MLA entry in the platform candidate pool:
+                # bind the SM8x Triton backend explicitly; KV stays bf16.
                 from vllm.v1.attention.backends.mla.flashmla_sparse_sm8x import (
                     FlashMLASparseSM8XBackend,
                 )

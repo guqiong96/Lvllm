@@ -150,10 +150,8 @@ def sparse_attn_indexer_kpool(
     compress_ape: torch.Tensor | None = None,
     index_kpool: int = 1,
     positions: torch.Tensor | None = None,
-    # Paged tail cache (in-progress pool's raw K + gate score), replacing the
-    # transient _DECODE_TAIL ring. tail_prefix resolves attn_metadata[tail_prefix]
-    # for the tail group's token-granular slot_mapping. None on the dummy/profiling
-    # path and when the tail cache is disabled.
+    # Paged tail cache (in-progress pool's raw K + gate score); tail_prefix
+    # resolves its token-granular slot_mapping. None on dummy/disabled.
     tail_kv_cache: torch.Tensor | None = None,
     tail_prefix: str | None = None,
     topk_backend: str = "auto",
@@ -180,9 +178,8 @@ def sparse_attn_indexer_kpool(
         values_spec, scales_spec = _gather_workspace_shapes(
             total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
         )
-        # SM8x reuses a persistent workspace buffer for the prefill logits,
-        # so its full budget must be reserved (and then locked) during
-        # profiling alongside the buffers held live across the chunk loop.
+        # SM8x keeps a persistent workspace for the prefill logits, so its
+        # full budget must be reserved and locked during profiling.
         reserve_ws_logits = use_sm8x_mqa_fallback() and not use_fp4_cache
         ws_specs = [
             values_spec,
@@ -197,9 +194,8 @@ def sparse_attn_indexer_kpool(
         if fused_mqa_topk:
             get_fused_mqa_topk_workspaces(q_quant.device, q_quant.shape[0])
 
-        # Reserve profiler-visible memory for the worst-case decode logits,
-        # whose shape is [B * next_n, max_pool_len]. This profiling branch
-        # returns before invoking the logits kernel itself.
+        # Reserve the worst-case decode logits, [B * next_n, max_pool_len];
+        # this profiling branch returns before the logits kernel runs.
         cfg = get_current_vllm_config_or_none()
         worst_decode_tokens = 0
         if cfg is not None:
@@ -257,9 +253,8 @@ def sparse_attn_indexer_kpool(
     else:
         assert q_scale is None, "q_scale must be None when use_fp4_cache=False"
 
-    # During speculative decoding, k may be padded to the CUDA graph batch
-    # size while slot_mapping only covers actual tokens. Truncate k to avoid
-    # out-of-bounds reads in the kernel.
+    # Under spec decode, k may be padded to the CUDA-graph batch size while
+    # slot_mapping covers real tokens; truncate to avoid kernel overrun.
     num_tokens = slot_mapping.shape[0]
     if k is not None:
         k = k[:num_tokens]
@@ -267,12 +262,8 @@ def sparse_attn_indexer_kpool(
     if not skip_k_cache_insert:
         assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
         if index_kpool > 1 and gate_score is not None and compress_ape is not None:
-            # kpool prefill write: pool kpool consecutive prefill tokens via
-            # softmax(gate+ape)-weighted sum -> Hadamard -> fp8 -> pool slots.
-            # Decode tokens (the first num_decode_tokens in the batch) cannot be
-            # pooled here — their pool's earlier tokens are not in this batch —
-            # so they are deferred to the tail-buffer kernel in has_decode.
-            # compress_ratio == index_kpool makes slot_mapping pool-granular.
+            # Pool kpool prefill tokens (softmax(gate+ape) sum -> Hadamard
+            # -> fp8); decode pools start earlier, so has_decode does them.
             n_prefill = num_tokens - num_decode_tokens
             if n_prefill > 0:
                 # decode tokens are batched first; prefill tokens follow.
@@ -287,11 +278,8 @@ def sparse_attn_indexer_kpool(
                     head_dim,
                     round_scale=(scale_fmt is not None),
                 )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
+                # Seed each request's incomplete pool for decode (and after
+                # PD transfer); every request, not just the batch's last.
                 if tail_kv_cache is not None and tail_prefix is not None:
                     tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
                     if tail_meta is not None:
@@ -344,15 +332,11 @@ def sparse_attn_indexer_kpool(
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
 
-        # Short sequences select every pool, so skip sparse scoring and fill
-        # the top-k buffer with all causal token indices. The index-K cache was
-        # already written above.
+        # Short sequences select every pool: skip sparse scoring and fill
+        # the buffer with causal indices; the index-K cache is still written.
         n_prefill_sf = num_tokens - num_decode_tokens
-        # Host-side short-prefill predicate: max_prefill_seq_len is computed
-        # in the metadata builder (exact for prefill rows) and equals
-        # positions[prefill_slice].max() + 1, so this replaces a
-        # positions.max().item() device sync per layer. -1 (unknown metadata)
-        # falls back to the device-side check.
+        # max_prefill_seq_len comes from the metadata builder so this avoids
+        # a positions.max().item() sync per layer; -1 means use the device.
         if prefill_metadata.max_prefill_seq_len >= 0:
             short_prefill = (
                 n_prefill_sf > 0
@@ -382,10 +366,8 @@ def sparse_attn_indexer_kpool(
                 prefill_q_scale = q_scale[indices]
             if positions is not None:
                 prefill_positions = positions[indices]
-        # Get the full shared workspace buffers once (will allocate on first use).
-        # Layout switches between FP8 (head_dim bytes + 4-byte fp32 scale) and
-        # MXFP4 (head_dim/2 bytes packed + head_dim/MXFP4_BLOCK_SIZE ue8m0
-        # scales) based on use_fp4_cache.
+        # Get the full shared workspace buffers once (they allocate on first
+        # use); the FP8/MXFP4 layout comes from _gather_workspace_shapes.
         workspace_manager = current_workspace_manager()
         values_spec, scales_spec = _gather_workspace_shapes(
             total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
@@ -437,9 +419,8 @@ def sparse_attn_indexer_kpool(
                 ).squeeze(-1)
 
             num_rows = q_slice.shape[0]
-            # kpool: logits are pool-granular (compress_ratio == index_kpool),
-            # so topk selects pools. We pick topk_tokens // kpool pools then
-            # expand each pool back to its kpool constituent tokens.
+            # Pool-granular logits (compress_ratio == index_kpool), so topk
+            # selects pools: pick topk_tokens // kpool, expand back later.
             select_k = topk_tokens // index_kpool if index_kpool > 1 else topk_tokens
             if index_kpool > 1:
                 pool_topk = torch.empty(
@@ -526,9 +507,8 @@ def sparse_attn_indexer_kpool(
             if index_kpool > 1:
                 pool_ids = pool_topk.to(torch.int64)
                 if prefill_positions is not None:
-                    # Fused expand-pools + append-tail into one Triton kernel
-                    # (replaces ~25 elementwise ops). seq_len is token-granular
-                    # (pos+1); the kernel derives pool_len internally.
+                    # Fused expand-pools + append-tail kernel: seq_len here is
+                    # token-granular (pos+1); the kernel derives pool_len.
                     q_seq = prefill_positions[row_start:row_end].to(torch.int32) + 1
                     expanded = kpool_ops.expand_pools_and_append_tail(
                         pool_ids, q_seq, index_kpool
@@ -546,12 +526,8 @@ def sparse_attn_indexer_kpool(
         kv_cache_raw = kv_cache  # raw [num_blocks, block_size, head_dim+4] for writes
         kv_cache = kv_cache_as_quant_view(kv_cache, head_dim, use_fp4_cache)
 
-        # Update the tail before reading logits; completed pools are compressed
-        # into the slot supplied by slot_mapping.
-        # Spec verification groups tokens by request and preserves position
-        # order so each token is stashed before the next completes its pool.
-        # Positions must remain token-granular because the kernel derives the
-        # pool phase and tail index from ``pos % kpool``.
+        # Update the tail before reading logits, tokens grouped by request
+        # in position order; the kernel uses pos % kpool for the pool phase.
         if (
             index_kpool > 1
             and gate_score is not None
@@ -560,9 +536,8 @@ def sparse_attn_indexer_kpool(
             and not skip_k_cache_insert
         ):
             num_requests = attn_metadata_narrowed.num_decodes
-            # Kpool writes must recover the original request grouping after the
-            # indexer's flattened decode path. Host metadata avoids a CUDA graph
-            # sync when choosing the uniform or padded layout.
+            # The flattened decode path lost the request grouping; the host
+            # metadata picks the layout without a CUDA-graph sync.
             per_req_lens = decode_metadata.per_req_decode_lens
             if per_req_lens is not None:
                 use_uniform = (
@@ -573,18 +548,14 @@ def sparse_attn_indexer_kpool(
                 group_lens = per_req_lens
                 lmax = decode_metadata.write_max_decode_len
             else:
-                # Legacy metadata without per-request lens: fall back to the
-                # host-side requires_padding flag. Unreached now (per-request
-                # lens is always populated for decode), kept defensive.
+                # No per-request lens in legacy metadata: use the host-side
+                # requires_padding flag; unreachable once lens is populated.
                 use_uniform = not decode_metadata.requires_padding
                 group_lens = decode_metadata.decode_lens
                 lmax = int(decode_metadata.decode_lens.max().item())
             if not use_uniform:
-                # Non-uniform decode_lens (mixed plain-decode + spec-verify, or
-                # a variable MTP-verify batch): scatter actual tokens into a
-                # padded [B, lmax] layout. int32 tensors can't go through
-                # pack_seq_triton (float/uint8 only). The scatter indices are
-                # shared by all five scatters below (and the tail slot one).
+                # Non-uniform decode_lens need a padded [B, lmax] layout;
+                # pack_seq_triton takes float/uint8, not int32 tensors.
                 scatter_idx = _build_decode_scatter_indices(
                     group_lens, num_requests, num_decode_tokens
                 )
@@ -624,10 +595,8 @@ def sparse_attn_indexer_kpool(
                 if tail_prefix is not None
                 else None
             )
-            # Paged tail cache replaces the transient _DECODE_TAIL ring. Group
-            # the tail group's token-granular slot_mapping per-request, mirroring
-            # dec_slot / dec_pos, so the kernel gets each request's current-token
-            # tail slot (block * kpool + pos % kpool).
+            # Per-request grouping of the tail slot_mapping, exactly like
+            # dec_slot/dec_pos, so kernel rows stay request-aligned.
             if tail_meta is not None:
                 assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
             if tail_meta is None or tail_kv_cache is None:
@@ -645,13 +614,8 @@ def sparse_attn_indexer_kpool(
             # The compress kernel writes the raw fp8 cache (not the quant view);
             # pass the underlying kv_cache, not kv_cache_quant_view.
             if dec_tail_slot is not None:
-                # Single batched launch over [num_requests, next_n] replaces the
-                # per-token sequential loop. The kernel iterates each request's
-                # tokens in position order internally, preserving the
-                # pool-completion read-after-stash dependency that the loop
-                # provided. Inputs are already grouped per request (uniform:
-                # view; non-uniform: _scatter_decode_tokens_by_request padded to
-                # [B, lmax]) — no per-token .contiguous() copies needed.
+                # The batched kernel iterates each request's tokens in
+                # position order, keeping the loop's read-after-stash order.
                 (
                     kpool_ops.kpool_decode_update_and_maybe_write_cache_batched
                     if kpool_stage is None
@@ -712,9 +676,8 @@ def sparse_attn_indexer_kpool(
         next_n = padded_q_quant_decode_tokens.shape[1]
         num_padded_tokens = batch_size * next_n
         seq_lens = decode_metadata.seq_lens[:batch_size]
-        # seq_lens is always 2D: (B, next_n) for native spec decode, (B, 1)
-        # otherwise. deep_gemm fp8_fp4_paged_mqa_logits requires 2D context_lens;
-        # the downstream topk kernels accept both 1D and 2D.
+        # seq_lens is always 2D ((B, next_n) for native spec decode, else
+        # (B, 1)): deep_gemm paged_mqa_logits needs 2D context_lens.
         padded_q_quant_cast = (
             padded_q_quant_decode_tokens.view(torch.int8)
             if use_fp4_cache

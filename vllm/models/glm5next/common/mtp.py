@@ -56,9 +56,8 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         assert vllm_config.speculative_config is not None
         config = vllm_config.speculative_config.draft_model_config.hf_text_config
         self.config = config
-        # The checkpoint stores the MTP draft in BF16 (see the ``is_mtp_layer``
-        # note in ``Glm5NextDecoderLayer``); its SharedHead/embedding heads are
-        # unquantized too, so the whole draft is built with no quant method.
+        # The checkpoint keeps the whole MTP draft in BF16 -- SharedHead and
+        # the embedding heads too -- hence no quant method anywhere.
         quant_config = None
 
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -76,9 +75,8 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             prefix=prefix,
             defer_lm_head=True,
         )
-        # MTP layers sit past the base model's hidden layers; parse the index
-        # from the prefix (e.g. "...layers.32") so the decoder builds an MLA
-        # (DSA) layer rather than KDA for the MTP path.
+        # MTP layers sit past the base layers, so the index comes from the
+        # prefix; a high layer_idx makes the decoder build MLA (DSA), not KDA.
         layer_idx = int(prefix.rsplit(".", 1)[-1])
         self.mtp_block = Glm5NextDecoderLayer(
             vllm_config=vllm_config,
@@ -108,9 +106,8 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.enorm.variance_epsilon,
         )
         hidden_states = self.eh_proj(eh_input)
-        # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
-        # its all-reduce, so no collective is needed here. The post-norm result
-        # feeds both draft logits and the next recycled hidden state.
+        # Glm5NextMoE already all-reduces, so no collective is needed here;
+        # the norm below adds the residual that the block returned.
         hidden_states, residual, _, _ = self.mtp_block(
             positions=positions, hidden_states=hidden_states, residual=None
         )
@@ -227,9 +224,8 @@ class Glm5NextMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self._mtp_layers[current_step_idx]
-        # hidden_states is already post-final-norm (produced in the layer
-        # forward and recycled as-is); apply the LM head only, without a
-        # second RMSNorm.
+        # hidden_states is already post-final-norm (recycled from the layer
+        # forward), so the LM head goes on without a second RMSNorm.
         return self.logits_processor(mtp_layer.shared_head.head, hidden_states)
 
     def get_top_tokens(
@@ -239,12 +235,8 @@ class Glm5NextMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor:
         current_step_idx = spec_step_idx % self.num_mtp_layers
         mtp_layer = self._mtp_layers[current_step_idx]
-        # Vocab-parallel argmax for the greedy draft: per-rank head projection
-        # + local argmax + a [batch, 2*tp] (value, index) reduce, instead of
-        # materializing and all-gathering full [N, vocab] logits per draft
-        # step. Tie-breaking matches the full argmax (shards are contiguous
-        # and rank-ordered, so the lowest-rank winner is the lowest global
-        # index), so greedy draft tokens are unchanged.
+        # Vocab-parallel argmax avoids materializing and all-gathering the
+        # full [N, vocab] logits; shard order keeps the tie-break identical.
         return self.logits_processor.get_top_tokens(
             mtp_layer.shared_head.head, hidden_states
         )
@@ -372,10 +364,8 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
-            # Multimodal (Glm5NextForConditionalGeneration) checkpoints prefix
-            # the text-tower weights with "model.language_model."; the MTP head
-            # is built as a text-only model (model.layers.*), so strip the
-            # prefix to match.
+            # Multimodal checkpoints prefix the text-tower weights with
+            # "model.language_model."; this head is text-only, so strip it.
             if name.startswith("model.language_model."):
                 name = name.replace("model.language_model.", "model.", 1)
             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)

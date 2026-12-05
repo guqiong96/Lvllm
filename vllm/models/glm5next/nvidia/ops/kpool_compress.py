@@ -57,9 +57,8 @@ def _hadamard128(x):
 
 @triton.jit
 def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
-    # One FWHT butterfly stage on a flat tensor of N = GROUPS*2*STRIDE elems;
-    # same construction as _hadamard128_stage but with a parametric N so it can
-    # process BLOCK_R rows at once.
+    # One FWHT butterfly stage over N = GROUPS*2*STRIDE elems; like
+    # _hadamard128_stage but with a parametric N, so BLOCK_R rows go at once.
     x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
     x3 = tl.trans(x3, 0, 2, 1)
     a, b = tl.split(x3)
@@ -89,9 +88,8 @@ def _fwht_quant_kernel(
         q_ptr + rows[:, None] * 128 + offs[None, :], mask=rmask[:, None], other=0.0
     ).to(tl.float32)
 
-    # Flatten so each row's 128 lanes stay contiguous: every stage's
-    # (GROUPS, 2, STRIDE) tiling has 2*STRIDE dividing 128, so pairs never
-    # straddle a row boundary. GROUPS of each stage scales by BLOCK_R.
+    # Flatten so each row's 128 lanes stay contiguous: 2*STRIDE divides 128
+    # in every stage, so no butterfly pair straddles a row boundary.
     N: tl.constexpr = BLOCK_R * 128
     x = tl.reshape(x, (N,))
     x = _fwht_stage(x, N, BLOCK_R * 64, 1)
@@ -545,9 +543,8 @@ def _kpool_tail_seed_kernel(
     ahead = tl.load(tslot_ptr + i + KPOOL, mask=i + KPOOL < n_tokens, other=-1).to(
         tl.int64
     )
-    # Match the torch semantics exactly: a negative ahead slot floors to a
-    # block id that differs from every real block -> token is in the tail.
-    # Only divide non-negative slots (Triton int div truncates, torch floors).
+    # Triton int div truncates where torch floors, so only divide a
+    # non-negative ahead slot: -1 would otherwise alias a real block.
     if ahead >= 0 and ahead // RING == blk:
         return
     offs = tl.arange(0, BLOCK_D)
@@ -635,9 +632,8 @@ class _KpoolSeedTailWarmup(VllmTritonJitKernel["_KpoolSeedTailWarmup.CompileKey"
     def compile(self, compile_key: CompileKey) -> None:
         device = torch.device(current_platform.device_type)
         pool, dim = compile_key.pool_size, compile_key.head_dim
-        # Rows are seeded into the request's tail block; with every slot -1 the
-        # kernel returns per-program before touching memory, so the buffer size
-        # is irrelevant -- only the pointer dtype must match runtime.
+        # All slots -1 makes the kernel return before touching memory, so
+        # the buffer size is irrelevant; only its dtype must match runtime.
         tail = torch.zeros((1, 2, pool, dim), dtype=torch.bfloat16, device=device)
         for n in (1, 2, 16):  # n-specialization classes: ==1, generic, %16==0
             _kpool_tail_seed_kernel[(n,)](
@@ -711,21 +707,14 @@ def _kpool_decode_update_batched_kernel(
         slot = safe_pos % POOL_SIZE
         phys_slot = safe_pos % RING
 
-        # Derive the tail block from THIS token's tail_slot (the request's block
-        # is constant across a pool, but a padded / invalid entry carries a
-        # negative sentinel -- reading it from token 0 would poison every
-        # token's base address). Clamp so an invalid entry can never form an
-        # out-of-bounds base; the accesses below are gated on pos_valid anyway.
+        # Use THIS token's tail_slot: a padded entry's sentinel would poison
+        # every base if read from token 0; clamping keeps it in bounds.
         tail_slot = tl.load(tail_slot_mapping_ptr + idx)
         block = tl.maximum(tail_slot, 0).to(tl.int64) // RING
         block_base = block * TAIL_BLOCK_ELEMS
 
-        # The tail-ring stash must run for EVERY real token, so it is gated on
-        # the token-granular tail slot -- not on `pos_valid`, which keys off the
-        # POOL-granular `slot_mapping` and is therefore only true on the pool's
-        # last token. Gating the stash on pos_valid dropped every intra-pool
-        # token, so a decode-built pool compressed 3 stale ring entries (the
-        # prefill-seeded prompt tail, frozen forever) plus the current token.
+        # The stash must run for every real token, so gate on its tail
+        # slot; pos_valid is pool-granular (last token of the pool only).
         stash_valid = (pos >= 0) & (tail_slot >= 0)
 
         key = tl.load(
@@ -819,10 +808,8 @@ def _kpool_decode_update_batched_kernel(
             else:
                 tl.store(buf_fp32_ptr + out_s_offset, scale)
 
-        # Stash the current token AFTER any completion read so the completion
-        # uses prior stashes (and the current token's own key/score via
-        # is_current), then leaves this token for future pools. Order matches
-        # the per-token kernel: completion read first, stash second.
+        # Stash AFTER the completion read (same order as the per-token
+        # kernel): the read uses prior stashes + is_current, not this one.
         update_mask = dim_mask & stash_valid
         tl.store(
             tail_kv_ptr + block_base + phys_slot * HEAD_DIM + offs,
@@ -899,10 +886,8 @@ def kpool_decode_update_and_maybe_write_cache_batched(
     buf_fp8 = buf  # uint8 bytes; the kernel encodes via f32_to_e4m3fn_u8
     buf_fp32 = buf.view(torch.float32)
 
-    # The kernel indexes the int tensors as ``req * next_n + t`` (row-major),
-    # so they must be contiguous. Callers pass either a view of a contiguous
-    # slice or a freshly scattered tensor, making these no-ops; the calls guard
-    # against a future caller handing over a strided view.
+    # The kernel indexes the int tensors as req * next_n + t (row-major), so
+    # a strided view from any caller would silently mis-address them.
     tail_slot_mapping = tail_slot_mapping.contiguous()
     slot_mapping = slot_mapping.contiguous()
     positions = positions.contiguous()
@@ -1026,12 +1011,8 @@ def append_tail_to_topk(
     tail_off = cols - history_len
     is_tail = (tail_off >= 0) & (tail_off < tail_count[:, None])
 
-    # safe_hist must be per-row [rows, out_cols] so the gather reads each row's
-    # OWN history. cols is [1, out_cols]; if used directly, gather (which does
-    # NOT broadcast the index) would read only row 0 of topk_result, making every
-    # query inherit row 0's history (empty for the first token) and lose all its
-    # selected tokens — only the per-row tail would survive. This only manifests
-    # for multi-row sparse PREFILL (decode has 1 row, so it reads its own row 0).
+    # gather does not broadcast the index: a [1, cols] index makes every
+    # row read row 0's history (invisible with rows == 1, i.e. decode).
     safe_hist = torch.minimum(cols, torch.full_like(cols, n_cols - 1)).expand(
         rows, out_cols
     )
