@@ -245,8 +245,8 @@ class LKMoEEnvs:
     # Past this wait the completion gate flags err (a slow-disk signal) and keeps
     # waiting: the gate never releases on time.
     LK_ENGRAM_GATE_SOFT_US = EnvInt(300_000)
-    # RETIRED spelling of the cache budget, kept so a mirror of an lsglang launch
-    # script sets something that means what it says.
+    # The lsglang spelling of the same budget: still honoured, so a mirror of one
+    # of its launch scripts means what it says.
     LK_NVME_CACHE_MB = EnvInt(1024)
 
 
