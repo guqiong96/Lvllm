@@ -84,8 +84,8 @@ def slice_request_rows(
 ) -> list[int]:
     """Request rows that overlap ``[lo, hi)``.
 
-    The plan cuts on request boundaries, so each row is either fully inside or
-    fully outside; an overlap is always a full child row.
+    The plan cuts on the inner grid as well as on request boundaries, so a row can
+    straddle two children; the ``_child_*`` helpers shorten it to its part.
     """
     qsl = query_start_loc_cpu.tolist()
     starts, ends = qsl[:-1], qsl[1:]
