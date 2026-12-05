@@ -1152,10 +1152,8 @@ def test_qsa_decode_selection_correctness(
     )
 
     if dtype == torch.float8_e4m3fn:
-        # fp8 logits tie at the top-k boundary more often than bf16, so index
-        # identity is not stable; compare the selected value multisets.
-        # SM90 wgmma accumulates fp8 in reduced precision (~3e-4 abs
-        # observed); SM100 tcgen05 is exact fp32.
+        # fp8 ties at the top-k boundary: compare value multisets not
+        # indices. SM90 wgmma fp8 drifts ~3e-4; SM100 tcgen05 is exact.
         rtol = atol = 1e-3 if current_platform.is_device_capability(90) else None
         logits = _qsa_mqa_paged_reference(
             q, cache, page_table, token_to_req, visible_blocks
@@ -1271,12 +1269,8 @@ def test_qsa_prefill_selection_correctness(
     query_lens: list[int],
     sequence_lens: list[int],
 ) -> None:
-    # page_size=24 (does not divide the 64-aligned clipped width) and an
-    # oversized page table, so the clipped logits width comes from
-    # max_seq_len, not page geometry. seq_len_slack > 0 simulates the
-    # spec-decode case where the bound is an over-estimate. force_chunk
-    # drives the logits budget to one row per chunk. large-chunk-wide
-    # covers gvr_2's streaming prefill engine on SM100.
+    # page_size=24 does not divide the 64-aligned clipped width, so it
+    # comes from max_seq_len; slack > 0 = spec-decode over-estimate.
     if force_chunk:
         monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "0")
     torch.manual_seed(2)
@@ -1342,10 +1336,8 @@ def test_qsa_prefill_selection_correctness(
     )
 
     if dtype == torch.float8_e4m3fn:
-        # fp8 logits tie at the top-k boundary more often than bf16, so index
-        # identity is not stable; compare the selected value multisets.
-        # SM90 wgmma accumulates fp8 in reduced precision (~3e-4 abs
-        # observed); SM100 tcgen05 is exact fp32.
+        # fp8 ties at the top-k boundary: compare value multisets not
+        # indices. SM90 wgmma fp8 drifts ~3e-4; SM100 tcgen05 is exact.
         rtol = atol = 1e-3 if current_platform.is_device_capability(90) else None
         logits = _qsa_mqa_paged_reference(
             q, cache, page_table, token_to_req, visible_blocks
@@ -1376,9 +1368,8 @@ def test_qsa_block_expansion_correctness() -> None:
         sequence_lengths.index_select(0, token_to_req.long()) // 4,
     ).to(torch.int32)
 
-    # Packed layout: one trailing column per row holds the valid-entry count
-    # (never a token index). Row 0: 1 visible block + 2 tail; row 1: 2 blocks
-    # + 3 tail.
+    # Packed layout: the trailing column per row holds the valid-entry count,
+    # never a token index.
     actual = torch.empty((2, 12), device="cuda", dtype=torch.int32)
     qsa_indexer_ops.expand_qsa_block_indices(
         blocks,
@@ -1412,10 +1403,8 @@ def test_qsa_block_expansion_correctness() -> None:
         "kv",
     ),
     [
-        # Production page sizes from hybrid-cache block alignment: 784/800
-        # at TP4 and 1568/1600 at TP1/TP2 (no-MTP / MTP num_spec=3). Head
-        # splits are per-rank TP1/TP2/TP4; the largest batch runs both
-        # use_prefill_config variants.
+        # 784/800 (TP4) and 1568/1600 (TP1/TP2, MTP num_spec=3) are the
+        # production page sizes from hybrid-cache block alignment.
         pytest.param(1, 24, 2, 1600, True, 2, "bf16", id="tp1_r1"),
         pytest.param(16, 12, 1, 1600, True, 3, "bf16", id="tp2_r16"),
         pytest.param(32, 6, 1, 800, True, 5, "bf16", id="tp4_r32"),

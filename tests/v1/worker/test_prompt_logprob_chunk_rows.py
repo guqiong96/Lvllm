@@ -74,9 +74,8 @@ def test_the_loop_uses_the_bound_and_covers_every_row_once(monkeypatch):
 
 
 def test_control_the_parameter_is_what_bounds_the_rows(monkeypatch):
-    # Control for the test above: with the old unbounded chunk the same call
-    # would materialize every row at once. If this passes as well, the
-    # assertion above proved nothing about the bound.
+    # Control: with an unbounded chunk the same call materializes every row
+    # at once, so the bound assertion in the test above is not vacuous.
     monkeypatch.setattr(plp, "compute_topk_scores", fake_scores)
     n, vocab = 23, 64
     seen = []

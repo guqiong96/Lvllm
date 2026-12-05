@@ -68,9 +68,8 @@ def run(self, n):
     ids = torch.arange(n * TOPK).reshape(n, TOPK) % EXPERTS
     weights = (torch.arange(n * TOPK).reshape(n, TOPK) % 7 + 1) / 8.0
     output = torch.zeros(n, HIDDEN, dtype=torch.float32)
-    # Everything after topk_ids (activation, global_num_experts, expert_map,
-    # scales, workspaces, token meta) is unused by this experts class: apply()
-    # takes its settings from self.
+    # Everything after topk_ids (activation, expert_map, scales, workspaces,
+    # token meta) is unused by this experts class: apply() reads self.
     unused = [None] * (
         len(inspect.signature(FlashInferB12xExperts.apply).parameters) - 8
     )
@@ -115,9 +114,8 @@ def test_a_wide_forward_is_walked_in_wrapper_width_slices():
     run(narrow, 1)
     assert narrow._wrapper.widths == [1], narrow._wrapper.widths
 
-    # And the sliced answer is the one-shot answer over the whole batch,
-    # row for row. apply() always slices a wide forward, so the one-shot
-    # reference has to go through the wrapper directly.
+    # The sliced answer is the one-shot answer over the whole batch, row for
+    # row; the reference goes through the wrapper since apply() always slices.
     assert torch.equal(one_shot(make(), n), out)
 
 

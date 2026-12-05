@@ -6180,9 +6180,8 @@ def test_can_fit_full_sequence_fine_grained_swa_falls_through_to_chunk():
         hash_block_size=swa_block_size,
     )
 
-    # Full-attention demand (16) fits the pool, but the capped SWA demand
-    # (cdiv(min(7 + 16, 512) / 4) + 1 = 7) pushes the gate total (23) over
-    # the 17 usable blocks.
+    # Full-attention demand (16) fits the pool, but full + capped SWA
+    # (cdiv(min(7 + 16, 512) / 4) + 1 = 7) totals 23 > the 17 usable blocks.
     prompt_len = 16 * full_block_size
     req = make_request("fine-grained", list(range(prompt_len)), 4, sha256)
 
@@ -7134,14 +7133,12 @@ def test_swa_reachable_block_mask_with_dcp_scaling():
         )
         return None if m is None else {i for i, v in enumerate(m) if v}
 
-    # With dcp_world_size=1: effective block_size = 16
-    # per_segment = 64 // 16 = 4 blocks per segment
-    # need = 2, so 2 < 4 -> sparse retention with coarser granularity
+    # dcp_world_size=1: effective block_size 16, per_segment = 64 // 16 = 4;
+    # need = 2 < 4 -> sparse retention with coarser granularity.
     mask_no_dcp = get_mask(dcp_world_size=1)
 
-    # With dcp_world_size=2: effective block_size = 32
-    # per_segment = 64 // 32 = 2 blocks per segment
-    # need = 2, so 2 >= 2 -> different retention granularity
+    # dcp_world_size=2: effective block_size 32, per_segment = 64 // 32 = 2;
+    # need = 2 >= 2 -> different retention granularity.
     mask_with_dcp = get_mask(dcp_world_size=2)
 
     # DCP scaling changes block_size, altering segment granularity

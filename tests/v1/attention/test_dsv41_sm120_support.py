@@ -240,8 +240,7 @@ def test_dispatch_short_row_beyond_decode_list_pads_into_orchestrator(
     stub_decode_widths,
 ):
     # window 2048 exceeds every decode width (max 1024): no decode cover, so
-    # pad to 65 rows (crosses the 64-token threshold) and snap on the
-    # prefill list (2048 covers 2048).
+    # pad to 65 rows (crosses the 64-token threshold), prefill snaps at 2048.
     rows = 4
     q, idx, lens, out = _mk(rows, 1152)
     lens = torch.full((rows,), 2048, dtype=torch.int32)

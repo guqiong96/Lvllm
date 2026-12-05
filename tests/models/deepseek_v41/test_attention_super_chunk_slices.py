@@ -53,9 +53,8 @@ def call_super_chunk(widths, monkeypatch):
     class CtxWithSlices:
         attn_metadata = {FakeSelf.prefix: own}
 
-    # The context machinery itself belongs to test_super_chunk_plan.py; here the
-    # point is the walk, so record what the loop asks for instead of building a
-    # real ForwardContext.
+    # The context machinery itself belongs to test_super_chunk_plan.py; here
+    # the point is the walk, so record what the loop asks for.
     monkeypatch.setattr(
         attn_mod, "slice_forward_context", lambda ctx, index, prefixes: entered.append(
             (index, tuple(prefixes))
@@ -85,9 +84,8 @@ def test_slices_are_walked_in_order_with_their_own_widths(monkeypatch):
 
 
 def test_a_plain_step_is_not_a_super_chunk():
-    # Control for the test above: the same helper must report "no slices" for a
-    # plain step, otherwise "sliced" would just mean "always sliced" and the
-    # ordering assertion above would prove nothing.
+    # Control: the same helper must report "no slices" for a plain step, or
+    # the assertion above would just mean "always sliced".
     eng = FakeSelf([])
     plain = type("Ctx", (), {"attn_metadata": None})()
     assert DeepseekV4Attention._super_chunk_own(eng, plain) is None

@@ -176,9 +176,8 @@ def test_config_args(parser_with_config, cli_config_file):
 
 
 def test_config_false_bool_reaches_dash_no_flag(tmp_path):
-    # `some_flag: false` must set the option to False even when the key uses
-    # underscores while the option is registered as --no-some-flag; silently
-    # dropping it left the auto-derived default in place (async_scheduling bug).
+    # `some_flag: false` must set False despite the --no-some-flag spelling;
+    # a missed key silently keeps the auto-derived default.
     parser = FlexibleArgumentParser()
     parser.add_argument("serve")
     parser.add_argument("model_tag", nargs="?")

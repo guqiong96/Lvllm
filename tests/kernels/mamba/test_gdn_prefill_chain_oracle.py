@@ -154,9 +154,8 @@ def test_chained_prefill_is_bit_identical_to_one_wide_call():
                              beta[:, :half], g[:, :half])
     out_b, state_b = _kernel(q[:, half:], k[:, half:], v[:, half:],
                              beta[:, half:], g[:, half:], s0=state_a)
-    # Element-wise identity, counted rather than compared with torch.equal:
-    # the values are identical but the two tensors come from different (view)
-    # storages, and torch.equal answers on more than the numbers here.
+    # Counted rather than torch.equal: the values are identical but the two
+    # tensors come from different storages, which equal() can also weigh.
     for name, a, b in (
         ("first slice", out_a, out_wide[:half]),
         ("resumed slice", out_b, out_wide[half:]),

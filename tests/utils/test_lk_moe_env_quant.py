@@ -63,9 +63,8 @@ def test_auto_is_retired_and_the_default_is_the_safe_mode():
 def test_w4a4_needs_the_sm120_family():
     # Control for the case below: same request on SM120 resolves to w4a4.
     assert resolve("w4a4", "cutlass", "nvfp4", True, explicit=True) == "w4a4"
-    # Off SM120 the pair is not implemented.  This used to warn and run w4a16,
-    # which is how a recipe loses its precision knob and still looks healthy;
-    # the doctrine is now that an unsupported combination stops the boot.
+    # Off SM120 the pair is not implemented: it must stop the boot, not warn
+    # and run w4a16, which loses the precision knob while looking healthy.
     with pytest.raises(ValueError, match="not implemented"):
         resolve("w4a4", "cutlass", "nvfp4", False, explicit=True)
 

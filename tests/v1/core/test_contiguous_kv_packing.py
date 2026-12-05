@@ -31,11 +31,8 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
 )
 
-# `VLLM_DSV4_UNPACK_INDEXER` packed-block carving lived in kv_cache_utils.py and
-# was dropped when that file's content moved to kv_cache_planning.py during the
-# upstream 1da077fd14 merge. Import it conditionally so the rest of this file
-# still runs, and let the mark below report the feature as missing instead of
-# failing the whole module at collection.
+# The packed-block carving was dropped upstream; import it conditionally so
+# the rest of this file runs and the mark below reports it as missing.
 try:
     from vllm.v1.core.kv_cache_planning import _indexer_only_entry
 except ImportError:  # pragma: no cover - feature not present in this tree
@@ -64,9 +61,8 @@ from vllm.v1.worker.utils import allocate_kv_cache
 
 NUM_BLOCKS = 16
 
-# Device byte budget these packing tests reason in. The planner now takes a
-# block count instead of an available-memory budget, so each test converts this
-# byte budget into blocks the same way the planner used to internally.
+# Byte budget these packing tests reason in: the planner now takes a block
+# count, so each test converts this budget into blocks itself.
 MEMORY = 8 * 1024 * 1024
 
 

@@ -45,9 +45,8 @@ def _fake_tp2(monkeypatch):
 
 
 def build(**kwargs):
-    # Production builds the model inside a CUDA device context, which is what
-    # makes the host-table path's explicit device="cpu" matter; without it both
-    # cases would land on the CPU by default and the control would prove nothing.
+    # Production builds the model inside a CUDA device context; without it
+    # both cases default to CPU and the explicit device="cpu" proves nothing.
     with torch.device("cuda"):
         return nvidia.ParallelEngramEmbedding(
             NUM_EMBEDDINGS, DIM, HEAD_SIZES, block_size=32, **kwargs

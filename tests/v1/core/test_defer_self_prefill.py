@@ -75,8 +75,7 @@ def test_tight_pool_double_schedule_defers_instead_of_self_preempt(monkeypatch):
     assert req.num_in_flight_tokens > 0
 
     # Async pattern: second schedule() before update_from_output. Chunk 2's
-    # allocation fails against the still-held in-flight window and the only
-    # victim is the request itself => defer, state untouched.
+    # allocation fails against the in-flight window; only victim is itself.
     out2 = scheduler.schedule()
     assert req.request_id not in out2.num_scheduled_tokens
     assert len(out2.preempted_req_ids) == 0
@@ -84,9 +83,8 @@ def test_tight_pool_double_schedule_defers_instead_of_self_preempt(monkeypatch):
     assert req in scheduler.running
     computed_after_defer = req.num_computed_tokens
 
-    # Settle chunk 1; the freed window blocks let chunk 2 in on the next step.
-    # Intermediate prefill chunks sample nothing (the async placeholder
-    # bookkeeping asserts on a spurious token).
+    # Settle chunk 1; its freed window blocks let chunk 2 in next step.
+    # Intermediate chunks sample nothing; a spurious token trips the asserts.
     mid1 = req.num_computed_tokens < req.num_tokens
     scheduler.update_from_output(
         out1, _model_output(out1, req.request_id, [] if mid1 else [0])
