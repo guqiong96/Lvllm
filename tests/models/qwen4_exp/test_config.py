@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
@@ -10,12 +11,15 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ParallelConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.config.vllm import DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
+    MODELS_CONFIG_MAP,
     Qwen4ExpForConditionalGenerationConfig,
 )
 from vllm.models.qwen4_exp.common.qsa_indexer import QSARawKeyCache
@@ -398,6 +402,40 @@ def test_qsa_ring_alignment_is_the_smallest_power_of_two_that_fits(
     alignment = _ring_alignment(compress_ratio, num_spec)
     assert alignment & (alignment - 1) == 0
     assert alignment // 2 < span <= alignment
+
+
+def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
+    """A `qwen4_moe` config.json with nested text/vision configs loads through
+    ModelConfig and resolves to the Qwen4 MoE architecture and model
+    implementation."""
+    text_config = _text_config(ple_layer_ids=[]).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    model_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+    assert model_config.hf_config.model_type == "qwen4_exp"
+    assert model_config.hf_text_config.num_hidden_layers == 2
+    assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+
+
+def test_qwen4_moe_shares_the_qwen4_exp_hook_and_defaults() -> None:
+    """An architecture absent from these tables silently gets no config hook, or
+    a different CUDA graph default, than the implementation it shares."""
+    assert (
+        MODELS_CONFIG_MAP["Qwen4MoeForConditionalGeneration"]
+        is Qwen4ExpForConditionalGenerationConfig
+    )
+    assert "Qwen4MoeForConditionalGeneration" in DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 
 @pytest.mark.parametrize(
