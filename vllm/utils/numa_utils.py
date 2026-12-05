@@ -713,14 +713,8 @@ def _mp_set_executable(executable: str, debug_str: str):
 # ---------------------------------------------------------------------------
 # Memory policy for large host allocations
 # ---------------------------------------------------------------------------
-# lk_moe's worker threads bind themselves to a single node (MPOL_BIND) so their
-# expert reads stay local, and a new thread inherits its creator's policy. A
-# large host buffer allocated from such a thread therefore lands on that one
-# node: measured 2026-11-12, DeepSeek-V4.1's 189 GiB page-locked Engram table was
-# OOM-killed with "oom-kill: constraint=CONSTRAINT_MEMORY_POLICY, nodemask=2"
-# while the box still had 549 GB free. Spreading the pages over every node is
-# what the recipe already asks for (LK_NUMA_INTERLEAVE=1 -> numactl
-# --interleave=all); the thread-local binding just wins for these allocations.
+# Worker threads MPOL_BIND themselves and threads inherit that policy, so
+# large host buffers land on one node -- even under numactl --interleave=all.
 
 
 class _Bitmask(ctypes.Structure):

@@ -142,9 +142,8 @@ def _capability_floor_cached(
     count: int,
     current: DeviceCapability,
 ) -> DeviceCapability | None:
-    # ``current`` is part of the key so a probe that starts answering
-    # differently (device enumeration, a patched capability in tests) cannot be
-    # shadowed by a floor cached from the old answers.
+    # ``current`` is part of the key so a probe whose answers change (device
+    # enumeration, patched capability) cannot hit a stale cached floor.
     floor: DeviceCapability = current
     for device_id in range(count):
         cap = cls.get_device_capability(device_id)
@@ -595,10 +594,8 @@ class Platform:
         if count < 2 or current is None:
             return current
         if os.environ.get("VLLM_DSV41_FORCE_SM8X_FLOOR") == "1":
-            # DIAGNOSTIC ONLY (ab66): pretend the group floor is Ampere so the
-            # full sm8x Triton path (attention + indexer + o_proj + compressor)
-            # runs on Blackwell hardware, to isolate "packed sm8x page x sm120"
-            # from the mixed-TP4 confound. Never set in production.
+            # DIAGNOSTIC ONLY: pretend the group floor is Ampere so the whole
+            # sm8x Triton path runs on newer hardware. Never set for real use.
             return DeviceCapability(8, 6)
         return _capability_floor_cached(cls, count, current)
 

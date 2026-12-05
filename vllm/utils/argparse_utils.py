@@ -651,9 +651,8 @@ class FlexibleArgumentParser(ArgumentParser):
             raise ex
 
         def _option_registered(option: str) -> bool:
-            # `--config` expansion runs on the top-level parser, but the
-            # options usually live on a subparser (e.g. `vllm serve`), so
-            # also search every subparser's option table.
+            # `--config` expansion runs on the top-level parser, but options
+            # usually live on a subparser (e.g. `vllm serve`), so search those.
             if option in self._option_string_actions:
                 return True
             for action in self._actions:

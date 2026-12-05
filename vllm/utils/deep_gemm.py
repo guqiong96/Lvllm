@@ -236,10 +236,8 @@ def use_sm8x_mqa_fallback() -> bool:
     ``vllm.models.deepseek_v4.nvidia.ops.sm8x_mqa``.
     """
     if os.environ.get("VLLM_DSV41_FORCE_SM8X_FLOOR") == "1":
-        # DIAGNOSTIC ONLY (ab66): pair with the group_capability_floor override so
-        # the paged-MQA rowwise kernel also runs on Blackwell in a pure-sm120 TP2
-        # run (device 0 is sm120 there, so the capability test alone would pick
-        # DeepGEMM and never exercise the packed sm8x page reader).
+        # DIAGNOSTIC ONLY: pairs with the group_capability_floor override to
+        # run the sm8x page reader where the capability test picks DeepGEMM.
         return True
     return (
         current_platform.is_cuda()
@@ -454,8 +452,7 @@ def _lazy_init() -> None:
     ) or getattr(_dg, "fp8_m_grouped_gemm_nt_masked", None)
     _grouped_fp4_impl = getattr(_dg, "m_grouped_fp8_fp4_gemm_nt_contiguous", None)
     # DeepGEMM exposes fp8_fp4_*_mqa_logits as the canonical symbols that
-    # handle both the FP8 and FP4 Q/K paths via a tuple-typed `q`. Kernels
-    # installed before `logits_dtype` existed are adapted, see the helper.
+    # handle both the FP8 and FP4 Q/K paths via a tuple-typed `q`.
     _fp8_fp4_mqa_logits_impl = _adapt_logits_dtype_support(
         getattr(_dg, "fp8_fp4_mqa_logits", None)
     )
@@ -920,11 +917,8 @@ def get_paged_mqa_logits_metadata(
 
     """
     if use_triton_paged_mqa():
-        # The Triton fallback ignores scheduling; return an empty sentinel so
-        # callers' buffer slicing / copy stay well-defined. Must keep the real
-        # [slots + 1, 2] rank: callers copy it into a 2-D buffer view
-        # (buffer[: metadata.shape[0]]), and a 1-D [0] source cannot broadcast
-        # into a [0, 2] target.
+        # The Triton fallback ignores scheduling; the empty sentinel must keep
+        # the real [slots + 1, 2] rank: 1-D [0] cannot broadcast into [0, 2].
         return torch.empty((0, 2), dtype=torch.int32, device=context_lens.device)
     _lazy_init()
     if _get_paged_mqa_logits_metadata_impl is None:
@@ -981,9 +975,8 @@ def fp8_fp4_paged_mqa_logits(
 
     """
     if q[1] is None and use_triton_paged_mqa():
-        # sm8x Triton/torch path; scheduling metadata and the varlen
-        # request-index map are not needed (the rowwise kernel addresses
-        # block_tables/context_lens rows directly).
+        # sm8x rowwise kernel addresses block_tables/context_lens rows
+        # directly, so scheduling metadata and the varlen map are unused.
         return _sm8x_mqa_fallbacks().fp8_paged_mqa_logits_sm8x(
             q[0],
             kv_cache,
@@ -995,11 +988,8 @@ def fp8_fp4_paged_mqa_logits(
     _lazy_init()
     if _fp8_fp4_paged_mqa_logits_impl is None:
         return _missing()
-    # DeepGEMM asserts block_tables.stride(-1)==1. A trailing size-1 dim
-    # (e.g. block_table shape [B,1] for short seqs under a large block_size)
-    # can be a transposed view where .contiguous() is a no-op (torch treats the
-    # size-1 dim's stride as irrelevant) yet stride(-1)!=1, failing the kernel.
-    # clone to contiguous format to force stride(-1)==1.
+    # DeepGEMM asserts block_tables.stride(-1)==1, but on a trailing size-1
+    # dim .contiguous() is a no-op there; clone forces stride(-1)==1.
     if block_tables.dim() >= 2 and block_tables.stride(-1) != 1:
         block_tables = block_tables.clone(memory_format=torch.contiguous_format)
     kwargs = {} if indices is None else {"indices": indices}

@@ -316,10 +316,8 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
         ptr = getattr(tensor, "data_ptr", None)
         if callable(ptr):
             try:
-                # Only CUDA tensors may claim a name here.  The qwen3.8 PLE
-                # ngram table is a 23.84 GiB *pinned host* parameter
-                # (ngram_embedding.py logs weight_device=cpu, pinned=True);
-                # letting it register put that impossible number on a CUDA row.
+                # Only CUDA tensors may claim a name here: a pinned host
+                # parameter would put an impossible number on a CUDA row.
                 if getattr(tensor, "is_cuda", False):
                     held[ptr()] = name
             except Exception:
@@ -360,9 +358,7 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
             except Exception:
                 pass
         # lk_moe hangs its expert buffers off layer objects as plain
-        # attributes, so they are neither parameters nor buffers and stayed
-        # "unowned" -- which is exactly where a multi-GiB resident cache hides.
-        # Every tensor attribute of every module gets its module path instead.
+        # attributes, so a multi-GiB resident cache would hide as "unowned".
         try:
             for mod_name, module in model.named_modules():
                 for attr, value in list(getattr(module, "__dict__", {}).items()):
@@ -377,12 +373,8 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
             pass
 
     buckets: dict[tuple, list] = {}
-    # Keyed by STORAGE, not by tensor: numel() x element_size() is not a VRAM
-    # measurement.  Views would be counted once per view, and a quantized or
-    # lazily-sharded parameter can report a size larger than the card -- the
-    # qwen3.8 PLE ngram table says (160000768, 160) fp8 = 23.84 GiB while the
-    # whole card is 15.52 and torch's own live counter says 10.65.  The
-    # allocator's storage size is the number that can be summed.
+    # Keyed by STORAGE: numel x itemsize double-counts views and can exceed
+    # the card for quantized/lazily-sharded params; only storage size sums.
     seen: set[int] = set()
     virtual: dict[str, int] = {}
     for obj in gc.get_objects():
@@ -390,9 +382,7 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
             if not isinstance(obj, torch.Tensor) or obj.is_meta or not obj.is_cuda:
                 continue
             # Order matters: is_meta/is_cuda are safe on FakeTensor and
-            # FunctionalTensor (left behind by torch.compile tracing), data_ptr
-            # is not -- it raises RuntimeError on them.  Read everything inside
-            # the try, and never let one odd object abort the walk.
+            # FunctionalTensor; data_ptr is not -- read it inside the try.
             storage = obj.untyped_storage()
             skey = storage.data_ptr()
             size = storage.size()
@@ -439,8 +429,7 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
     )[:top]:
         if size > _device_total():
             # Cannot be resident: a host/pinned or lazily-materialised tensor
-            # that still reports a CUDA storage.  Naming it is useful; summing
-            # it is not.
+            # that still reports CUDA storage. Naming helps; summing does not.
             print(
                 f"[vram] owner {name}: {count} x {shape} {dtype} on {device} "
                 f"reports {_gib(size)} > the device -- host/pinned, NOT summed",

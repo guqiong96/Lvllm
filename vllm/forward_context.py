@@ -163,15 +163,12 @@ class ForwardContext:
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
 
-    # Super-chunk token plan for this forward: the scheduler admitted up to
-    # LK_GPU_PREFILL_SUB_M tokens, and every component except the lk_moe MoE
-    # walks the batch in `inner` (--max-num-batched-tokens) slices. None on
-    # decode steps and whenever the capability gate disables it.
+    # Super-chunk token plan: the lk_moe MoE is the only component that does
+    # not walk `inner` slices. None on decode or when the gate disables it.
     super_chunk_plan: Any | None = None
 
-    # Whole-batch metadata of a super-chunk step (layer -> metadata). Attention
-    # reads the per-slice lists in `attn_metadata`; model-side stages that must
-    # run once per forward (the QSA compressor and indexer) read this instead.
+    # Whole-batch metadata (layer -> metadata): stages that run once per
+    # forward (QSA compressor, indexer) read this, not the per-slice lists.
     super_chunk_parent: dict[str, Any] | None = None
 
     # For torch.compile cold start times, we need to avoid hard-coding

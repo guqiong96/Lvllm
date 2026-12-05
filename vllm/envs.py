@@ -190,11 +190,8 @@ if TYPE_CHECKING:
     # Route the SM120 sparse-MLA decode through the SM8x Triton path (reads the
     # 584B packed pool) for CUDA-vs-Triton cross-validation; default off.
     VLLM_DSV41_SM8X_CROSSCHECK: bool = False
-    # Guard the SM8x sparse-MLA path's block/candidate tables against stale /
-    # out-of-range physical slots (reads a freed page -> Xid31 FAULT_PDE). When
-    # on, the Python launchers raise a catchable error (pinpointing the
-    # offending slot) instead of letting the Triton kernels fault the GPU. Off
-    # by default; the per-launch host sync is debug-only.
+    # Guard the SM8x sparse-MLA tables against stale / out-of-range slots: a
+    # freed page reads as an Xid31 GPU fault. Off: per-launch host sync.
     VLLM_SM8X_GUARD: bool = False
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
@@ -691,12 +688,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TRITON_USE_TD": lambda: {"1": True, "0": False}.get(
         os.getenv("VLLM_TRITON_USE_TD", "").strip()
     ),
-    # If set, enable GPU<->CPU synchronization checking around the worker's
-    # `execute_model` and `sample_tokens` calls, via PyTorch's sync debug mode
-    # plus wrappers flagging `non_blocking` CPU<->CUDA copies that silently
-    # block the host (CPU tensors that are not pinned or not densely laid out).
-    # Valid values are "warn" (warn on each sync) or "error" (raise on sync).
-    # Unset disables the check. See `torch.cuda.set_sync_debug_mode`.
+    # Enable GPU<->CPU sync checking around the worker's `execute_model` and
+    # `sample_tokens`, flagging `non_blocking` copies that silently block.
     "VLLM_GPU_SYNC_CHECK": env_with_choices(
         "VLLM_GPU_SYNC_CHECK", None, ["warn", "error"]
     ),
@@ -1075,13 +1068,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MAX_AUDIO_DECODE_BYTES": lambda: int(
         os.getenv("VLLM_MAX_AUDIO_DECODE_BYTES", "268435456")
     ),
-    # Maximum bytes a client-supplied embedding payload (`prompt_embeds`,
-    # `image_embeds`, `audio_embeds`, `video_embeds`) may allocate once it is
-    # densified. A sparse tensor carries its own declared shape, so a payload
-    # of a few hundred bytes can expand into hundreds of GiB. The limit is
-    # checked before `to_dense()` so the memory is never allocated. Set to 0
-    # to disable. Default is 2 GiB, which covers a 128K-token float32
-    # embedding at hidden_size 4096.
+    # Max bytes a client-supplied embedding payload can allocate once
+    # densified (sparse bytes can expand to GiB). Checked before `to_dense()`.
     "VLLM_MAX_EMBED_DECODE_BYTES": lambda: int(
         os.getenv("VLLM_MAX_EMBED_DECODE_BYTES", "2147483648")
     ),
@@ -2161,8 +2149,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
     ),
     # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce.
-    # This backend has a strict single-stream contract and is opt-in while its
-    # integration is being qualified.
+    # Opt-in: this backend has a strict single-stream contract.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
     ),
@@ -2307,8 +2294,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Debug workspace allocations.
     # logging of workspace resize operations.
     "VLLM_DEBUG_WORKSPACE": lambda: bool(int(os.getenv("VLLM_DEBUG_WORKSPACE", "0"))),
-    # lk_moe knobs are declared in vllm/utils/lk_moe_env.py, which is also the
-    # only place the retired LVLLM_* names are handled.
+    # lk_moe knobs live in vllm/utils/lk_moe_env.py, their single home.
     # Disables parallel execution of shared_experts via separate cuda stream
     "VLLM_DISABLE_SHARED_EXPERTS_STREAM": lambda: bool(
         int(os.getenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0"))
@@ -2376,16 +2362,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_LOG_MODEL_INSPECTION": lambda: bool(
         int(os.getenv("VLLM_LOG_MODEL_INSPECTION", "0"))
     ),
-    # sglang-style: once per process, drop the checkpoint page cache with
-    # posix_fadvise(DONTNEED) before pre-faulting the pinned Engram host
-    # table and when the table fill starts, so huge-page/pinned allocation
-    # faults find free memory instead of thrashing a full page cache.
+    # Once per process, drop the checkpoint page cache with posix_fadvise so
+    # the pinned Engram host-table's huge-page faults find free memory.
     "VLLM_ENGRAM_DROP_PAGE_CACHE": lambda: bool(
         int(os.getenv("VLLM_ENGRAM_DROP_PAGE_CACHE", "1"))
     ),
-    # Skip Engram host-table fills during the checkpoint sweep and run them
-    # after all bulk loaders (including lk_moe experts) finished, right after
-    # one page-cache drop, so the pinned table faults into freed memory.
+    # Run Engram host-table fills after all bulk loaders (including lk_moe
+    # experts) finished, right after one page-cache drop.
     "VLLM_ENGRAM_DEFER_HOST_FILL": lambda: bool(
         int(os.getenv("VLLM_ENGRAM_DEFER_HOST_FILL", "1"))
     ),
@@ -2776,9 +2759,7 @@ def compile_factors() -> dict[str, object]:
     return factors
 
 # Every LK_* read below delegates to vllm.utils.lk_moe_env, the single registry
-# for the lk_moe surface (memory/shared/lk_env.md: one read site per stack).
-# Importing lazily keeps vllm.envs importable from anywhere -- the registry is
-# stdlib-only but lives under vllm.utils, which imports vllm.envs itself.
+# for the lk_moe surface. The import is lazy: vllm.utils imports vllm.envs.
 def _lk_registry() -> Any:
     from vllm.utils import lk_moe_env
 
@@ -2798,9 +2779,8 @@ def is_lk_moe_use_gpu_prefill() -> bool:
 
 
 def disable_lk_moe_gpu_prefill() -> int:
-    # One override store only: the registry owns the GPU-prefill batch gate, so
-    # a second lambda-level override here could be set while readers that go
-    # through the registry never saw it.
+    # One override store only: a second lambda-level override here could be
+    # set while readers that go through the registry never saw it.
     return _lk_registry().disable_lk_moe_gpu_prefill()
 
 
@@ -2869,12 +2849,8 @@ def is_lk_moe_cpu_layer(layer_name: str)-> bool:
     return is_lk_moe_feature_enabled() and not is_lk_moe_gpu_resident_layer(layer_name) and not is_lk_moe_gpu_prefill_layer(layer_name)
     
 def is_lk_moe_gpu_resident_layer(layer_name: str) -> bool:
-    # Delegates on purpose: this used to be a second copy of the rule, and the
-    # copy had `if is_lk_moe_mtp_layer(layer_name): return True` ahead of the
-    # env lookup, so it disagreed with vllm.utils.lk_moe_env (which resolves
-    # SPEC -> MTP/DSPARK -> LAYERS) and with the recipe. routed_experts.py
-    # already takes the name from lk_moe_env, so this copy was only ever
-    # reachable to a caller that asked vllm.envs directly.
+    # Deliberate delegation: a local copy of this rule could disagree with
+    # lk_moe_env's resolution order (SPEC -> MTP/DSPARK -> LAYERS).
     from vllm.utils.lk_moe_env import (
         is_lk_moe_gpu_resident_layer as _is_resident,
     )
