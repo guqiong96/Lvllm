@@ -113,8 +113,13 @@ def test_slices_are_self_contained_batches():
     assert [hi - lo for lo, hi in plan] == [1024, 1024, 1024, 448]
     # cu_seqlens carries only this slice's own tokens...
     assert [int(m.prefill_query_start_loc[-1]) for m in metas] == [1024, 1024, 1024, 448]
-    # ... while the FLA chunk grid is per slice's own tokens as well.
-    assert [m.chunk_indices.shape[0] for m in metas] == [16, 16, 16, 7]
+    # ... the FLA chunk grid is that same slice's own grid, never the step's.
+    # A backend whose chunk kernel reads cu_seqlens directly builds no grid, so
+    # there is nothing slice-wide left to inherit either.
+    if builder.gdn_prefill_backend == "flashinfer":
+        assert [m.chunk_indices for m in metas] == [None] * len(metas)
+    else:
+        assert [m.chunk_indices.shape[0] for m in metas] == [16, 16, 16, 7]
     # The context is what makes slice c+1 resume slice c.
     assert [bool(m.prefill_has_initial_state[0]) for m in metas] == [
         False, True, True, True,
@@ -138,7 +143,7 @@ def test_one_step_must_share_one_state_block():
         # What a narrowed slice derives on its own.
         _, _, drifted = _service_chain(builder, SERVICE_TOTAL, device)
         builder.mamba_aligned_state_indices = torch.zeros(
-            1, 1, 1 + builder.kv_cache_spec.num_speculative_blocks,
+            1, 1, 1 + builder.num_speculative_blocks,
             dtype=torch.int32, device=device,
         )
         _, _, shared = _service_chain(builder, SERVICE_TOTAL, device)

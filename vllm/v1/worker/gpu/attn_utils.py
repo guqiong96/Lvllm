@@ -512,8 +512,9 @@ def build_attn_metadata(
     parent_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and builder differ only in their state
-    # indices, so later groups re-gather those from the first group's metadata.
-    # Also at capture, so FULL graphs share the batch-level buffers.
+    # indices (when no detached prefill checkpoints are attached), so later
+    # groups re-gather those from the first group's metadata. Also at capture,
+    # so FULL graphs share the batch-level buffers.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
@@ -575,6 +576,7 @@ def build_attn_metadata(
                 # The reuse path patches one metadata object in place; a super-
                 # chunk step needs one per slice, from the narrowed metadata.
                 and not (plan is not None and plan.active)
+                and common_attn_metadata.mamba_prefill_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
             if reuse_key in cached_metadata:

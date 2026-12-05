@@ -15,7 +15,7 @@ PyNvVideoCodec>=2.2.4
 # flashinfer#5075 (the sm120 sparse-MLA NaN-safe gathers), and it superseded the
 # lvllm-v2.5.x custom-wheel asset (flashinfer main @ 24c30bdd) pinned here before.
 --extra-index-url https://flashinfer.ai/whl/
-flashinfer-python==0.7.6
+flashinfer-python==0.7.6.post1
 # flashinfer-cubin deliberately NOT required: sparse MLA JIT-compiles from
 # source on first serve (nvcc required); the cubin package must stay out, and
 # setup.py keeps it out of install_requires so a published wheel cannot carry an
