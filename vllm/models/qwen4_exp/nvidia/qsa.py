@@ -70,6 +70,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from ..common.qsa import Qwen4ExpQSAMetadata
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_flashinfer import (
@@ -1041,12 +1042,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise RuntimeError("QSA main K/V cache is not bound")
         slot_mapping = main_metadata.slot_mapping
         main_kv_cache = self.kv_cache
-        block_indices = torch.empty(
-            num_tokens,
-            self.block_topk,
-            dtype=torch.int32,
-            device=projected_qk.device,
-        )
         if self.index_group is not None:
             self.index_group.prepare_for_batch(0, main_metadata)
             resident, slot_mapping, _ = self.index_group.cache(0).write_target(
@@ -1061,20 +1056,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv=qkv,
             slot_mapping=slot_mapping,
             main_kv_cache=main_kv_cache,
-            block_indices=block_indices,
         )
-        if selected.shape != (num_tokens, self.indexer.packed_output_width):
+        if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
+        # A reused selection belongs to the positions it was taken at, so the
+        # slices and the whole step read the rows out of the same buffer.
+        if self.topk_positions_buffer is not None and not self.indexer.skip_topk:
+            indexer_metadata = metadata[self.indexer.raw_key_cache.prefix]
+            self.topk_positions_buffer[:num_tokens].copy_(
+                indexer_metadata.logical_positions[:num_tokens]
+            )
         if self.index_group is not None:
             self.index_group.set_logical_topk_ready(0)
         if main_outputs is not None:
-            return *main_outputs, block_indices
+            return *main_outputs, selected
         assert query is not None and key is not None and value is not None
         self.impl.do_kv_cache_update(
             self, key, value, main_kv_cache, slot_mapping
         )
         assert gate is not None
-        return query, gate, block_indices
+        return query, gate, selected
 
     def _qsa_attn(
         self,
@@ -1109,7 +1110,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             ),
             output_gate=output_gate,
             block_indices=block_indices,
-            positions=indexer_metadata.logical_positions,
+            positions=(
+                indexer_metadata.logical_positions
+                if self.topk_positions_buffer is None
+                else self.topk_positions_buffer[
+                    token_offset : token_offset + main_metadata.num_actual_tokens
+                ]
+            ),
         )
 
     @eager_break_during_capture
