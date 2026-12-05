@@ -1,35 +1,18 @@
 #!/usr/bin/env bash
 # dsv41_tp2_5060ti — lvllm mirror of launch/sglang_serve_dsv41_tp2_5060ti.sh (lsglang 1.7.5).
 #
-# LK_* and the serve budgets are copied verbatim from the sglang
-# script; the flags below are vLLM spellings of the same knobs
-# (memory/shared/launch.md §2):
-#   --max-num-seqs            <- --max-running-requests
-#   --max-num-batched-tokens  <- --chunked-prefill-size
-#   --gpu-memory-utilization  <- --mem-fraction-static
-#   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-#   --swa-bounded-replay      <- --enable-decoder-swa-bounded-replay
+# Flags are the vLLM spellings of the sglang reference knobs; budgets are
+# copied verbatim.
 #
-# --max-model-len mirrors the reference's --max-total-tokens (262144): the
-# context a request may occupy. The reference reaches it with a host KV tier,
-# not with device memory (hicache-ratio 4 keeps host pages = 4 x device pages;
-# the qwen3.8 scripts instead offload QSA KV with --qsa-kv-offload-host-size 8),
+# --max-model-len mirrors the reference's 262144 context, reached with a
+# host KV tier, not device memory.
 #
-# VRAM accounting on this pair (16 GB/rank; numbers quoted from the sglang
-# script, measured there on 1.7.3): weights + fixed leave ~2.07 GB free after
-# the lk_moe arena; device KV is 1630 B/token so 65536 tokens cost ~0.32 GB
-# incl. the fixed SWA ring. Pool arena row = 8.96 MiB, cache rows = 40 layers x
-# LK_POOL_SLOTS: slots 12 -> 4.20 GiB, 14 -> 4.90 GiB, 16 -> 5.60 GiB (only
-# 0.35 GB left; that is the config that failed at 0.95). The arena is
-# max(cache, prefill), so SUB_M does not add rows on top of the cache; chosen
-# here is slots=12 + SUB_M=8192, the same pair the sglang script ships.
-# Never add PYTORCH_CUDA_ALLOC_CONF=expandable_segments: its VMM handles cannot
-# be exported for the custom all-reduce graph buffers.
+# Never add PYTORCH_CUDA_ALLOC_CONF=expandable_segments: its VMM handles
+# cannot be exported for the custom all-reduce graph buffers.
 
 #
-# PORT defaults to the reference port; override it only when another
-# instance holds that port, and record the deviation (the script itself stays
-# byte-identical to launch/sglang_serve_dsv41_5060ti.sh otherwise).
+# PORT defaults to the reference port; override only when another instance
+# holds it, and record the deviation.
 
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"

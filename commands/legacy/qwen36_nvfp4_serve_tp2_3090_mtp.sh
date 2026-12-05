@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 # Qwen3.6-35B-A3B (NVFP4) · 2× RTX 3090 (SM86), TP2, MTP — launch only.
 #
-# Envelope reference (lsglang 1.7.3, same cards):
-#   launch/sglang_serve_qwen36_mtp_tp2_3090.sh
-#   mem_fraction_static 0.95, max-total-tokens 262144, chunked-prefill 8192,
-#   SUB_M 32768, D_SLOTS 16384, resident MoE layers 0-1,33-34, POOL_SLOTS 128,
-#   NEXTN 3/1/4.
 #
-# lvllm mapping (memory/shared/launch.md §2). Launch-only.
 KV_MODE=${KV_MODE:-measure}
 PROFILER_DIR=${PROFILER_DIR:-}
 KV_BYTES=${KV_BYTES:-}

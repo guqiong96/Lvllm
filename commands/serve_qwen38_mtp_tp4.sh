@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
 # qwen38_mtp_tp4 — lvllm mirror of launch/sglang_serve_qwen38_mtp_tp4.sh (lsglang 1.7.3).
 #
-# LK_* and the serve budgets are copied verbatim from the sglang
-# script; the flags below are vLLM spellings of the same knobs
-# (memory/shared/launch.md §2):
-#   --max-num-seqs            <- --max-running-requests
-#   --max-num-batched-tokens  <- --chunked-prefill-size
-#   --gpu-memory-utilization  <- --mem-fraction-static
-#   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-# --max-model-len -1 asks vLLM to fit the context to the KV cache it can
-# allocate (the same limit SGLang's pool capacity imposes); SGLang has no
-# flag for it because it never declares a context longer than the pool.
+# Flags are the vLLM spellings of the sglang reference knobs; budgets are
+# copied verbatim. --max-model-len -1 auto-fits context to allocatable KV.
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_mtp_tp4.log

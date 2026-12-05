@@ -107,9 +107,8 @@ def main() -> int:
             post("/reset_prefix_cache")
         except Exception:
             pass
-        # Bounded session: max_iterations lets the profiler stop itself even
-        # if /stop_profile is lost (an unbounded session wedges the EngineCore
-        # in a multi-minute trace dump -> shm_broadcast timeouts).
+        # Bounded session: max_iterations stops the profiler itself if
+        # /stop_profile is lost; an unbounded one wedges the EngineCore.
         post("/start_profile", {"max_iterations": 3, "profile_prefix": f"p32k_{i}"})
         t0 = time.time()
         d = completion(prompt, 1)

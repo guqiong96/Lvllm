@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
 # DeepSeek-V4-Flash (0731) · 2× RTX 3090 (SM86), TP2, plain (no spec).
 #
-# Envelope reference (lsglang 1.7.3, same cards):
-#   launch/sglang_serve_0731_tp2_3090.sh
-#   mem_fraction_static 0.90, max-total-tokens 262144, chunked-prefill 1024,
-#   SUB_M 16384, D_SLOTS 16384, WAVE_EXPERTS 128, POOL_SLOTS 32,
-#   prefill CUDA graph disabled.
-#
-# lvllm mapping (memory/shared/launch.md §2): max-num-seqs <- max-running-requests,
-# max-num-batched-tokens <- chunked-prefill (inner), LK_GPU_PREFILL_SUB_M <- CAP,
-# gpu-memory-utilization <- mem-fraction-static.
 #
 # Launch-only. Tests live in benchmarks/; the operator owns setsid + PID/PORT/LOG.
 KV_MODE=${KV_MODE:-measure}

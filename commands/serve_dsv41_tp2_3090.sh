@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
 # dsv41_tp2_3090 — lvllm mirror of launch/sglang_serve_dsv41_tp2_3090.sh (lsglang 1.7.3).
 #
-# LK_* and the serve budgets are copied verbatim from the sglang
-# script; the flags below are vLLM spellings of the same knobs
-# (memory/shared/launch.md §2):
-#   --max-num-seqs            <- --max-running-requests
-#   --max-num-batched-tokens  <- --chunked-prefill-size
-#   --gpu-memory-utilization  <- --mem-fraction-static
-#   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
-# --max-model-len is the reference's --max-total-tokens: vLLM's auto-fit (-1)
-# asks for the model's native max, which does not fit at this mem fraction
-# (2026-11-12: DeepSeek-V4-Flash 0731 and DeepSeek-V4.1 both refused to start).
+# Flags are the vLLM spellings of the sglang reference knobs; budgets are
+# copied verbatim. Pin --max-model-len: auto-fit (-1) will not fit here.
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_dsv41_tp2_3090.log

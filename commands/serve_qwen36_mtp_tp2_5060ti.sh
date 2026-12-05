@@ -1,25 +1,15 @@
 #!/usr/bin/env bash
 # qwen36_mtp_tp2_5060ti — lvllm mirror of launch/sglang_serve_qwen36_mtp_tp2_5060ti.sh (lsglang 1.7.5).
 #
-# LK_* and the serve budgets are copied verbatim from the sglang
-# script; the flags below are vLLM spellings of the same knobs
-# (memory/shared/launch.md §2):
-#   --max-num-seqs            <- --max-running-requests
-#   --max-num-batched-tokens  <- --chunked-prefill-size
-#   --gpu-memory-utilization  <- --mem-fraction-static
-#   LK_GPU_PREFILL_SUB_M      <- super-chunk (sglang SUB_M)
+# Flags are the vLLM spellings of the sglang reference knobs; budgets are
+# copied verbatim.
 #
-# --max-model-len mirrors the reference's --max-total-tokens (262144): the
-# context a request may occupy. The reference reaches it with a host KV tier,
-# not with device memory (hicache-ratio 4 keeps host pages = 4 x device pages;
-# the qwen3.8 scripts instead offload QSA KV with --qsa-kv-offload-host-size 8),
-# LK_GPU_PREFILL_QUANT is the one precision knob (lsglang 1.7.5); it replaces
-# the retired LK_GPU_PREFILL_SM120_W4A4, which now aborts the boot.
+# --max-model-len mirrors the reference's 262144 context via a host
+# KV tier; LK_GPU_PREFILL_QUANT is the one precision knob.
 
 #
-# PORT defaults to the reference port; override it only when another
-# instance holds that port, and record the deviation (the script itself stays
-# byte-identical to launch/sglang_serve_qwen36_mtp_5060ti.sh otherwise).
+# PORT defaults to the reference port; override only when another instance
+# holds it, and record the deviation.
 
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"

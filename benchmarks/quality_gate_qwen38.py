@@ -114,9 +114,7 @@ def warmup() -> None:
     """
     try:
         # Cover both prefill-length variants of the mamba checkpoint kernel:
-        # the first measured slice is short (N=40 repeats), the doc PPL slices
-        # are long. A single long warmup leaves the short variant to compile
-        # inside the first measured check.
+        # a long-only warmup leaves the short variant compiling mid-measure.
         score_prompt("The quick brown fox jumps over the lazy dog. " * NLL_REPEATS[0])
         score_prompt("The quick brown fox jumps over the lazy dog. " * 120)
         post("/v1/chat/completions", {
@@ -141,13 +139,8 @@ def sanity() -> str:
                 }
             ],
             "temperature": 0.0,
-            # The chat template spends the first tokens on formatting/newlines
-            # ("\n\nParis" is 3 tokens after that); 16 truncated to empty with
-            # finish_reason=length, which is a budget bug in the check, not an
-            # answer. Thinking models spend the budget on reasoning first:
-            # measured on Qwen3.6-35B-A3B 2026-11-11, 64 tokens produced
-            # finish_reason=length with content=None and 91 reasoning tokens
-            # before "Paris", so the budget has to hold the reasoning too.
+            # The budget must hold the template's formatting tokens and any
+            # reasoning tokens; a length-truncated reply is a check bug.
             "max_tokens": 256,
         },
     )

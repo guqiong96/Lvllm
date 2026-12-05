@@ -1,31 +1,11 @@
 #!/usr/bin/env bash
 # Qwen3.8-Flash-Next (NVFP4) · 2× RTX 5060 Ti (SM120), TP2 — launch only.
 #
-# Launch script for official tests (memory/coord/templates/test-request.md):
-# this file STARTS the service and nothing else. The operator stays
-# responsible for setsid + reporting PID/PORT/LOG; tests live in
-# benchmarks/ and never call this script.
+# This file STARTS the service and nothing else; the operator owns setsid
+# and PID/PORT/LOG reporting; tests live in benchmarks/.
 #
-# Envelope reference (lsglang, same cards, 2026-11-02 log):
-#   KV 168064 tokens (262144 requested, profiler-clamped), 1.92 GB/card bf16,
-#   chunked_prefill_size 1024, max_prefill_tokens 16384, SUB_M 32768,
-#   max_running_requests 2, mem_fraction_static 0.80.
-#
-# lvllm mapping (memory/shared/launch.md §2/§3):
-#   --max-num-seqs 2                  <- --max-running-requests 2
-#   --max-num-batched-tokens 1024     <- --chunked-prefill-size 1024 (inner)
-#   LK_GPU_PREFILL_SUB_M 32768        <- super-chunk CAP (two-layer budget)
-#   --max-model-len / KV budget       <- see KV_MODE below
-#
-# KV_MODE:
-#   measure (default) -> no --kv-cache-memory-bytes; vLLM sizes KV from
-#                        --gpu-memory-utilization. Use once to record the real
-#                        free-VRAM / KV-token envelope on this card pair.
-#   pin               -> lock KV_BYTES and a MAX_MODEL_LEN that fits it.
-# Measured (2026-11-06 11:35 boot, TP2, per GPU): 2.32 GiB for 168064 tokens
-# => 14823 B/token. lsglang on the same cards: 12267 B/token (1.92 GB).
-# vLLM refuses max_model_len > KV token capacity (lsglang allows context_len
-# 262144 with KV 168064), so pin mode records that deviation explicitly.
+# KV_MODE=measure lets vLLM size KV from --gpu-memory-utilization; pin locks
+# KV_BYTES. vLLM refuses max_model_len beyond KV capacity: pin must fit it.
 KV_MODE=${KV_MODE:-measure}
 # Set PROFILER_DIR to expose /start_profile (torch profiler) for speed gates.
 PROFILER_DIR=${PROFILER_DIR:-}

@@ -1,17 +1,7 @@
 #!/usr/bin/env bash
 # Qwen3.8-Flash-Next (NVFP4) · 2× RTX 3090 (SM86), TP2 — launch only.
 #
-# Envelope reference (lsglang 1.7.3, same cards):
-#   launch/sglang_serve_qwen38_tp2_3090.sh
-#   mem_fraction_static 0.95, max-total-tokens 262144, chunked-prefill 1024,
-#   SUB_M 65536, D_SLOTS 16384, POOL_SLOTS 69, PLE offload (pinned),
-#   prefill CUDA graph disabled.
 #
-# lvllm mapping (memory/shared/launch.md §2):
-#   --max-num-seqs 2                <- --max-running-requests 2
-#   --max-num-batched-tokens 1024   <- --chunked-prefill-size 1024 (inner)
-#   LK_GPU_PREFILL_SUB_M 65536      <- super-chunk CAP
-#   --gpu-memory-utilization 0.95   <- mem-fraction-static 0.95
 #
 # KV_MODE: measure (default) lets vLLM size KV; pin locks KV_BYTES.
 # Launch-only; the operator owns setsid + PID/PORT/LOG.

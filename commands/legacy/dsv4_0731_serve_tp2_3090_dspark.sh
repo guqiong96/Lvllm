@@ -1,20 +1,8 @@
 #!/usr/bin/env bash
 # DeepSeek-V4-Flash (0731) · 2× RTX 3090 (SM86), TP2, DSPARK — launch only.
 #
-# Envelope reference (lsglang 1.7.3, same cards):
-#   launch/sglang_serve_0731_dspark_tp2_3090.sh
-#   mem_fraction_static 0.90, max-total-tokens 262144, chunked-prefill 1024,
-#   SUB_M 16384, D_SLOTS 16384, WAVE_EXPERTS 128, POOL_SLOTS 24, DSPARK 5,
-#   speculative-attention-mode decode, prefill CUDA graph disabled.
-#
-# lvllm mapping (memory/shared/launch.md §2):
-#   --max-num-seqs 2                 <- --max-running-requests 2
-#   --max-num-batched-tokens 1024    <- --chunked-prefill-size 1024 (inner)
-#   LK_GPU_PREFILL_SUB_M 16384       <- super-chunk CAP (two-layer budget)
-#   --gpu-memory-utilization 0.90    <- mem-fraction-static 0.90
-#   --max-model-len / KV budget      <- vLLM refuses max_model_len > KV tokens,
-#                                       so the context follows the measured KV
-#                                       capacity instead of sglang's 262144 cap.
+# vLLM refuses max_model_len beyond KV tokens, so the context follows the
+# measured KV capacity, not sglang's 262144 cap.
 #
 # Launch-only. Tests live in benchmarks/; the operator owns setsid + PID/PORT/LOG.
 KV_MODE=${KV_MODE:-measure}

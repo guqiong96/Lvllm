@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
 # Qwen3.8-Flash-Next (NVFP4) · 2× RTX 3090 (SM86), TP2, MTP — launch only.
 #
-# Envelope reference (lsglang 1.7.3, same cards):
-#   launch/sglang_serve_qwen38_mtp_tp2_3090.sh
-#   mem_fraction_static 0.95, max-total-tokens 262144, chunked-prefill 1024,
-#   SUB_M 32768, D_SLOTS 16384, POOL_SLOTS 69, NEXTN 3/1/4.
 #
-# lvllm mapping (memory/shared/launch.md §2):
-#   --max-num-seqs 2 / --max-num-batched-tokens 1024 / LK_GPU_PREFILL_SUB_M 32768
-#   --speculative-config {"method":"mtp","num_speculative_tokens":3}
 #
 # Launch-only; the operator owns setsid + PID/PORT/LOG.
 KV_MODE=${KV_MODE:-measure}
