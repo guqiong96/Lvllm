@@ -307,17 +307,29 @@ def _phase(ledger, monkeypatch, capsys, before, after):
 
 def test_a_phase_that_only_grew_torch_reports_nothing_extra(ledger_on, monkeypatch, capsys):
     # allocated, reserved, peak, free
-    out = _phase(ledger_on, monkeypatch, capsys, (1.0, 1.0, 1.0, 9.0), (3.0, 4.0, 3.0, 7.0))
+    out = _phase(ledger_on, monkeypatch, capsys, (1.0, 1.0, 1.0, 9.0), (3.0, 3.0, 3.0, 7.0))
     assert "torch=2.00" in out
     assert "card=2.00" in out, out
-    assert "untracked=0.00" in out
+    assert "outside_torch=0.00" in out
 
 
 def test_a_phase_losing_card_memory_torch_never_held_is_named(ledger_on, monkeypatch, capsys):
     out = _phase(ledger_on, monkeypatch, capsys, (1.0, 1.0, 1.0, 9.0), (2.0, 2.0, 2.0, 6.0))
     assert "torch=1.00" in out
     assert "card=3.00" in out
-    assert "untracked=2.00" in out
+    assert "outside_torch=2.00" in out
+
+
+def test_torchs_reserved_growth_is_not_a_step_peak(ledger_on, monkeypatch, capsys):
+    """Segment cache that empty_cache reclaims is torch's, not the KV account's."""
+    monkeypatch.setattr(
+        vram_ledger,
+        "_live",
+        iter([(1.0, 1.0, 1.0, 9.0), (1.0, 3.5, 2.5, 6.5)]).__next__,
+    )
+    ledger_on.phase_begin("profile:forward")
+    ledger_on.phase_end("profile:forward")
+    assert vram_ledger.step_peak_bytes() == 0
 
 
 def _measure(**kw):
@@ -334,14 +346,12 @@ def _measure(**kw):
     return measure_kv_cache_bytes(**base)
 
 
-def test_the_margin_guards_growth_outside_torch_not_the_torch_peak():
-    """One peak must be charged once; the margin guards the non-torch side."""
-    still = _measure(transient_peak_bytes=GIB, non_torch_growth_bytes=GIB)
-    grown = _measure(transient_peak_bytes=GIB, non_torch_growth_bytes=3 * GIB)
-    assert still == int(5 * GIB), "min(14-8, 8-max(1,0.75)) - 1"
-    assert grown == int(4.75 * GIB), "min(6, 8-0.75*3) - 1"
-    # the withheld side flips from the budget's 2 GiB to the larger margin
-    assert still - grown == int(0.25 * GIB), "the margin tracks the non-torch side"
+def test_the_margin_is_a_floor_because_the_step_is_measured():
+    """A repeating outside-torch step lives in headroom, not in the margin."""
+    still = _measure(transient_peak_bytes=2 * GIB)
+    assert still == int(4 * GIB), "min(14-8, 8-1) - 2"
+    grown = _measure(transient_peak_bytes=2 * GIB, non_torch_growth_bytes=5 * GIB)
+    assert grown == still, "one-time pool mapping must not cost KV twice"
 
 
 def test_the_measured_boot_accounts_reproduce_under_the_margin():
@@ -355,7 +365,7 @@ def test_the_measured_boot_accounts_reproduce_under_the_margin():
         requested_memory=round(13.96 * GIB),
         transient_peak_bytes=round(1.30 * GIB),
         torch_reserve_growth_bytes=round(0.52 * GIB),
-        non_torch_growth_bytes=round(0.60 * GIB),
+        non_torch_growth_bytes=round(5.61 * GIB),
     )
     assert gemma == pytest.approx(round(1.99 * GIB), abs=2 * MIB)
     # 0731: the budget tail cannot pay its 16384-row peak; the margin is not
@@ -365,9 +375,9 @@ def test_the_measured_boot_accounts_reproduce_under_the_margin():
         free_memory=round(3.50 * GIB),
         committed_bytes=round(0.01 * GIB),
         requested_memory=round(14.74 * GIB),
-        transient_peak_bytes=round(3.38 * GIB),
+        transient_peak_bytes=round(4.64 * GIB),
         torch_reserve_growth_bytes=0,
-        non_torch_growth_bytes=round(0.90 * GIB),
+        non_torch_growth_bytes=round(3.43 * GIB),
     )
     assert dsv == 0
 
@@ -387,7 +397,7 @@ def test_only_windowed_phases_record_the_card_peak(ledger_on, monkeypatch):
         ledger_on.phase_end(label)
 
     #            alloc resv peak free                    alloc resv peak free
-    run("profile:forward", (1.0, 1.0, 1.0, 9.0), (1.5, 1.5, 1.5, 7.0))
+    run("profile:forward", (1.0, 1.0, 1.0, 9.0), (1.5, 1.0, 1.5, 7.0))
     assert vram_ledger.step_peak_bytes() == 2 * GIB
     run("process", (1.0, 1.0, 1.0, 9.0), (1.0, 1.0, 1.0, 0.0))
     assert vram_ledger.step_peak_bytes() == 2 * GIB, "init mappings are not steps"

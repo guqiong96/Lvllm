@@ -358,13 +358,18 @@ def phase_end(label: str, every: int = 1) -> None:
         live, reserved, peak, free = _live()
         torch_delta = live - start[0]
         card_delta = start[3] - free
+        reserved_delta = reserved - start[1]
+        # torch's own segment growth reclaims at the window's empty_cache, so
+        # only what survives the reservation is outside-torch.
+        outside = card_delta - reserved_delta
         global _CARD_PEAK_BYTES
         if label.startswith("profile:"):
-            _CARD_PEAK_BYTES = max(_CARD_PEAK_BYTES, int(card_delta * _GiB))
+            _CARD_PEAK_BYTES = max(_CARD_PEAK_BYTES, int(outside * _GiB))
         print(
             f"[vram] phase {label} {_PHASE_STEPS[label]:3d}: torch={torch_delta:.2f} "
-            f"card={card_delta:.2f} untracked={card_delta - torch_delta:.2f} "
-            f"live={live:.2f} peak={peak:.2f} free={free:.2f}",
+            f"card={card_delta:.2f} reserved={reserved_delta:+.2f} "
+            f"outside_torch={outside:.2f} live={live:.2f} peak={peak:.2f} "
+            f"free={free:.2f}",
             flush=True,
         )
     except Exception as e:  # a debug site must never cost the boot it is measuring

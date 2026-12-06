@@ -294,10 +294,7 @@ class ExtensibleKVCache:
             self.reserved_headroom_bytes,
             int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
         )
-        margin = max(
-            KV_CACHE_MARGIN_FLOOR_BYTES,
-            int(self.non_torch_growth_bytes * KV_CACHE_MARGIN_FRACTION),
-        )
+        margin = KV_CACHE_MARGIN_FLOOR_BYTES
         budget = headroom - margin - reserve
         return max(self.blocks_within(budget), self.num_committed_blocks)
 
@@ -615,17 +612,14 @@ def measure_kv_cache_bytes(
 
     Everything resident except the committed KV prefix is needed by the engine;
     the cache gets the rest of the budget, capped by the device headroom (free
-    memory plus the committed prefix) less a margin of
-    `max(margin_floor_bytes, margin_fraction * non_torch_growth_bytes)`.  The
-    margin guards growth outside torch, so it follows the measured non-torch
-    growth; scaling it by torch's peak charges one peak twice and zeroes the
-    KV of any model whose peak is large while its non-torch side is static
-    (host MoE).  The larger of transient_peak_bytes and
-    torch_reserve_growth_bytes is still kept free in full.
+    memory plus the committed prefix) less a margin floor held against growth
+    no measurement covers.  A step's repeating outside-torch allocation is not
+    in that margin: the worker measures it as the card's own step peak and has
+    already charged it to headroom.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
-    margin = max(margin_floor_bytes, int(non_torch_growth_bytes * margin_fraction))
+    margin = margin_floor_bytes
     available = min(requested_memory - non_kv_used, headroom - margin)
     available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
     logger.info(
