@@ -90,12 +90,26 @@ def conv_layout(request, monkeypatch):
     get_conv_state_layout.cache_clear()
 
 
+def _conv_inputs(layer, hidden):
+    """The tensor the conv consumes, which is also what the exporter copies."""
+    BCx, _ = layer.in_proj(hidden)
+    B, _, x = BCx.chunk(3, dim=-1)
+    return B * x
+
+
+def _window(inputs, end):
+    # run() reports every layout as (slots, DIM, L-1), so the window rows are
+    # transposed here whichever way the cache stores them.
+    return inputs[end - (L_CACHE - 1) : end].transpose(0, 1)
+
+
 @pytest.mark.usefixtures("conv_layout")
 def test_prefill_exports_conv_window_at_checkpoint():
-    """A checkpoint holds the conv state of the prefill stopped at its offset.
+    """The checkpoint is the checkpointed forward's own conv inputs, bit for bit.
 
     A decode leads the batch, so the prefills' inputs start after its token.
-    Nothing else in the cache changes.
+    Comparing against a second forward cannot be exact: in_proj picks its GEMM
+    by row count, so only the same forward's inputs are a bit-exact reference.
     """
     device = torch.device(current_platform.device_type)
     vllm_config = VllmConfig(compilation_config=CompilationConfig())
@@ -127,10 +141,59 @@ def test_prefill_exports_conv_window_at_checkpoint():
     )
     without_checkpoint = run(hidden, 1, prefill_lens, [1, 2, 3])
     with_checkpoint = run(hidden, 1, prefill_lens, [1, 2, 3], ckpt)
+    inputs = _conv_inputs(layer, hidden)
+
+    starts = [1, 1 + prefill_lens[0]]
+    for start, offset, slot in zip(starts, offsets, ckpt_slots):
+        assert torch.equal(with_checkpoint[slot], _window(inputs, start + offset))
+        shifted = _window(inputs, start + offset - 1)
+        assert not torch.equal(with_checkpoint[slot], shifted)
+        with_checkpoint[slot] = without_checkpoint[slot]
+    torch.testing.assert_close(with_checkpoint, without_checkpoint, rtol=0, atol=0)
+
+
+@pytest.mark.usefixtures("conv_layout")
+def test_exported_window_differs_from_a_stopped_prefill_only_by_inputs():
+    """Prefill stopped at a offset reaches the same window, up to in_proj noise.
+
+    The bound is the difference of the two forwards' own conv inputs, so the
+    statement stays strict: the export may not add error of its own.
+    """
+    device = torch.device(current_platform.device_type)
+    vllm_config = VllmConfig(compilation_config=CompilationConfig())
+    config = SimpleNamespace(conv_L_cache=L_CACHE, conv_bias=False)
+    with set_current_vllm_config(vllm_config):
+        layer = ShortConv(config=config, dim=DIM, layer_idx=0, prefix=PREFIX)
+    layer.to(device)
+    torch.manual_seed(0)
+    for p in layer.parameters():
+        torch.nn.init.normal_(p)
+
+    dim_first = is_conv_state_dim_first()
+    shape = (8, DIM, L_CACHE - 1) if dim_first else (8, L_CACHE - 1, DIM)
+    initial = torch.randn(shape, device=device)
+    layer.kv_cache = (initial.clone(),)
+
+    def run(hidden, num_decodes, prefill_lens, slots, ckpt=None):
+        layer.kv_cache[0].copy_(initial)
+        _forward(layer, vllm_config, hidden, num_decodes, prefill_lens, slots, ckpt)
+        state = layer.kv_cache[0].clone()
+        return state if dim_first else state.transpose(-1, -2)
+
+    prefill_lens, offsets, ckpt_slots = [200, 130], [64, 128], [5, 6]
+    hidden = torch.randn(1 + sum(prefill_lens), DIM, device=device)
+    ckpt = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor(offsets, dtype=torch.int32, device=device),
+        state_indices=torch.tensor(ckpt_slots, dtype=torch.int32, device=device),
+        offsets=offsets,
+    )
+    with_checkpoint = run(hidden, 1, prefill_lens, [1, 2, 3], ckpt)
+    inputs = _conv_inputs(layer, hidden)
 
     starts = [1, 1 + prefill_lens[0]]
     for start, offset, slot in zip(starts, offsets, ckpt_slots):
         stopped = run(hidden[start : start + offset], 0, [offset], [7])
-        torch.testing.assert_close(with_checkpoint[slot], stopped[7])
-        with_checkpoint[slot] = without_checkpoint[slot]
-    torch.testing.assert_close(with_checkpoint, without_checkpoint, rtol=0, atol=0)
+        end = start + offset
+        stopped_inputs = _conv_inputs(layer, hidden[start : start + offset])
+        bound = (_window(inputs, end) - _window(stopped_inputs, offset)).abs()
+        assert ((with_checkpoint[slot] - stopped[7]).abs() <= bound).all()
