@@ -160,6 +160,30 @@ def boot(
     )
 
 
+def profile_exit(result: object, runner: object = None) -> None:
+    """One line at the window's end: what the gc swept and what the peak saw.
+
+    transient_peak_headroom is (sticky peak - allocated AFTER the exit gc); a
+    GiB-scale sweep there is tensors a reference still held at the last probe,
+    so it is held memory charged to headroom, not a step transient.
+    """
+    if not enabled():
+        return
+    if not _once("profile_exit"):
+        return
+    swept = (result.pre_gc.torch_allocated - result.after_profile.torch_allocated) / _GiB
+    _, _, peak, free = _live()
+    print(
+        f"[vram] profile_exit: peak={peak:.2f} "
+        f"alloc={_gib(result.after_profile.torch_allocated)} "
+        f"pre_gc_alloc={_gib(result.pre_gc.torch_allocated)} "
+        f"swept={swept:.2f} free={free:.2f}",
+        flush=True,
+    )
+    if swept > 0.5:
+        owners(runner, min_mib=256, label="profile_exit")
+
+
 def dummy(
     *,
     tokens: int,

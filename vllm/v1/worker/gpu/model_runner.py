@@ -1344,20 +1344,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.scheduler_config.max_num_batched_tokens,
             self.max_num_reqs,
         )
+        vram_ledger.phase_begin("profile:forward")
         hidden_states, sample_hidden_states = self._dummy_run(
             self.max_num_tokens,
             skip_attn=True,
             is_profile=True,
             randomize_inputs=randomize_inputs,
         )
+        vram_ledger.phase_end("profile:forward")
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
         if self.is_last_pp_rank:
             assert sample_hidden_states is not None
+            vram_ledger.phase_begin("profile:sampler")
             if self.pooling_runner is None:
                 self._dummy_sampler_run(sample_hidden_states)
             else:
                 self._dummy_pooler_run(hidden_states)
+            vram_ledger.phase_end("profile:sampler")
 
         torch.accelerator.synchronize()
         del hidden_states, sample_hidden_states

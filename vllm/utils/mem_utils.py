@@ -229,6 +229,9 @@ class MemoryProfilingResult:
 
         self.before_profile = MemorySnapshot(device=device, auto_measure=False)
         self.after_profile = MemorySnapshot(device=device, auto_measure=False)
+        # What the last step left allocated BEFORE the exit sweep; the gap to
+        # after_profile is held tensors the collector freed, not transients.
+        self.pre_gc = MemorySnapshot(device=device, auto_measure=False)
 
     def __repr__(self) -> str:
         return (
@@ -312,6 +315,7 @@ def memory_profiling(
 
     yield result
 
+    result.pre_gc.measure()
     gc.collect()
     torch.accelerator.empty_cache()
 
