@@ -55,17 +55,21 @@ def test_mrope_positions_are_cut_on_the_token_axis():
     ]
 
 
-#: Shape -> the axis the tokens live on; None = not per-token, so shared. The
-#: other axis stays wider than the batch so a wrong cut cannot be empty.
+#: Shape -> the axis the tokens live on; None = shared as one object; RAISES =
+#: that shape cannot be this forward's token axis. Other axes stay wider.
+RAISES = "not this forward's token axis"
 _TOKEN_AXIS_GRID = [
     ("input_ids", (TOTAL,), 0),
     ("input_ids", (TOTAL, TOTAL + 4), 0),
+    ("input_ids", (1, TOTAL), 1),
     ("positions", (TOTAL,), 0),
-    ("positions", (TOTAL, TOTAL + 4), 0),
     ("positions", (3, TOTAL), -1),
+    ("positions", (2, TOTAL), -1),
+    ("positions", (TOTAL, 3), RAISES),
+    ("positions", (TOTAL, TOTAL + 4), RAISES),
     ("inputs_embeds", (TOTAL, TOTAL), 0),
     ("inputs_embeds", (TOTAL, TOTAL + 4), 0),
-    ("inputs_embeds", (2, 3), None),
+    ("encoder_outputs", (2, 3), None),
 ]
 
 
@@ -78,14 +82,22 @@ def test_every_token_axis_shape_is_cut_on_its_own_axis(key, shape, axis):
     """One case per shape the runner hands over, so a new layout that puts the
     token axis somewhere else cannot slip through as a silent half-batch."""
     value = torch.arange(math.prod(shape)).reshape(shape)
-    out = slice_model_inputs({key: value}, 4, 8, TOTAL)[key]
     if axis is None:
-        assert out is value, "a tensor that is not per-token was copied or cut"
+        assert slice_model_inputs({key: value}, 4, 8, TOTAL)[key] is value, (
+            "a tensor that is not per-token was copied or cut"
+        )
         return
-    expected = value[4:8] if axis == 0 else value[..., 4:8]
+    if axis == RAISES:
+        # Sharing these would hand every slice the parent's rows for them.
+        with pytest.raises(AssertionError, match="token axis"):
+            slice_model_inputs({key: value}, 4, 8, TOTAL)
+        return
+    out = slice_model_inputs({key: value}, 4, 8, TOTAL)[key]
+    expected = value.narrow(axis, 4, 8 - 4)
     assert out.shape == expected.shape
     assert torch.equal(out, expected)
-    if value.ndim >= 2:
+    assert out.shape[axis] == 8 - 4
+    if value.ndim >= 2 and axis != RAISES:
         # Control: the same tensor cut on the other axis is a different batch,
         # so passing above cannot come from "any cut that drops some rows".
         other = value[..., 4:8] if axis == 0 else value[4:8]

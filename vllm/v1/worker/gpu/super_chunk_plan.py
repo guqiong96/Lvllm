@@ -447,26 +447,41 @@ def slice_attn_metadata(ctx, index: int):
     return slice_forward_context(ctx, index, names).attn_metadata
 
 
+#: Where each model input keeps its tokens, declared by rank wherever this file
+#: knows the layout: the staged rope keeps positions as [num_dims, num_tokens].
+_DECLARED_TOKEN_AXIS = {"positions": {2: -1}}
+
+
+def _token_axis(value: torch.Tensor, key: str, total: int) -> int:
+    """The axis ``value`` keeps its tokens on, and that axis must hold this
+    forward's rows. Unlaid-out shapes fall back to the one convention: a
+    leading length-1 axis is the batch, so the tokens follow it.
+    """
+    declared = _DECLARED_TOKEN_AXIS.get(key, {}).get(value.ndim)
+    if declared is None:
+        axis = 1 if (value.ndim > 1 and value.shape[0] == 1) else 0
+    else:
+        axis = declared
+    assert value.shape[axis] == total, (
+        f"super-chunk: {key} has {value.shape[axis]} rows on token axis {axis} "
+        f"of {tuple(value.shape)}; this forward carries {total} tokens"
+    )
+    return axis
+
+
 def slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int):
     """The token-axis inputs of one slice.
 
-    Only the leading token axis is cut: positions, ids and embeds are
-    per-token; everything else (weights, caches) is shared. ``total`` is the
-    padded width so a slice that runs past the real tokens is not requested.
+    Each per-token input is cut on the axis `_token_axis` names for it, so no
+    shape is ever resolved by which branch happens to match first. Everything
+    else in the dict (encoder outputs, weights, caches) is one object shared by
+    every slice. ``total`` is the padded width, so a slice that runs past the
+    real tokens is not requested.
     """
     out = dict(model_inputs)
     hi = min(hi, total)
     for key in ("input_ids", "positions", "inputs_embeds"):
         value = out.get(key)
-        if not (isinstance(value, torch.Tensor) and value.ndim >= 1):
-            continue
-        if value.ndim == 1 and value.shape[0] == total:
-            out[key] = value[lo:hi]
-        elif value.shape[0] == total:
-            out[key] = value[lo:hi]
-        elif value.ndim >= 2 and value.shape[-1] == total:
-            # M-RoPE keeps positions as (3, num_tokens): the token axis is last.
-            out[key] = value[..., lo:hi]
-        else:
-            out[key] = value
+        if isinstance(value, torch.Tensor):
+            out[key] = value.narrow(_token_axis(value, key, total), lo, hi - lo)
     return out
