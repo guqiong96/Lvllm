@@ -3,11 +3,11 @@
 """Super-chunk cut arithmetic and slice narrowing (CPU only).
 
 Mirrors the reference bounds tests in SGLang's
-``test/srt/test_super_chunk_bounds.py``: cuts are the union of the inner grid
-and every request boundary, a request longer than the remaining budget is
-split across children (no child straddles two requests), and a cut inside a
-request snaps down to the backend's compression grid measured from that
-request's own start.
+``test/registered/unit/lk_moe/test_super_chunk_bounds.py``: cuts are the union
+of every request's own inner grid and every request boundary, a request longer
+than the remaining budget is split across children (no child straddles two
+requests), and a cut inside a request snaps down to the backend's compression
+grid measured from that request's own start.
 """
 
 import ast
