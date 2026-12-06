@@ -261,3 +261,26 @@ def test_headroom_is_the_larger_of_the_step_and_the_promise(monkeypatch):
     promised = vram_contract.declared_peak_bytes(config)
     assert vram_contract.headroom_bytes(4 * promised, config) == 4 * promised
     assert vram_contract.headroom_bytes(promised // 4, config) == promised
+
+
+def test_the_suggestion_and_the_allocation_quote_the_same_sum():
+    """A suggested --kv-cache-memory the engine cannot reach is a false promise."""
+    from vllm.v1.worker.gpu_worker import suggested_kv_cache_bytes
+
+    to_gpu, to_requested = suggested_kv_cache_bytes(
+        free_memory=15 * GIB,
+        requested_memory=14 * GIB,
+        consumed=8 * GIB,
+        headroom=2 * GIB,
+        cudagraphs=GIB,
+    )
+    assert to_requested == 14 * GIB - 8 * GIB - 2 * GIB - GIB
+    assert to_gpu - to_requested == GIB, "only the budget differs between them"
+    doubled = suggested_kv_cache_bytes(
+        free_memory=15 * GIB,
+        requested_memory=14 * GIB,
+        consumed=8 * GIB,
+        headroom=2 * GIB,
+        cudagraphs=2 * GIB,
+    )
+    assert to_requested - doubled[1] == GIB, "graphs must be counted exactly once"

@@ -242,6 +242,24 @@ class AsyncIntermediateTensors(IntermediateTensors):
 _MAX_SPLIT_SIZE_MB = 21
 
 
+def suggested_kv_cache_bytes(
+    *,
+    free_memory: int,
+    requested_memory: int,
+    consumed: int,
+    headroom: int,
+    cudagraphs: int,
+) -> tuple[int, int]:
+    """The two KV sizes a reader could ask for, in the allocation's own terms.
+
+    A suggestion carrying a magic buffer, or counting graphs twice, quotes a
+    number the engine can never reach, so this is the sum the worker spends with
+    only the budget swapped.
+    """
+    paid = consumed + headroom + cudagraphs
+    return free_memory - paid, requested_memory - paid
+
+
 class Worker(WorkerBase):
     def __init__(
         self,
@@ -1091,9 +1109,7 @@ class Worker(WorkerBase):
                 # peak free for the steps it runs.
                 kv_cache = self.model_runner.extensible_kv_cache
                 assert kv_cache is not None
-                kv_cache.reserved_headroom_bytes = getattr(
-                    self, "peak_activation_memory", 0
-                )
+                kv_cache.reserved_headroom_bytes = self.peak_activation_memory
                 # Every rank must warm up the same shapes.
                 kv_cache.warmup_committable_blocks = _min_across_ranks(
                     kv_cache.committable_blocks()
@@ -1258,7 +1274,7 @@ class Worker(WorkerBase):
             )
 
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(
-            self, "peak_activation_memory"
+            self, "headroom_bytes"
         ):
             # Suggests optimal kv cache memory size if we rely on
             # memory_profiling to guess the kv cache memory size which
@@ -1268,25 +1284,15 @@ class Worker(WorkerBase):
             # Users may want fine-grained control to specify kv cache
             # memory size.
 
-            # empirically observed that the memory profiling may
-            # slightly underestimate the memory consumption.
-            # So leave a small buffer (=150MiB) to avoid OOM.
-            redundancy_buffer_memory = 150 * (1 << 20)
-
-            non_kv_cache_memory = (
-                self.total_consumed
-                + self.peak_activation_memory
-                + cuda_graph_memory_bytes
-            )
-            kv_cache_memory_bytes_to_gpu_limit = (
-                self.init_snapshot.free_memory
-                - non_kv_cache_memory
-                - redundancy_buffer_memory
-            )
-            kv_cache_memory_bytes_to_requested_limit = (
-                int(self.requested_memory)
-                - non_kv_cache_memory
-                - redundancy_buffer_memory
+            (
+                kv_cache_memory_bytes_to_gpu_limit,
+                kv_cache_memory_bytes_to_requested_limit,
+            ) = suggested_kv_cache_bytes(
+                free_memory=self.init_snapshot.free_memory,
+                requested_memory=int(self.requested_memory),
+                consumed=self.total_consumed,
+                headroom=self.headroom_bytes,
+                cudagraphs=cuda_graph_memory_bytes,
             )
 
             msg = (
@@ -1298,7 +1304,7 @@ class Worker(WorkerBase):
                 f"{format_gib(self.requested_memory)} GiB). "
                 f"Actual usage is {format_gib(self.total_consumed)} "
                 f"GiB for consumed memory (weights + non-torch), "
-                f"{format_gib(self.peak_activation_memory)} GiB "
+                f"{format_gib(self.headroom_bytes)} GiB "
                 f"for peak activation, and {format_gib(cuda_graph_memory_bytes)} "
                 f"GiB for CUDAGraph memory. Replace gpu_memory_utilization "
                 f"config with `--kv-cache-memory="

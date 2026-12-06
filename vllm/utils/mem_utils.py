@@ -213,6 +213,8 @@ class MemorySnapshot:
 class MemoryProfilingResult:
     """Memory profiling result. All numbers are in bytes."""
 
+    # What the profiled step showed; the worker also holds the declared
+    # vram_contract peak, so this is not the sum it spends against KV.
     non_kv_cache_memory: int = 0
     torch_peak_increase: int = 0
     non_torch_increase: int = 0
