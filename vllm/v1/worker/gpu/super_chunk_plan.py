@@ -101,11 +101,6 @@ def compute_token_bounds(
         return ((0, num_tokens),)
 
     cuts: set[int] = {0, num_tokens}
-    grid = inner
-    while grid < num_tokens:
-        cuts.add(grid)
-        grid += inner
-
     seq_cum: list[int] = []
     if seq_lens is not None and len(seq_lens) > 0:
         cum = 0
@@ -125,6 +120,20 @@ def compute_token_bounds(
                 f"super-chunk packing does not add up: per-request lengths sum "
                 f"to {cum}, batch has {num_tokens} tokens"
             )
+        # Each sequence is cut on its OWN multiples of inner: a neighbour's
+        # length must not slide the seams of the rows after it.
+        start = 0
+        for end in seq_cum + [num_tokens]:
+            seam = start + inner
+            while seam < end:
+                cuts.add(seam)
+                seam += inner
+            start = end
+    else:
+        grid = inner
+        while grid < num_tokens:
+            cuts.add(grid)
+            grid += inner
 
     ordered = sorted(cuts)
     if cut_align > 1 and seq_cum:

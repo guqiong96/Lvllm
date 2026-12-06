@@ -64,14 +64,32 @@ def test_two_requests_split_without_straddling():
     # the grid cut keeps working inside the long request, and the boundary is
     # a cut of its own
     assert (32768, 33010) in bounds
-    assert (33010, 33792) in bounds
-    assert (37888, 38010) in bounds
+    assert (33010, 34034) in bounds
+    assert (37106, 38010) in bounds
+    # 33792 is the next multiple of 1024 on the PACKED axis, which is no
+    # sequence's own grid point.
+    assert 33792 not in [lo for lo, _ in bounds]
+
+
+def test_a_request_is_cut_on_its_own_multiples_of_inner():
+    inner = 1024
+    # Every packing here has a neighbour whose length is not a multiple of
+    # inner, so a batch-wide grid would leave seams no sequence owns.
+    for seq_lens in ([600, 3000], [200, 6200], [33010, 5000]):
+        total = sum(seq_lens)
+        bounds = compute_token_bounds(total, inner, seq_lens)
+        _assert_cover(bounds, total, inner)
+        assert _straddles(bounds, seq_lens) is None
+        starts = np.cumsum([0] + list(seq_lens))[:-1]
+        for lo, _ in bounds[1:]:
+            owner = int(np.searchsorted(starts, lo, side="right")) - 1
+            assert (lo - starts[owner]) % inner == 0, (lo, seq_lens)
 
 
 def test_small_packed_batch_boundary_splits_the_window():
-    assert compute_token_bounds(1030, 1024, [900, 130]) == (
-        (0, 900), (900, 1024), (1024, 1030)
-    )
+    # The boundary at 900 splits the first window, and the 130 rows after it
+    # are already past their own first grid point, so they stay one slice.
+    assert compute_token_bounds(1030, 1024, [900, 130]) == ((0, 900), (900, 1030))
 
 
 def test_single_request_keeps_the_plain_grid():
