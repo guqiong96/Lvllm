@@ -118,8 +118,8 @@ def fp8_triton_kernel_target_supported(jit_kernel: object) -> bool:
 
 @triton.jit
 def e4m3fn_u8_to_f32(u):
-    """Decode an ``e4m3fn`` byte (1-4-3, exp bias 7) to f32. NaN (S.1111.111)
-    decodes to +/-480 (never stored by a saturating quantizer)."""
+    """Decode an ``e4m3fn`` byte (1-4-3, exp bias 7) to f32. The NaN code
+    (S.1111.111) decodes to NaN, the value an unwritten row holds."""
     ui = u.to(tl.int32)
     sign = (ui >> 7) & 1
     exp = (ui >> 3) & 0xF
@@ -130,7 +130,9 @@ def e4m3fn_u8_to_f32(u):
         tl.exp2((exp - 7).to(tl.float32)) * (1.0 + mant),
         0.015625 * mant,
     )
-    return tl.where(sign != 0, -val, val)
+    val = tl.where(sign != 0, -val, val)
+    # f32's NaN: fp8e4nv cannot be named on the GPUs this decodes for.
+    return tl.where((exp == 0xF) & (man == 0x7), float("nan"), val)
 
 
 @triton.jit
