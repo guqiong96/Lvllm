@@ -115,6 +115,8 @@ class ExtensibleKVCache:
         # Largest growth of torch's reservation over a sizing step, which
         # includes fragmentation the allocated peak does not show.
         self.torch_reserve_growth_bytes = 0
+        # Measured growth of memory outside torch (kernels, host-MoE arenas).
+        self.non_torch_growth_bytes = 0
         # Blocks warmup may commit: the minimum of `committable_blocks()` over
         # ranks when the cache is created.
         self.warmup_committable_blocks = 0
@@ -293,7 +295,8 @@ class ExtensibleKVCache:
             int(headroom * KV_CACHE_WARMUP_RESERVE_FRACTION),
         )
         margin = max(
-            KV_CACHE_MARGIN_FLOOR_BYTES, int(reserve * KV_CACHE_MARGIN_FRACTION)
+            KV_CACHE_MARGIN_FLOOR_BYTES,
+            int(self.non_torch_growth_bytes * KV_CACHE_MARGIN_FRACTION),
         )
         budget = headroom - margin - reserve
         return max(self.blocks_within(budget), self.num_committed_blocks)
@@ -604,6 +607,7 @@ def measure_kv_cache_bytes(
     requested_memory: int,
     transient_peak_bytes: int = 0,
     torch_reserve_growth_bytes: int = 0,
+    non_torch_growth_bytes: int = 0,
     margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
     margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
 ) -> int:
@@ -612,14 +616,16 @@ def measure_kv_cache_bytes(
     Everything resident except the committed KV prefix is needed by the engine;
     the cache gets the rest of the budget, capped by the device headroom (free
     memory plus the committed prefix) less a margin of
-    `max(margin_floor_bytes, margin_fraction * transient_peak_bytes)`. The
-    larger of transient_peak_bytes and torch_reserve_growth_bytes is then kept
-    free in full. The margin guards physical memory, so it never reduces an
-    explicit budget that already leaves that much free.
+    `max(margin_floor_bytes, margin_fraction * non_torch_growth_bytes)`.  The
+    margin guards growth outside torch, so it follows the measured non-torch
+    growth; scaling it by torch's peak charges one peak twice and zeroes the
+    KV of any model whose peak is large while its non-torch side is static
+    (host MoE).  The larger of transient_peak_bytes and
+    torch_reserve_growth_bytes is still kept free in full.
     """
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
-    margin = max(margin_floor_bytes, int(transient_peak_bytes * margin_fraction))
+    margin = max(margin_floor_bytes, int(non_torch_growth_bytes * margin_fraction))
     available = min(requested_memory - non_kv_used, headroom - margin)
     available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
     logger.info(
@@ -663,6 +669,7 @@ def measure_kv_cache_blocks(
         committed_bytes=kv_cache.physical_bytes,
         transient_peak_bytes=transient_peak,
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
+        non_torch_growth_bytes=kv_cache.non_torch_growth_bytes,
     )
     available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
     utilization = vllm_config.cache_config.gpu_memory_utilization

@@ -913,6 +913,7 @@ class Worker(WorkerBase):
             profile_result.transient_peak_headroom, self.vllm_config
         )
         self.peak_activation_memory = self.headroom_bytes + cudagraph_memory_estimate
+        self.non_torch_growth_bytes = profile_result.non_torch_increase
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
 
         self.available_kv_cache_memory_bytes = (
@@ -1111,6 +1112,7 @@ class Worker(WorkerBase):
                 kv_cache = self.model_runner.extensible_kv_cache
                 assert kv_cache is not None
                 kv_cache.reserved_headroom_bytes = self.peak_activation_memory
+                kv_cache.non_torch_growth_bytes = self.non_torch_growth_bytes
                 # Every rank must warm up the same shapes.
                 kv_cache.warmup_committable_blocks = _min_across_ranks(
                     kv_cache.committable_blocks()

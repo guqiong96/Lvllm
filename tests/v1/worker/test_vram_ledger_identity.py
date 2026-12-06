@@ -306,3 +306,55 @@ def test_a_phase_losing_card_memory_torch_never_held_is_named(ledger_on, monkeyp
     assert "torch=1.00" in out
     assert "card=3.00" in out
     assert "untracked=2.00" in out
+
+
+def _measure(**kw):
+    """measure_kv_cache_bytes with one card's shape; only the kw differ."""
+    from vllm.v1.worker.extensible_kv_cache import measure_kv_cache_bytes
+
+    base = dict(
+        init_free_memory=16 * GIB,
+        free_memory=8 * GIB,
+        committed_bytes=0,
+        requested_memory=14 * GIB,
+    )
+    base.update(kw)
+    return measure_kv_cache_bytes(**base)
+
+
+def test_the_margin_guards_growth_outside_torch_not_the_torch_peak():
+    """One peak must be charged once; the margin guards the non-torch side."""
+    still = _measure(transient_peak_bytes=GIB, non_torch_growth_bytes=GIB)
+    grown = _measure(transient_peak_bytes=GIB, non_torch_growth_bytes=3 * GIB)
+    assert still == int(5 * GIB), "min(14-8, 8-max(1,0.75)) - 1"
+    assert grown == int(4.75 * GIB), "min(6, 8-0.75*3) - 1"
+    # the withheld side flips from the budget's 2 GiB to the larger margin
+    assert still - grown == int(0.25 * GIB), "the margin tracks the non-torch side"
+
+
+def test_the_measured_boot_accounts_reproduce_under_the_margin():
+    from vllm.v1.worker.extensible_kv_cache import measure_kv_cache_bytes
+
+    # gemma4's real boot committed exactly this; 0.60 keeps the floor ruling.
+    gemma = measure_kv_cache_bytes(
+        init_free_memory=round(14.86 * GIB),
+        free_memory=round(4.28 * GIB),
+        committed_bytes=round(0.01 * GIB),
+        requested_memory=round(13.96 * GIB),
+        transient_peak_bytes=round(1.30 * GIB),
+        torch_reserve_growth_bytes=round(0.52 * GIB),
+        non_torch_growth_bytes=round(0.60 * GIB),
+    )
+    assert gemma == pytest.approx(round(1.99 * GIB), abs=2 * MIB)
+    # 0731: the budget tail cannot pay its 16384-row peak; the margin is not
+    # what withholds this KV, and the number says so.
+    dsv = measure_kv_cache_bytes(
+        init_free_memory=round(15.02 * GIB),
+        free_memory=round(3.50 * GIB),
+        committed_bytes=round(0.01 * GIB),
+        requested_memory=round(14.74 * GIB),
+        transient_peak_bytes=round(3.38 * GIB),
+        torch_reserve_growth_bytes=0,
+        non_torch_growth_bytes=round(0.90 * GIB),
+    )
+    assert dsv == 0
