@@ -4,8 +4,8 @@
 # --max-model-len=-1 auto-fits: KV 314,610 tokens at 262,144 context, 4.17 GiB/rank.
 # Gate answers Paris but prose ppl is 550 here and 1509 on lsglang: not lvllm-only.
 #
-# Mapped: sleep-on-idle -> --enable-sleep-mode, cuda-graph-backend-prefill
-# disabled -> FULL_DECODE_ONLY, moe-runner-backend -> the default LK_Moe path.
+# Not mapped: sleep-on-idle. Mapped: cuda-graph-backend-prefill disabled ->
+# FULL_DECODE_ONLY, moe-runner-backend -> the default LK_Moe path.
 #
 # Unmapped: --warmups prefill_shapes, --disable-shared-experts-fusion, and the
 # two "auto" parsers, which have no lvllm spelling.
@@ -51,7 +51,6 @@ vllm serve ~/Models/Gemma-4-26B-A4B-NVFP4 \
   --max-model-len=-1 \
   --kv-cache-dtype fp8_e4m3 \
   --gpu-memory-utilization 0.90 \
-  --enable-sleep-mode \
   --enable-prefix-caching \
   --enable-chunked-prefill \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "mode": "VLLM_COMPILE"}' \
