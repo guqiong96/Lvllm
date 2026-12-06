@@ -102,6 +102,7 @@ def boot(
     external: int,
     transient_headroom: int,
     observed_headroom: int,
+    card_peak_bytes: int,
     declared_headroom: int,
     cudagraphs: int,
     tail: int,
@@ -131,6 +132,7 @@ def boot(
     print(
         f"[vram] boot r{rank}: headroom={_gib(transient_headroom)}"
         f" (observed={_gib(observed_headroom)}"
+        f" card={_gib(card_peak_bytes)}"
         f" declared={_gib(declared_headroom)})"
         f" graphs={_gib(cudagraphs)} paid={_gib(paid)}"
         f" => kv={_gib(budget - paid)}",
@@ -320,6 +322,8 @@ def declare(name: str, tensor: object) -> None:
 
 _PHASES: dict[str, tuple[float, float, float, float]] = {}
 _PHASE_STEPS: dict[str, int] = {}
+# Largest card-level step peak seen in a windowed phase (profile:*).
+_CARD_PEAK_BYTES = 0
 
 
 def phase_begin(label: str) -> None:
@@ -354,6 +358,9 @@ def phase_end(label: str, every: int = 1) -> None:
         live, reserved, peak, free = _live()
         torch_delta = live - start[0]
         card_delta = start[3] - free
+        global _CARD_PEAK_BYTES
+        if label.startswith("profile:"):
+            _CARD_PEAK_BYTES = max(_CARD_PEAK_BYTES, int(card_delta * _GiB))
         print(
             f"[vram] phase {label} {_PHASE_STEPS[label]:3d}: torch={torch_delta:.2f} "
             f"card={card_delta:.2f} untracked={card_delta - torch_delta:.2f} "
@@ -661,3 +668,12 @@ def _device_total() -> int:
         ).total_memory
     except Exception:
         return 1 << 62
+
+
+def step_peak_bytes() -> int:
+    """What one profiled step took off the CARD, not what torch allocated.
+
+    A raw cudaMalloc or pool mapping inside the forward never shows in torch's
+    peak; the free-memory drop sees it, and it competes with KV just the same.
+    """
+    return _CARD_PEAK_BYTES

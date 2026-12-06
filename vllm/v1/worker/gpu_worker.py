@@ -909,8 +909,11 @@ class Worker(WorkerBase):
         # One profiled step cannot show a buffer whose size a byte budget sets by
         # context length, so headroom is the larger of the step and the promise.
         self.declared_peak_bytes = vram_contract.declared_peak_bytes(self.vllm_config)
+        self.card_peak_bytes = vram_ledger.step_peak_bytes()
         self.headroom_bytes = vram_contract.headroom_bytes(
-            profile_result.transient_peak_headroom, self.vllm_config
+            profile_result.transient_peak_headroom,
+            self.vllm_config,
+            self.card_peak_bytes,
         )
         self.peak_activation_memory = self.headroom_bytes + cudagraph_memory_estimate
         self.non_torch_growth_bytes = profile_result.non_torch_increase
@@ -934,6 +937,7 @@ class Worker(WorkerBase):
             external=profile_result.non_torch_increase,
             transient_headroom=self.headroom_bytes,
             observed_headroom=profile_result.transient_peak_headroom,
+            card_peak_bytes=self.card_peak_bytes,
             declared_headroom=self.declared_peak_bytes,
             cudagraphs=cudagraph_memory_estimate,
             tail=unrequested_memory,

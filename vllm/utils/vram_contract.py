@@ -47,6 +47,13 @@ def declared_peak_bytes(vllm_config: VllmConfig) -> int:
     )
 
 
-def headroom_bytes(observed: int, vllm_config: VllmConfig) -> int:
-    """What a step may need: the larger of what was seen and what was promised."""
-    return max(observed, declared_peak_bytes(vllm_config))
+def headroom_bytes(
+    observed: int, vllm_config: VllmConfig, card_peak: int = 0
+) -> int:
+    """What a step may need: the largest of the step's two peaks and the promise.
+
+    ``observed`` is torch's transient peak; ``card_peak`` is the step's drop in
+    free memory, which also charges raw cudaMallocs and pool mappings torch
+    never sees.
+    """
+    return max(observed, card_peak, declared_peak_bytes(vllm_config))

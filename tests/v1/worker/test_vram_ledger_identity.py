@@ -27,8 +27,9 @@ RESIDENT = re.compile(
 )
 SPEND = re.compile(
     r"headroom=(?P<headroom>[\d.]+) \(observed=(?P<observed>[\d.]+)"
-    r" declared=(?P<declared>[\d.]+)\) graphs=(?P<graphs>[\d.]+)"
-    r" paid=(?P<paid>[\d.]+) => kv=(?P<kv>-?[\d.]+)"
+    r" card=(?P<card>[\d.]+) declared=(?P<declared>[\d.]+)\)"
+    r" graphs=(?P<graphs>[\d.]+) paid=(?P<paid>[\d.]+)"
+    r" => kv=(?P<kv>-?[\d.]+)"
 )
 BUDGET = re.compile(r"budget=(?P<budget>[\d.]+)")
 
@@ -52,7 +53,14 @@ def walks():
 @pytest.fixture
 def ledger_on(monkeypatch, walks):
     monkeypatch.setenv("LK_VRAM_LEDGER", "1")
-    for name in ("_seen", "_STEPS", "_PHASES", "_PHASE_STEPS", "_declared"):
+    for name in (
+        "_seen",
+        "_STEPS",
+        "_PHASES",
+        "_PHASE_STEPS",
+        "_declared",
+        "_CARD_PEAK_BYTES",
+    ):
         monkeypatch.setattr(vram_ledger, name, type(getattr(vram_ledger, name))())
     monkeypatch.setattr(
         vram_ledger, "owners", lambda runner, **kw: walks.append(kw.get("label", ""))
@@ -70,10 +78,12 @@ def _boot(
     external,
     headroom,
     declared=None,
+    card_peak=None,
     growth_beyond_weights=0,
 ):
     """One boot, with headroom combined the way the worker combines it."""
     promised = GIB if declared is None else declared
+    card = headroom if card_peak is None else card_peak
     ledger.boot(
         rank=0,
         total=16 * GIB,
@@ -82,8 +92,9 @@ def _boot(
         resident=resident,
         weights=weights,
         external=external,
-        transient_headroom=max(headroom, promised),
+        transient_headroom=max(headroom, card, promised),
         observed_headroom=headroom,
+        card_peak_bytes=card,
         declared_headroom=promised,
         cudagraphs=0,
         tail=0,
@@ -194,6 +205,7 @@ def test_headroom_below_the_terms_it_takes_the_larger_of_is_a_bug(ledger_on, cap
             external=3 * GIB + MIB,
             transient_headroom=GIB,
             observed_headroom=GIB,
+            card_peak_bytes=GIB,
             declared_headroom=6 * GIB,
             cudagraphs=0,
             tail=0,
@@ -358,3 +370,24 @@ def test_the_measured_boot_accounts_reproduce_under_the_margin():
         non_torch_growth_bytes=round(0.90 * GIB),
     )
     assert dsv == 0
+
+
+def test_the_card_peak_joins_the_headroom_max(monkeypatch):
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    config = _config(length=1024)
+    assert vram_contract.headroom_bytes(GIB, config, 4 * GIB) == 4 * GIB
+    assert vram_contract.headroom_bytes(6 * GIB, config, 4 * GIB) == 6 * GIB
+
+
+def test_only_windowed_phases_record_the_card_peak(ledger_on, monkeypatch):
+    def run(label, before, after):
+        monkeypatch.setattr(vram_ledger, "_live", iter((before, after)).__next__)
+        ledger_on.phase_begin(label)
+        ledger_on.phase_end(label)
+
+    #            alloc resv peak free                    alloc resv peak free
+    run("profile:forward", (1.0, 1.0, 1.0, 9.0), (1.5, 1.5, 1.5, 7.0))
+    assert vram_ledger.step_peak_bytes() == 2 * GIB
+    run("process", (1.0, 1.0, 1.0, 9.0), (1.0, 1.0, 1.0, 0.0))
+    assert vram_ledger.step_peak_bytes() == 2 * GIB, "init mappings are not steps"
