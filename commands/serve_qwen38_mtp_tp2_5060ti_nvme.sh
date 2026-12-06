@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # qwen38_mtp_tp2_5060ti_nvme — lvllm mirror of launch/sglang_serve_qwen38_mtp_tp2_5060ti_nvme.sh.
 #
+# --max-model-len=-1 auto-fits: KV 167,689 tokens, fitted 166,400 context, gate ppl 10.980.
+#
 # PLE rows are served from the checkpoint shards here, so the reference's NVMe
 # budget knobs have nothing to size; the reference spills a raw table file.
 #
@@ -49,7 +51,7 @@ vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 160000 \
+  --max-model-len=-1 \
   --kv-cache-memory-bytes 2952790016 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

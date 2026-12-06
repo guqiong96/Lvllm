@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # gemma4_tp2_5060ti — lvllm mirror of launch/sglang_serve_gemma4_tp2_5060ti.sh (lsglang 1.7.5).
 #
-# The reference sizes KV by tokens (--max-total-tokens 262144); lvllm has no
-# token-count knob, so --max-model-len carries the same number for now.
+# --max-model-len=-1 auto-fits, but this recipe does not boot yet: the piecewise
+# backend asserts on shape 32768 (= 4096 tokens x top_k 8) against range (1,4096).
 #
 # Mapped: sleep-on-idle -> --enable-sleep-mode, cuda-graph-backend-prefill
 # disabled -> FULL_DECODE_ONLY, moe-runner-backend -> the default LK_Moe path.
@@ -43,12 +43,12 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Models/Gemma-4-26B-A4B-NVFP4 \
   --served-model-name Gemma-4-26B-A4B-NVFP4 \
   --host 0.0.0.0 \
-  --port 8070 \
+  --port 8072 \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 4096 \
-  --max-model-len 262144 \
+  --max-model-len=-1 \
   --kv-cache-dtype fp8_e4m3 \
   --gpu-memory-utilization 0.90 \
   --enable-sleep-mode \

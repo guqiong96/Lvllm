@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # qwen38_mtp_tp2_5060ti — lvllm mirror of launch/sglang_serve_qwen38_mtp_tp2_5060ti.sh (lsglang 1.7.5).
 #
+# --max-model-len=-1 auto-fits: KV 167,689 tokens, fitted 166,400 context, gate ppl 11.055.
+#
 # Flags and budgets mirror the sglang reference, except util: vLLM counts
 # activations inside the budget; same number = less KV. Size, don't copy.
 #
@@ -51,7 +53,7 @@ vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 160000 \
+  --max-model-len=-1 \
   --kv-cache-memory-bytes 2952790016 \
   --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \

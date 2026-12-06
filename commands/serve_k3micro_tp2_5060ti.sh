@@ -49,7 +49,7 @@ vllm serve ~/Downloads/models/k3_micro4 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 16384 \
+  --max-model-len=-1 \
   --gpu-memory-utilization 0.88 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

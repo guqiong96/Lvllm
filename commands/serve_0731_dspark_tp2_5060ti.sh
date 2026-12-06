@@ -49,7 +49,7 @@ vllm serve ~/Downloads/DeepSeek-V4-Flash-0731 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 262144 \
+  --max-model-len=-1 \
   --gpu-memory-utilization 0.92 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

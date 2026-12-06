@@ -4,8 +4,8 @@
 # Flags and budgets mirror the sglang reference, except util: vLLM counts
 # activations inside the budget; same number = less KV. Size, don't copy.
 #
-# --max-model-len mirrors the reference's 262144 context via a host
-# KV tier; LK_GPU_PREFILL_QUANT is the one precision knob.
+# --max-model-len=-1 auto-fits: KV 190,241 tokens (4.98 GiB), fitted 188,800 context,
+# gate ppl 10.961. It used to refuse 262144; auto-fit is what makes it boot.
 #
 # 0.95, not the reference's 0.80: the measured floor is 0.84, and it holds
 # only with the PLE windowed pass -- without it a wide step OOMs at 0.95.
@@ -51,7 +51,7 @@ vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
-  --max-model-len 262144 \
+  --max-model-len=-1 \
   --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
