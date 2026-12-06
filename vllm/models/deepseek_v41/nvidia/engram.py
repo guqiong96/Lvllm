@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import weakref
+from collections.abc import Callable
 from contextlib import ExitStack
 
 import numpy as np
@@ -38,6 +39,7 @@ from vllm.models.deepseek_v41.common.engram import (
     _engram_select_rows,
 )
 from vllm.models.deepseek_v41.common.engram import (
+    CheckpointRowStore,
     Engram as BaseEngram,
 )
 from vllm.models.deepseek_v41.common.engram import (
@@ -476,6 +478,8 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
         cpu_offload: bool = False,
         dp_shared_memory: bool = False,
         use_thp: bool = False,
+        packed_fp4: bool = False,
+        row_source: Callable[[int, int, int], CheckpointRowStore] | None = None,
     ) -> None:
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
@@ -511,6 +515,8 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
             cpu_offload=cpu_offload,
             dp_shared_memory=dp_shared_memory,
             use_thp=use_thp,
+            packed_fp4=packed_fp4,
+            row_source=row_source,
         )
         # Nothing else here: the base tags host tables with dummy values
         # and logs the offload; repeating it trips the no-overwrite assert.
