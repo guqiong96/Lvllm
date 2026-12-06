@@ -128,6 +128,43 @@ def test_apply_chat_template_maps_standard_reasoning_none():
     assert "documents" not in kwargs
 
 
+@pytest.mark.parametrize(
+    "requested,effective",
+    [
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "xhigh"),
+    ],
+)
+def test_apply_chat_template_maps_openai_reasoning_efforts_onto_qwen4_tiers(
+    requested, effective
+):
+    """The encoder only knows off/low/high/xhigh; every tier the APIs accept has to
+    reach it as one of those four."""
+    tokenizer = StubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(chat_template_kwargs={"reasoning_effort": requested})
+
+    renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
+
+    assert tokenizer.calls[-1]["reasoning_effort"] == effective
+
+
+def test_apply_chat_template_passes_an_unrecognized_reasoning_effort_to_the_encoder():
+    """A value in neither vocabulary must stay untouched so the encoder still
+    rejects it instead of the renderer picking a tier for the caller."""
+    tokenizer = StubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(chat_template_kwargs={"reasoning_effort": "utmost"})
+
+    renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
+
+    assert tokenizer.calls[-1]["reasoning_effort"] == "utmost"
+
+
 def test_apply_chat_template_accepts_thinking_alias_and_filters_unknown_kwargs():
     tokenizer = StubTokenizer()
     renderer = _make_renderer(tokenizer)
