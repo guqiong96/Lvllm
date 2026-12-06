@@ -1055,13 +1055,25 @@ def _draft_moe_layer_count(draft_model_config: Any) -> int:
             return 0
 
     mtp = getattr(hf, "mtp", None) if not isinstance(hf, dict) else hf.get("mtp")
+    counts = []
     for obj in (hf, mtp):
         if obj is None:
             continue
         for key in ("num_nextn_predict_layers", "mtp_num_hidden_layers"):
             n = field(obj, key)
             if n > 0:
-                return n
+                counts.append(n)
+        # A dspark draft builds one layer per target layer id it reads, and the
+        # same checkpoint still carries the 1-layer MTP field it no longer uses.
+        ids = (
+            obj.get("dspark_target_layer_ids")
+            if isinstance(obj, dict)
+            else getattr(obj, "dspark_target_layer_ids", None)
+        )
+        if isinstance(ids, (list, tuple)):
+            counts.append(len(ids))
+    if counts:
+        return max(counts)
     # Some configs carry the MTP geometry as its own sub-config, where the
     # stack's depth is just that config's num_hidden_layers.
     return field(mtp, "num_hidden_layers") if mtp is not None else 0

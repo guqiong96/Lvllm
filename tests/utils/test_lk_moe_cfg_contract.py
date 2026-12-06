@@ -295,6 +295,24 @@ def test_a_draft_with_no_mtp_fields_declares_nothing(monkeypatch):
     assert lk_moe_env.get_pool_member_layers() == 0
 
 
+def test_a_dspark_draft_books_one_cell_per_target_layer_it_reads():
+    """dspark's depth is `dspark_target_layer_ids`, not the `num_nextn_predict_layers`
+    the same checkpoint still carries: booking 1 instead of 3 sizes the region two
+    cells short and lands as "pool index 44 outside [0,44)" at the draft's
+    registration."""
+    hf = types.SimpleNamespace(
+        num_hidden_layers=43,
+        num_nextn_predict_layers=1,
+        dspark_target_layer_ids=[40, 41, 42],
+    )
+    spec = types.SimpleNamespace(
+        method="dspark",
+        draft_model_config=types.SimpleNamespace(hf_config=hf, hf_text_config=hf),
+    )
+    lk_moe_env.record_spec_draft_pool_cells(spec, 43)
+    assert lk_moe_env.get_pool_member_layers() == 3
+
+
 def test_the_census_covers_every_id_any_layer_can_claim():
     """The invariant the boot violated, stated once: the cell count must be
     greater than the largest id any layer is handed.  The region is sized when
