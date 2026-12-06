@@ -20,6 +20,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     amax_for_moe_activation_quant,
 )
 from vllm.model_executor.utils import replace_parameter
+from vllm.utils import vram_ledger
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -513,6 +514,7 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     )
     # Wrappers built later take the GEMM shape from moe_config; keep it in sync.
     layer.moe_config.intermediate_size_per_partition = padded_intermediate
+    vram_ledger.pool_step("align")
 
     # Shuffle weights and scales for FI TRTLLM NVFP4 MoE kernels.
     if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM:
@@ -537,6 +539,7 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
             num_experts=w13.size(0),
             is_gated_activation=is_gated,
         )
+        vram_ledger.pool_step("shuffle")
     else:
         # Swizzle the block scales for other FI NVFP4 MoE kernels.
         w13_scale = swizzle_blockscale(w13_scale)

@@ -680,7 +680,12 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             self._external_weight_charges.track(),
         ):
-            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            try:
+                self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            finally:
+                # Weight post-processing can raise out of memory, and that boot
+                # still owes its account: report who holds the weight bytes.
+                vram_ledger.owners(self.model_runner, label="weights")
 
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()

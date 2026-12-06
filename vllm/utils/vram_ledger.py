@@ -37,6 +37,11 @@ def enabled() -> bool:
     return is_vram_ledger_enabled()
 
 
+def once(key: str) -> bool:
+    """True the first time a boot asks for this line, False off or afterwards."""
+    return enabled() and _once(key)
+
+
 def _once(key: str) -> bool:
     if key in _seen:
         return False
@@ -283,7 +288,39 @@ def declare(name: str, tensor: object) -> None:
     )
 
 
-def owners(runner: object, *, min_mib: int = 64, top: int = 14) -> None:
+_STEPS: dict[str, int] = {}
+
+
+def pool_step(label: str) -> None:
+    """Running pool account at a weight post-processing step, once per layer.
+
+    Sleep mode holds a pool's freed segments until the pool sleeps, so mapped
+    minus live -- not the peak -- is what decides whether a boot fits.
+    """
+    if not enabled():
+        return
+    try:
+        import torch
+
+        from vllm.device_allocator.cumem import CuMemAllocator
+
+        mapped = sum(
+            data.handle[1]
+            for data in CuMemAllocator.get_instance().pointer_to_data.values()
+        )
+        _STEPS[label] = _STEPS.get(label, 0) + 1
+        print(
+            f"[vram] pool_step {label} {_STEPS[label]:3d}: mapped {_gib(mapped)}"
+            f" live {_gib(torch.cuda.memory_allocated())}",
+            flush=True,
+        )
+    except Exception as e:  # a debug site must never cost the boot it is measuring
+        print(f"[vram] pool_step: unavailable ({type(e).__name__}: {e})", flush=True)
+
+
+def owners(
+    runner: object, *, min_mib: int = 64, top: int = 14, label: str = "owners"
+) -> None:
     """Name the biggest live tensors and who holds them (one-shot).
 
     An unattributed multi-GiB residual is always one of three things: a buffer
@@ -296,7 +333,7 @@ def owners(runner: object, *, min_mib: int = 64, top: int = 14) -> None:
     """
     if not enabled():
         return
-    if not _once("owners"):
+    if not _once(f"owners:{label}"):
         return
     try:
         _owners_inner(runner, min_mib=min_mib, top=top)
@@ -446,6 +483,28 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
         f"[vram] owner listed above: {_gib(total)} of "
         f"{_gib(sum(v[1] for v in buckets.values()))} in {len(buckets)} groups "
         f"(sizes are allocator storage bytes)",
+        flush=True,
+    )
+    # Closes the account: live + allocator-cached + outside-torch = the card.
+    free_now, device_total = torch.cuda.mem_get_info()
+    reserved = torch.cuda.memory_reserved()
+    mapped: dict[str, int] = {}
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    for data in CuMemAllocator.get_instance().pointer_to_data.values():
+        mapped[data.tag] = mapped.get(data.tag, 0) + data.handle[1]
+    print(
+        f"[vram] totals: live {_gib(torch.cuda.memory_allocated())}"
+        f" cached {_gib(reserved - torch.cuda.memory_allocated())}"
+        f" reserved {_gib(reserved)}"
+        f" outside torch {_gib(device_total - free_now - reserved)}"
+        f" of {_gib(device_total)} (free now {_gib(free_now)})",
+        flush=True,
+    )
+    print(
+        "[vram] pool mapped: "
+        + " ".join(f"{tag}={_gib(size)}" for tag, size in sorted(mapped.items()))
+        + " (a pool never gives a mapping back until it sleeps)",
         flush=True,
     )
     for name, reported in sorted(virtual.items(), key=lambda kv: -kv[1])[:6]:
