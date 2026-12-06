@@ -754,12 +754,19 @@ def _run_ssd(inputs, seqlens, chunk_size, initial_states, misaligned_out=False):
 
 
 def _run_both_paths(monkeypatch, *run_args, **run_kwargs):
+    from triton.runtime.errors import OutOfResources
+
     results, calls = {}, {}
     for use_td in (False, True):
         monkeypatch.setenv("VLLM_TRITON_USE_TD", "1" if use_td else "0")
         with monkeypatch.context() as m:
             calls[use_td] = _spy_use_td(m)
-            results[use_td] = _run_ssd(*run_args, **run_kwargs)
+            try:
+                results[use_td] = _run_ssd(*run_args, **run_kwargs)
+            except OutOfResources as error:
+                # Pinning bypasses the autotuner, which is what normally drops
+                # tiles too wide for this device's shared memory.
+                pytest.skip(f"pinned tile does not fit this device: {error}")
     assert calls[False]["scan"] and not any(calls[False]["scan"])
     assert calls[False]["state"] and not any(calls[False]["state"])
     return results, calls
