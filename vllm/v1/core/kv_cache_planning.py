@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils import vram_ledger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
@@ -1106,8 +1107,47 @@ def _max_memory_usage_bytes_from_groups(
     total_blocks = sum(
         group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
     )
+    if kv_cache_groups and vram_ledger.once("kv_groups"):
+        _log_kv_group_breakdown(vllm_config, kv_cache_groups, bytes_per_block)
 
     return bytes_per_block * total_blocks
+
+
+def _kv_group_needs(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    bytes_per_block: int,
+) -> list[tuple[KVCacheGroup, int]]:
+    """Bytes each device group contributes to a shared pool of `bytes_per_block`.
+
+    The same per-group block count `_max_memory_usage_bytes_from_groups` sums, so
+    the parts add up to that whole by construction; `host_resident` groups own
+    none of the device pool.
+    """
+    return [
+        (group, bytes_per_block * group.max_allocated_blocks_per_request(vllm_config))
+        for group in kv_cache_groups
+        if not group.host_resident
+    ]
+
+
+def _log_kv_group_breakdown(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    bytes_per_block: int,
+) -> None:
+    """One line per group, in the numbers the planner sizes the pool with."""
+    for group, need in _kv_group_needs(vllm_config, kv_cache_groups, bytes_per_block):
+        logger.info(
+            "[kv-spec] %s layers=%d block_size=%d page=%.2fMiB"
+            " blocks/req=%d need=%.3fGiB",
+            "/".join(type(spec).__name__ for spec in group.distinct_specs),
+            len(group.kv_cache_specs),
+            group.block_size,
+            group.page_size_bytes / 2**20,
+            group.max_allocated_blocks_per_request(vllm_config),
+            need / 2**30,
+        )
 
 
 def _estimate_max_model_len_from_groups(
@@ -1622,33 +1662,6 @@ def shrink_kv_cache_configs(
     reservation). Raises if max_model_len no longer fits.
     """
     builder = get_kv_cache_config_builder(vllm_config)
-    # --- kv breakdown diagnostic (vllm-side; temporary) ---
-    try:
-        import logging as _lg
-
-        _log = _lg.getLogger("vllm.kvdiag")
-        for _cfg in kv_cache_configs:
-            for _g in _cfg.kv_cache_groups:
-                _spec = _g.kv_cache_spec
-                _blk = getattr(_spec, "block_size", None)
-                _page = getattr(_spec, "page_size_bytes", None)
-                _need = _spec.max_memory_usage_bytes(vllm_config)
-                _nb = _spec.max_num_blocks_per_req(
-                    vllm_config, vllm_config.model_config.max_model_len
-                )
-                _log.warning(
-                    "[kv-spec] %s type=%s block_size=%s page=%s "
-                    "need(max_len)=%s blocks/req=%s",
-                    getattr(_g, "layer_names", ["?"])[0] if getattr(_g, "layer_names", None) else "?",
-                    type(_spec).__name__,
-                    _blk,
-                    f"{_page/2**20:.2f}MiB" if _page else None,
-                    f"{_need/2**30:.3f}GiB",
-                    _nb,
-                )
-    except Exception as _e:  # diagnostic must never break boot
-        import logging as _lg
-        _lg.getLogger("vllm.kvdiag").warning("[kv-spec] diag failed: %r", _e)
     for kv_cache_config in kv_cache_configs:
         assert num_blocks <= kv_cache_config.num_blocks
         kv_cache_config.kv_cache_tensors = [
