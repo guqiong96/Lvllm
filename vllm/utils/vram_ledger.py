@@ -66,12 +66,34 @@ def _live() -> tuple[float, float, float]:
     )
 
 
+def torch_other(total_consumed: int, weights: int, non_torch: int) -> int:
+    """The one home of "what torch grew by that is not weights or non-torch".
+
+    ``total_consumed`` is a live-memory delta, so weights and the outside-torch
+    term sit *inside* it.  Anything else in there is a torch tensor that the
+    weight-loading window never saw -- a cache the module tree holds and filled
+    at construction.  Both the boot and budget lines must use this expression.
+    """
+    return total_consumed - weights - non_torch
+
+
+def resident(live_now: float, live_baseline: float, non_torch: int) -> int:
+    """What is actually on the card now, read directly rather than chained.
+
+    ``total_consumed`` is built by adding three windows' deltas; this is the
+    same quantity read at one instant.  A gap between them is measurement error
+    in the chain, and it has to be named rather than left to land on KV.
+    """
+    return int(live_now - live_baseline) + non_torch
+
+
 def boot(
     *,
     rank: int,
     total: int,
     util: float,
     budget: int,
+    total_consumed: int,
     weights: int,
     non_torch: int,
     transient_headroom: int,
@@ -80,27 +102,43 @@ def boot(
     kv: int,
     tail: int,
     free_now: int,
+    live_baseline: float,
+    live_now: float,
 ) -> None:
-    """The static identity, plus the two checks the reader needs to do on it."""
+    """The static identity, with every term measured and KV left as the rest.
+
+    KV is what the budget has left, so it is never added in and then solved for:
+    the terms come from their own sources and a negative rest is reported as the
+    shortfall it is, which is also why auto-fit then refuses to boot.
+    """
     if not enabled():
         return
-    accounted = (
-        weights
-        + non_torch
-        + transient_headroom
-        + (cudagraphs if graphs_applied else 0)
-        + kv
-    )
-    gap = budget - accounted
+    graphs = cudagraphs if graphs_applied else 0
+    paid = total_consumed + transient_headroom + graphs
+    # The chain adds three windows' deltas; this reads what is resident now.
+    resident_now = resident(live_now, live_baseline, non_torch)
     print(
         f"[vram] boot r{rank}: total={_gib(total)} util={util:.3f} "
         f"budget={_gib(budget)} | weights={_gib(weights)} "
+        f"torch_other={_gib(torch_other(total_consumed, weights, non_torch))} "
         f"non_torch={_gib(non_torch)} act_head={_gib(transient_headroom)} "
-        f"graphs={_gib(cudagraphs)}"
-        f"{'' if graphs_applied else ' (not counted)'} kv={_gib(kv)} "
-        f"=> accounted={_gib(accounted)} unaccounted={_gib(gap)}",
+        f"graphs={_gib(graphs)}"
+        f"{'' if graphs_applied else ' (not counted)'} paid={_gib(paid)} "
+        f"=> kv_rest={_gib(budget - paid)}",
         flush=True,
     )
+    print(
+        f"[vram] boot r{rank}: resident measured={_gib(resident_now)} "
+        f"chained={_gib(total_consumed)} "
+        f"off_by={_gib(resident_now - total_consumed)}",
+        flush=True,
+    )
+    if paid > budget:
+        print(
+            f"[vram] boot r{rank}: the budget pays for nothing: non-KV terms "
+            f"exceed it by {_gib(paid - budget)}",
+            flush=True,
+        )
     print(
         f"[vram] boot r{rank}: tail(only reserve)={_gib(tail)} "
         f"free_now={_gib(free_now)}; a step needing more than tail OOMs",
@@ -239,11 +277,11 @@ def budget(
 ) -> None:
     """Split ``total_consumed`` into the parts the boot identity can name.
 
-    ``residual`` here is an identity, not a guess: ``non_torch`` is defined as
+    ``torch_other`` here is an identity, not a guess: ``non_torch`` is defined as
     the free-memory drop minus the torch-allocated growth, so
 
-        residual = total_consumed - weights - non_torch
-                 = (torch allocated growth) - weights
+        torch_other = total_consumed - weights - non_torch
+                    = (torch allocated growth) - weights
 
     i.e. torch memory that is STILL ALLOCATED when the profile ends and that
     ``weights_memory`` does not cover.  It comes straight out of the KV budget,
@@ -253,12 +291,11 @@ def budget(
         return
     if not _once(f"budget:{rank}"):
         return
-    residual = total_consumed - weights - non_torch
+    other = torch_other(total_consumed, weights, non_torch)
     print(
         f"[vram] budget r{rank}: consumed={_gib(total_consumed)} = "
         f"weights={_gib(weights)} + non_torch={_gib(non_torch)} "
-        f"+ residual={_gib(residual)}"
-        f"{'  <-- unattributed, charged against KV' if residual > _GiB // 4 else ''}",
+        f"+ torch_other={_gib(other)}",
         flush=True,
     )
     print(
@@ -286,6 +323,52 @@ def declare(name: str, tensor: object) -> None:
     _declared.append(
         (name, nbytes, tensor.data_ptr())  # type: ignore[attr-defined]
     )
+
+
+_PHASES: dict[str, tuple[float, float, float]] = {}
+_PHASE_STEPS: dict[str, int] = {}
+
+
+def phase_begin(label: str) -> None:
+    """Mark the start of one weight-loading phase (paired with phase_end)."""
+    if not enabled():
+        return
+    try:
+        _PHASES[label] = _live()
+    except Exception as e:  # a debug site must never cost the boot it is measuring
+        print(f"[vram] phase_begin: unavailable ({type(e).__name__}: {e})", flush=True)
+
+
+def phase_end(label: str, every: int = 1) -> None:
+    """One weight phase, both accounts: what torch moved and what the card moved.
+
+    ``torch`` is the live-set delta and ``card`` the free-memory drop, so
+    ``untracked`` is the part no allocator accounts for -- a raw cudaMalloc or a
+    mapping the engine never registered -- which is what later surfaces as a
+    hole in the KV budget.  ``every`` collapses a phase that repeats per tensor
+    or per module so the phase itself stays readable.
+    """
+    if not enabled():
+        return
+    try:
+        start = _PHASES.pop(label, None)
+        if start is None:
+            print(f"[vram] phase {label}: nothing marked to measure against")
+            return
+        _PHASE_STEPS[label] = _PHASE_STEPS.get(label, 0) + 1
+        if (_PHASE_STEPS[label] - 1) % max(every, 1):
+            return
+        live, reserved, free = _live()
+        torch_delta = live - start[0]
+        card_delta = start[2] - free
+        print(
+            f"[vram] phase {label} {_PHASE_STEPS[label]:3d}: torch={_gib(torch_delta)} "
+            f"card={_gib(card_delta)} untracked={_gib(card_delta - torch_delta)} "
+            f"live={_gib(live)} reserved={_gib(reserved)} free={_gib(free)}",
+            flush=True,
+        )
+    except Exception as e:  # a debug site must never cost the boot it is measuring
+        print(f"[vram] phase_end: unavailable ({type(e).__name__}: {e})", flush=True)
 
 
 _STEPS: dict[str, int] = {}

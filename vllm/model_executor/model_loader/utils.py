@@ -168,6 +168,8 @@ def process_weights_after_loading(
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it
 
+    from vllm.utils import vram_ledger
+    vram_ledger.phase_begin("process")
     for name, module in model.__dict__.get("_ckpt_modules") or model.named_modules():
         if isinstance(module, RoutedExperts) and not getattr(module, "process_lk_moe_already_called", False):
             module.process_weights_after_loading()
@@ -220,6 +222,7 @@ def process_weights_after_loading(
             module.clean_weights_after_loading() 
             setattr(module, "process_lk_moe_already_called", True)
 
+    vram_ledger.phase_end("process")
     finalize_model_weights(model, target_device)
 
     # Last, once every bulk loader is done: the weights the main sweep skipped
