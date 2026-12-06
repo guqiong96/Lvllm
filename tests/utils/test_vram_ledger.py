@@ -88,38 +88,6 @@ def test_owners_names_holders_and_leaves_the_rest_unowned(ledger_on):
     del step_buf, draft_hidden, model_weight, stray, runner
 
 
-def test_budget_residual_is_an_identity_with_a_quiet_small_case(ledger_on):
-    GiB = 1024**3
-
-    def run(consumed, weights, non_torch):
-        out = io.StringIO()
-        vram_ledger._seen.clear()
-        with contextlib.redirect_stdout(out):
-            vram_ledger.budget(
-                rank=0,
-                total_consumed=consumed * GiB,
-                weights=weights * GiB,
-                non_torch=non_torch * GiB,
-                headroom=1 * GiB,
-                cudagraphs=0,
-                requested=14 * GiB,
-                kv=2 * GiB,
-                live_baseline=1 * GiB,
-                live_now=(weights + 3) * GiB,
-            )
-        return out.getvalue()
-
-    big = run(consumed=12, weights=7, non_torch=1)
-    assert "residual=4.00" in big, big
-    assert "unattributed" in big, big
-
-    # Control: the marker must stay off when nothing is unattributed, otherwise
-    # the warning line says nothing.
-    small = run(consumed=8, weights=7, non_torch=1)
-    assert "residual=0.00" in small, small
-    assert "unattributed" not in small, small
-
-
 def test_sites_are_silent_without_the_env(monkeypatch):
     monkeypatch.delenv("LK_VRAM_LEDGER", raising=False)
     vram_ledger._seen.clear()

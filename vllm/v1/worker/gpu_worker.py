@@ -904,35 +904,17 @@ class Worker(WorkerBase):
             total=self.init_snapshot.total_memory,
             util=self.cache_config.resolved_gpu_memory_utilization,
             budget=self.requested_memory,
-            total_consumed=profile_result.total_consumed,
+            resident=profile_result.total_consumed,
             weights=profile_result.weights_memory,
-            non_torch=profile_result.non_torch_increase,
+            external=profile_result.non_torch_increase,
             transient_headroom=profile_result.transient_peak_headroom,
             cudagraphs=cudagraph_memory_estimate,
-            # Upstream folds the opt-in gate into the estimate itself, so a
-            # nonzero estimate is exactly "the estimate was applied".
-            graphs_applied=bool(cudagraph_memory_estimate),
-            kv=self.available_kv_cache_memory_bytes,
             tail=unrequested_memory,
             free_now=free_gpu_memory,
             live_baseline=profile_result.before_create.torch_allocated,
             live_now=profile_result.after_profile.torch_allocated,
+            runner=self.model_runner,
         )
-        vram_ledger.budget(
-            rank=getattr(self, "rank", 0),
-            total_consumed=profile_result.total_consumed,
-            weights=profile_result.weights_memory,
-            non_torch=profile_result.non_torch_increase,
-            headroom=profile_result.transient_peak_headroom,
-            cudagraphs=cudagraph_memory_estimate,
-            requested=self.requested_memory,
-            kv=self.available_kv_cache_memory_bytes,
-            live_baseline=profile_result.before_create.torch_allocated,
-            live_now=profile_result.after_profile.torch_allocated,
-        )
-        # Names the residual above. Costs one gc walk of the worker process, so
-        # it only runs under LK_VRAM_LEDGER=1.
-        vram_ledger.owners(self.model_runner)
         vram_ledger.ownership(
             model=getattr(self.model_runner, "model", None),
             speculator=getattr(self.model_runner, "speculator", None),

@@ -66,25 +66,27 @@ def _live() -> tuple[float, float, float]:
     )
 
 
-def torch_other(total_consumed: int, weights: int, non_torch: int) -> int:
-    """The one home of "what torch grew by that is not weights or non-torch".
+_UNDECLARED_LIMIT = 1024**3 // 10
 
-    ``total_consumed`` is a live-memory delta, so weights and the outside-torch
-    term sit *inside* it.  Anything else in there is a torch tensor that the
-    weight-loading window never saw -- a cache the module tree holds and filled
-    at construction.  Both the boot and budget lines must use this expression.
+
+def torch_other(live_now: float, live_baseline: float, weights: int) -> int:
+    """Resident torch memory that is not weights -- one expression, one home.
+
+    The loading window is the only thing that calls a tensor a weight, so a cache
+    a module fills at construction is torch memory yet no weight, and it comes
+    straight out of what KV may use.
     """
-    return total_consumed - weights - non_torch
+    return int(live_now - live_baseline) - weights
 
 
-def resident(live_now: float, live_baseline: float, non_torch: int) -> int:
-    """What is actually on the card now, read directly rather than chained.
+def undeclared(resident: int, weights: int, other: int, external: int) -> int:
+    """The one unknown this account allows, and it is asserted small.
 
-    ``total_consumed`` is built by adding three windows' deltas; this is the
-    same quantity read at one instant.  A gap between them is measurement error
-    in the chain, and it has to be named rather than left to land on KV.
+    ``resident`` is what one free-memory window lost, so whatever its terms do
+    not name is reservation the engine never asked for -- allocator fragments or
+    pool mappings.  It is reported as its own term and never folded into KV.
     """
-    return int(live_now - live_baseline) + non_torch
+    return resident - weights - other - external
 
 
 def boot(
@@ -93,44 +95,38 @@ def boot(
     total: int,
     util: float,
     budget: int,
-    total_consumed: int,
+    resident: int,
     weights: int,
-    non_torch: int,
+    external: int,
     transient_headroom: int,
     cudagraphs: int,
-    graphs_applied: bool,
-    kv: int,
     tail: int,
     free_now: int,
     live_baseline: float,
     live_now: float,
+    runner: object = None,
 ) -> None:
-    """The static identity, with every term measured and KV left as the rest.
+    """One instant, one subtracted term, KV left as what the budget spares.
 
-    KV is what the budget has left, so it is never added in and then solved for:
-    the terms come from their own sources and a negative rest is reported as the
-    shortfall it is, which is also why auto-fit then refuses to boot.
+    Every term is read, none is solved for: ``resident`` is the card's own
+    free-memory delta and contains the rest, so KV cannot drift negative because
+    some bytes were counted in two decompositions.
     """
     if not enabled():
         return
-    graphs = cudagraphs if graphs_applied else 0
-    paid = total_consumed + transient_headroom + graphs
-    # The chain adds three windows' deltas; this reads what is resident now.
-    resident_now = resident(live_now, live_baseline, non_torch)
+    other = torch_other(live_now, live_baseline, weights)
+    unknown = undeclared(resident, weights, other, external)
+    paid = resident + transient_headroom + cudagraphs
     print(
         f"[vram] boot r{rank}: total={_gib(total)} util={util:.3f} "
-        f"budget={_gib(budget)} | weights={_gib(weights)} "
-        f"torch_other={_gib(torch_other(total_consumed, weights, non_torch))} "
-        f"non_torch={_gib(non_torch)} act_head={_gib(transient_headroom)} "
-        f"graphs={_gib(graphs)}"
-        f"{'' if graphs_applied else ' (not counted)'} paid={_gib(paid)} "
-        f"=> kv_rest={_gib(budget - paid)}",
+        f"budget={_gib(budget)} | resident={_gib(resident)} = "
+        f"weights={_gib(weights)} + torch_other={_gib(other)} + "
+        f"external={_gib(external)} + undeclared={_gib(unknown)}",
         flush=True,
     )
     print(
-        f"[vram] boot r{rank}: resident measured={_gib(resident_now)} "
-        f"chained={_gib(total_consumed)} "
-        f"off_by={_gib(resident_now - total_consumed)}",
+        f"[vram] boot r{rank}: act_head={_gib(transient_headroom)} "
+        f"graphs={_gib(cudagraphs)} paid={_gib(paid)} => kv={_gib(budget - paid)}",
         flush=True,
     )
     if paid > budget:
@@ -139,6 +135,13 @@ def boot(
             f"exceed it by {_gib(paid - budget)}",
             flush=True,
         )
+    if unknown > _UNDECLARED_LIMIT:
+        print(
+            f"[vram] boot r{rank}: {_gib(unknown)} is on the card that no term "
+            f"names; this is held memory, not a KV budget",
+            flush=True,
+        )
+        owners(runner, label=f"undeclared:{rank}")
     print(
         f"[vram] boot r{rank}: tail(only reserve)={_gib(tail)} "
         f"free_now={_gib(free_now)}; a step needing more than tail OOMs",
@@ -260,51 +263,6 @@ def ownership(*, model: object, speculator: object, weights: int, rank: int) -> 
             print(f"[vram] held {name}: {_gib(size)}", flush=True)
     except Exception as e:
         print(f"[vram] ownership: unavailable ({type(e).__name__}: {e})", flush=True)
-
-
-def budget(
-    *,
-    rank: int,
-    total_consumed: int,
-    weights: int,
-    non_torch: int,
-    headroom: int,
-    cudagraphs: int,
-    requested: int,
-    kv: int,
-    live_baseline: float,
-    live_now: float,
-) -> None:
-    """Split ``total_consumed`` into the parts the boot identity can name.
-
-    ``torch_other`` here is an identity, not a guess: ``non_torch`` is defined as
-    the free-memory drop minus the torch-allocated growth, so
-
-        torch_other = total_consumed - weights - non_torch
-                    = (torch allocated growth) - weights
-
-    i.e. torch memory that is STILL ALLOCATED when the profile ends and that
-    ``weights_memory`` does not cover.  It comes straight out of the KV budget,
-    which is why a boot can offer far less KV than util appears to allow.
-    """
-    if not enabled():
-        return
-    if not _once(f"budget:{rank}"):
-        return
-    other = torch_other(total_consumed, weights, non_torch)
-    print(
-        f"[vram] budget r{rank}: consumed={_gib(total_consumed)} = "
-        f"weights={_gib(weights)} + non_torch={_gib(non_torch)} "
-        f"+ torch_other={_gib(other)}",
-        flush=True,
-    )
-    print(
-        f"[vram] budget r{rank}: torch live {_gib(live_baseline)} -> {_gib(live_now)} "
-        f"(growth={_gib(live_now - live_baseline)}, weights={_gib(weights)}) "
-        f"| headroom={_gib(headroom)} graphs={_gib(cudagraphs)} kv={_gib(kv)} "
-        f"of budget={_gib(requested)}",
-        flush=True,
-    )
 
 
 _declared: list[tuple[str, int, int]] = []
@@ -438,8 +396,14 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
             try:
                 # Only CUDA tensors may claim a name here: a pinned host
                 # parameter would put an impossible number on a CUDA row.
-                if getattr(tensor, "is_cuda", False):
-                    held[ptr()] = name
+                if not getattr(tensor, "is_cuda", False):
+                    return
+                held[ptr()] = name
+                # Name the storage too: gc often reaches an anonymous view first,
+                # and only the holder can say who booked those bytes.
+                storage = getattr(tensor, "untyped_storage", None)
+                if callable(storage):
+                    held[storage().data_ptr()] = name
             except Exception:
                 pass
 
@@ -497,6 +461,9 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
     # the card for quantized/lazily-sharded params; only storage size sums.
     seen: set[int] = set()
     virtual: dict[str, int] = {}
+    # Two passes: stamping the first object gc reaches -- often a temporary no
+    # module holds -- made module-held weights print as "unowned" as well.
+    named: dict[int, tuple] = {}
     for obj in gc.get_objects():
         try:
             if not isinstance(obj, torch.Tensor) or obj.is_meta or not obj.is_cuda:
@@ -506,15 +473,20 @@ def _owners_inner(runner: object, *, min_mib: int, top: int) -> None:
             storage = obj.untyped_storage()
             skey = storage.data_ptr()
             size = storage.size()
-            name = held.get(obj.data_ptr(), "unowned")
-            key = (tuple(obj.shape), str(obj.dtype), name, str(obj.device))
+            name = held.get(obj.data_ptr()) or held.get(skey)
         except Exception:
             continue
-        if skey in seen:
-            continue
-        seen.add(skey)
+        found = named.get(skey)
+        if found is None:
+            seen.add(skey)
+            named[skey] = (size, obj, name)
+        elif name is not None and found[2] is None:
+            named[skey] = (found[0], obj, name)
+    for size, obj, holder in named.values():
+        name = holder or "unowned"
         if size < floor:
             continue
+        key = (tuple(obj.shape), str(obj.dtype), name, str(obj.device))
         row = buckets.setdefault(key, [0, 0])
         row[0] += 1
         row[1] += size
