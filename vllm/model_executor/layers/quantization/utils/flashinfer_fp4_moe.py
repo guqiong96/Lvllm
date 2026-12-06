@@ -505,6 +505,15 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     else:
         a13_scale = a13_scale.max(dim=1).values.to(torch.float32)
 
+    # Align once for every FI/CUTLASS NVFP4 MoE backend: the swizzled block scales
+    # follow a 128-row SF atom, so gated needs I%64 and non-gated I%128.
+    min_alignment = 64 if is_gated else 128
+    w13, w13_scale, w2, w2_scale, padded_intermediate = align_fp4_moe_weights_for_fi(
+        w13, w13_scale, w2, w2_scale, is_act_and_mul, min_alignment
+    )
+    # Wrappers built later take the GEMM shape from moe_config; keep it in sync.
+    layer.moe_config.intermediate_size_per_partition = padded_intermediate
+
     # Shuffle weights and scales for FI TRTLLM NVFP4 MoE kernels.
     if backend == NvFp4MoeBackend.FLASHINFER_TRTLLM:
         w13, w13_scale, w2, w2_scale, padded_hidden = align_fp4_moe_hidden_dim_for_fi(
@@ -517,21 +526,6 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
         if layer.moe_config.hidden_dim_unpadded is None:
             layer.moe_config.hidden_dim_unpadded = layer.moe_config.hidden_dim
         layer.moe_config.hidden_dim = padded_hidden
-
-        # Align weights for FI NVFP4 MoE kernels.
-        # FlashInfer's TRT-LLM block-scale shuffle asserts the gate/up row dim
-        # (= up_mult * padded_intermediate, up_mult=2 when gated) is a multiple of
-        # 128. So gated needs padded_intermediate % 64 (2*64=128); the old value 16
-        # left 2*intermediate a multiple of only 32, so an NVFP4 MoE whose rank-local
-        # intermediate is not 128-aligned at TP>1 (e.g. Gemma-4-26B-A4B at tp4) hit
-        # `assert M % 128 == 0`. Padded rows are zero -> outputs unchanged.
-        min_alignment = 64 if is_gated else 128
-        w13, w13_scale, w2, w2_scale, padded_intermediate = (
-            align_fp4_moe_weights_for_fi(
-                w13, w13_scale, w2, w2_scale, is_act_and_mul, min_alignment
-            )
-        )
-        layer.moe_config.intermediate_size_per_partition = padded_intermediate
 
         w13, w13_scale, w2, w2_scale = prepare_static_weights_for_trtllm_fp4_moe(
             w13,
@@ -546,20 +540,6 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     else:
         # Swizzle the block scales for other FI NVFP4 MoE kernels.
         w13_scale = swizzle_blockscale(w13_scale)
-
-        # Apply padding if needed.
-        pad_size = w13_scale.size(1) - w13.size(1)
-        if pad_size > 0:
-            if is_act_and_mul:
-                raise NotImplementedError(
-                    "Intermediate size padding for w1 and w3, for %s "
-                    "NvFp4 backend, but this is not currently supported",
-                    backend.value,
-                )
-            w13 = torch.nn.functional.pad(w13, (0, 0, 0, pad_size))
-            w2 = torch.nn.functional.pad(w2, (0, pad_size // 2, 0, 0))
-            w2_scale = torch.nn.functional.pad(w2_scale, (0, pad_size // 16))
-
         w2_scale = swizzle_blockscale(w2_scale)
 
     return w13, w13_scale, w13_scale_2, a13_scale, w2, w2_scale, w2_scale_2, a2_scale
