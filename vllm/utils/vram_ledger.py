@@ -53,16 +53,18 @@ def _gib(value: float) -> str:
     return f"{value / _GiB:.2f}"
 
 
-def _live() -> tuple[float, float, float]:
-    """(allocated, reserved, peak_allocated) in GiB, torch's own view."""
+def _live() -> tuple[float, float, float, float]:
+    """(allocated, reserved, peak_allocated, free) in GiB, torch's own view."""
     import torch
 
     if not torch.cuda.is_available():
-        return (0.0, 0.0, 0.0)
+        return (0.0, 0.0, 0.0, 0.0)
+    free, _total = torch.cuda.mem_get_info()
     return (
         torch.cuda.memory_allocated() / _GiB,
         torch.cuda.memory_reserved() / _GiB,
         torch.cuda.max_memory_allocated() / _GiB,
+        free / _GiB,
     )
 
 
@@ -183,7 +185,7 @@ def dummy(
     import torch
 
     q = 1 if uniform_decode else tokens
-    alloc, res, peak = _live()
+    alloc, res, peak, _ = _live()
     print(
         f"[vram] dummy: rows={tokens} profile={is_profile} "
         f"uniform={uniform_decode} query_len={q} "
@@ -292,7 +294,7 @@ def declare(name: str, tensor: object) -> None:
     )
 
 
-_PHASES: dict[str, tuple[float, float, float]] = {}
+_PHASES: dict[str, tuple[float, float, float, float]] = {}
 _PHASE_STEPS: dict[str, int] = {}
 
 
@@ -325,13 +327,13 @@ def phase_end(label: str, every: int = 1) -> None:
         _PHASE_STEPS[label] = _PHASE_STEPS.get(label, 0) + 1
         if (_PHASE_STEPS[label] - 1) % max(every, 1):
             return
-        live, reserved, free = _live()
+        live, reserved, peak, free = _live()
         torch_delta = live - start[0]
-        card_delta = start[2] - free
+        card_delta = start[3] - free
         print(
-            f"[vram] phase {label} {_PHASE_STEPS[label]:3d}: torch={_gib(torch_delta)} "
-            f"card={_gib(card_delta)} untracked={_gib(card_delta - torch_delta)} "
-            f"live={_gib(live)} reserved={_gib(reserved)} free={_gib(free)}",
+            f"[vram] phase {label} {_PHASE_STEPS[label]:3d}: torch={torch_delta:.2f} "
+            f"card={card_delta:.2f} untracked={card_delta - torch_delta:.2f} "
+            f"live={live:.2f} peak={peak:.2f} free={free:.2f}",
             flush=True,
         )
     except Exception as e:  # a debug site must never cost the boot it is measuring
@@ -616,7 +618,7 @@ def step(*, tokens: int, seq_max: int | None, tag: str = "") -> None:
         return
     if not _once(f"step:{tokens}"):
         return
-    alloc, res, peak = _live()
+    alloc, res, peak, _ = _live()
     print(
         f"[vram] step: rows={tokens} seq_max={seq_max if seq_max is not None else '?'}"
         f"{(' ' + tag) if tag else ''} "

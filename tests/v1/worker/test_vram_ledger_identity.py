@@ -284,3 +284,25 @@ def test_the_suggestion_and_the_allocation_quote_the_same_sum():
         cudagraphs=2 * GIB,
     )
     assert to_requested - doubled[1] == GIB, "graphs must be counted exactly once"
+
+
+def _phase(ledger, monkeypatch, capsys, before, after):
+    monkeypatch.setattr(vram_ledger, "_live", iter((before, after)).__next__)
+    ledger.phase_begin("create")
+    ledger.phase_end("create")
+    return capsys.readouterr().out
+
+
+def test_a_phase_that_only_grew_torch_reports_nothing_extra(ledger_on, monkeypatch, capsys):
+    # allocated, reserved, peak, free
+    out = _phase(ledger_on, monkeypatch, capsys, (1.0, 1.0, 1.0, 9.0), (3.0, 4.0, 3.0, 7.0))
+    assert "torch=2.00" in out
+    assert "card=2.00" in out, out
+    assert "untracked=0.00" in out
+
+
+def test_a_phase_losing_card_memory_torch_never_held_is_named(ledger_on, monkeypatch, capsys):
+    out = _phase(ledger_on, monkeypatch, capsys, (1.0, 1.0, 1.0, 9.0), (2.0, 2.0, 2.0, 6.0))
+    assert "torch=1.00" in out
+    assert "card=3.00" in out
+    assert "untracked=2.00" in out
