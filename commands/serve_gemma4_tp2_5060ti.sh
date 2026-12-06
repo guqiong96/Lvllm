@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # gemma4_tp2_5060ti — lvllm mirror of launch/sglang_serve_gemma4_tp2_5060ti.sh (lsglang 1.7.5).
 #
-# --max-model-len=-1 auto-fits, but this recipe does not boot yet: the piecewise
-# backend asserts on shape 32768 (= 4096 tokens x top_k 8) against range (1,4096).
+# --max-model-len=-1 auto-fits: KV 314,610 tokens at 262,144 context, 4.17 GiB/rank.
+# Gate answers Paris but prose ppl is 550 here and 1509 on lsglang: not lvllm-only.
 #
 # Mapped: sleep-on-idle -> --enable-sleep-mode, cuda-graph-backend-prefill
 # disabled -> FULL_DECODE_ONLY, moe-runner-backend -> the default LK_Moe path.
