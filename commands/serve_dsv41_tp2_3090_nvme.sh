@@ -2,7 +2,7 @@
 # dsv41_tp2_3090_nvme — lvllm mirror of launch/sglang_serve_dsv41_tp2_3090_nvme.sh (lsglang 1.7.3).
 #
 # Flags are the vLLM spellings of the sglang reference knobs; budgets are
-# copied verbatim. Pin --max-model-len: auto-fit (-1) will not fit here.
+# copied verbatim. --max-model-len=-1 auto-fits; never booted on 3090.
 
 export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_dsv41_tp2_3090_nvme.log
