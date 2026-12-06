@@ -8,12 +8,14 @@ count twice and print a negative cache, so nothing here accepts a derived term.
 """
 
 import re
+from types import SimpleNamespace
 
 import pytest
 
-from vllm.utils import vram_ledger
+from vllm.utils import vram_contract, vram_ledger
 
 GIB = 1024**3
+MIB = 1024**2
 # The worker starts with the CUDA context on the card: a baseline of zero would
 # let a term that forgot to subtract it pass.
 BASELINE = GIB // 4
@@ -24,10 +26,21 @@ RESIDENT = re.compile(
     r" \+ undeclared=(?P<undeclared>-?[\d.]+)"
 )
 SPEND = re.compile(
-    r"act_head=(?P<headroom>[\d.]+) graphs=(?P<graphs>[\d.]+)"
+    r"headroom=(?P<headroom>[\d.]+) \(observed=(?P<observed>[\d.]+)"
+    r" declared=(?P<declared>[\d.]+)\) graphs=(?P<graphs>[\d.]+)"
     r" paid=(?P<paid>[\d.]+) => kv=(?P<kv>-?[\d.]+)"
 )
 BUDGET = re.compile(r"budget=(?P<budget>[\d.]+)")
+
+
+def _config(*, length=262144, reqs=2, backend="auto", dcp=1):
+    """A config carrying only what the contract reads, and nothing else."""
+    return SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=length),
+        scheduler_config=SimpleNamespace(max_num_seqs=reqs),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        kernel_config=SimpleNamespace(sparse_indexer_topk_backend=backend),
+    )
 
 
 @pytest.fixture
@@ -56,9 +69,11 @@ def _boot(
     weights,
     external,
     headroom,
+    declared=None,
     growth_beyond_weights=0,
 ):
-    """One boot, all inputs as the worker hands them over."""
+    """One boot, with headroom combined the way the worker combines it."""
+    promised = GIB if declared is None else declared
     ledger.boot(
         rank=0,
         total=16 * GIB,
@@ -67,7 +82,9 @@ def _boot(
         resident=resident,
         weights=weights,
         external=external,
-        transient_headroom=headroom,
+        transient_headroom=max(headroom, promised),
+        observed_headroom=headroom,
+        declared_headroom=promised,
         cudagraphs=0,
         tail=0,
         free_now=0,
@@ -78,13 +95,10 @@ def _boot(
 
 
 def _shown(out: str) -> dict[str, float]:
-    found = RESIDENT.search(out) and SPEND.search(out) and BUDGET.search(out)
-    assert found, f"the account did not print:\n{out}"
+    assert RESIDENT.search(out) and SPEND.search(out) and BUDGET.search(out), out
     terms: dict[str, float] = {}
     for pattern in (RESIDENT, SPEND, BUDGET):
-        terms.update(
-            {k: float(v) for k, v in pattern.search(out).groupdict().items()}
-        )
+        terms.update({k: float(v) for k, v in pattern.search(out).groupdict().items()})
     return terms
 
 
@@ -132,13 +146,61 @@ def test_a_small_unknown_does_not_cost_a_heap_walk(ledger_on, walks, capsys):
         ledger_on,
         capsys,
         budget=14 * GIB,
-        resident=7 * GIB + 1024**2,
+        resident=7 * GIB + MIB,
         weights=4 * GIB,
-        external=3 * GIB + 1024**2,
+        external=3 * GIB + MIB,
         headroom=GIB,
     )
     assert _shown(out)["undeclared"] == pytest.approx(0.0, abs=0.01)
     assert not walks, "a healthy boot must not pay for a gc walk"
+
+
+def test_a_declaration_larger_than_the_step_costs_kv_exactly(ledger_on, capsys):
+    """A context-scaled promise the step never showed must come out of KV whole."""
+    seen = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=3 * GIB + MIB,
+        headroom=GIB,
+    )
+    capsys.readouterr()
+    promised = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=3 * GIB + MIB,
+        headroom=GIB,
+        declared=4 * GIB,
+    )
+    before, after = _shown(seen)["kv"], _shown(promised)["kv"]
+    assert _shown(promised)["headroom"] == pytest.approx(4.0, abs=0.01)
+    assert before - after == pytest.approx(3.0, abs=0.01)
+
+
+def test_headroom_below_the_terms_it_takes_the_larger_of_is_a_bug(ledger_on, capsys):
+    with pytest.raises(AssertionError):
+        ledger_on.boot(
+            rank=0,
+            total=16 * GIB,
+            util=0.9,
+            budget=14 * GIB,
+            resident=8 * GIB,
+            weights=4 * GIB,
+            external=3 * GIB + MIB,
+            transient_headroom=GIB,
+            observed_headroom=GIB,
+            declared_headroom=6 * GIB,
+            cudagraphs=0,
+            tail=0,
+            free_now=0,
+            live_baseline=BASELINE,
+            live_now=BASELINE + 4 * GIB,
+        )
 
 
 def test_an_overpaid_budget_states_the_shortfall(ledger_on, capsys):
@@ -155,6 +217,47 @@ def test_an_overpaid_budget_states_the_shortfall(ledger_on, capsys):
 
 
 def test_torch_other_is_the_growth_beyond_weights(ledger_on):
-    assert (
-        vram_ledger.torch_other(BASELINE + 6 * GIB, BASELINE, 4 * GIB) == 2 * GIB
+    assert vram_ledger.torch_other(BASELINE + 6 * GIB, BASELINE, 4 * GIB) == 2 * GIB
+
+
+def test_a_longer_context_never_asks_for_less_headroom(monkeypatch):
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    sizes = [
+        vram_contract.declared_peak_bytes(_config(length=length, reqs=512))
+        for length in (1024, 32768, 262144, 1048576)
+    ]
+    assert sizes == sorted(sizes)
+    assert sizes[0] == 512 * MIB * 2, "the prefill budget is the floor"
+    assert sizes[-1] == 2048 * MIB * 2, "the decode budget is the ceiling"
+    # Two requests at a long context never fill the decode budget: rows bound it.
+    assert vram_contract.declared_peak_bytes(
+        _config(length=1048576, reqs=2)
+    ) == 512 * MIB * 2
+
+
+def test_the_fp32_read_is_the_only_reason_for_a_second_buffer(monkeypatch):
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    double = vram_contract.declared_peak_bytes(_config(length=262144, backend="auto"))
+    single = vram_contract.declared_peak_bytes(
+        _config(length=262144, backend="deep_select", dcp=1)
     )
+    assert double == 2 * single
+
+
+def test_the_contract_reads_the_budgets_the_kernels_enforce(monkeypatch):
+    """Setting the kernels' own budgets must move the contract, or it is a guess."""
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "128")
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "256")
+    shown = vram_contract.declared_peak_bytes(_config(length=1024, reqs=2))
+    assert shown == 128 * MIB * 2
+
+
+def test_headroom_is_the_larger_of_the_step_and_the_promise(monkeypatch):
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    config = _config(length=262144)
+    promised = vram_contract.declared_peak_bytes(config)
+    assert vram_contract.headroom_bytes(4 * promised, config) == 4 * promised
+    assert vram_contract.headroom_bytes(promised // 4, config) == promised

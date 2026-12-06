@@ -101,7 +101,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils import vram_ledger
+from vllm.utils import vram_contract, vram_ledger
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -887,14 +887,19 @@ class Worker(WorkerBase):
             )
 
         self.total_consumed = profile_result.total_consumed
-        self.peak_activation_memory = (
-            profile_result.transient_peak_headroom + cudagraph_memory_estimate
+        # One profiled step cannot show a buffer whose size a byte budget sets by
+        # context length, so headroom is the larger of the step and the promise.
+        self.declared_peak_bytes = vram_contract.declared_peak_bytes(self.vllm_config)
+        self.headroom_bytes = vram_contract.headroom_bytes(
+            profile_result.transient_peak_headroom, self.vllm_config
         )
+        self.peak_activation_memory = self.headroom_bytes + cudagraph_memory_estimate
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
 
         self.available_kv_cache_memory_bytes = (
             self.requested_memory
-            - profile_result.non_kv_cache_memory
+            - profile_result.total_consumed
+            - self.headroom_bytes
             - cudagraph_memory_estimate
         )
 
@@ -907,7 +912,9 @@ class Worker(WorkerBase):
             resident=profile_result.total_consumed,
             weights=profile_result.weights_memory,
             external=profile_result.non_torch_increase,
-            transient_headroom=profile_result.transient_peak_headroom,
+            transient_headroom=self.headroom_bytes,
+            observed_headroom=profile_result.transient_peak_headroom,
+            declared_headroom=self.declared_peak_bytes,
             cudagraphs=cudagraph_memory_estimate,
             tail=unrequested_memory,
             free_now=free_gpu_memory,

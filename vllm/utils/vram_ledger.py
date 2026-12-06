@@ -99,6 +99,8 @@ def boot(
     weights: int,
     external: int,
     transient_headroom: int,
+    observed_headroom: int,
+    declared_headroom: int,
     cudagraphs: int,
     tail: int,
     free_now: int,
@@ -125,10 +127,17 @@ def boot(
         flush=True,
     )
     print(
-        f"[vram] boot r{rank}: act_head={_gib(transient_headroom)} "
-        f"graphs={_gib(cudagraphs)} paid={_gib(paid)} => kv={_gib(budget - paid)}",
+        f"[vram] boot r{rank}: headroom={_gib(transient_headroom)}"
+        f" (observed={_gib(observed_headroom)}"
+        f" declared={_gib(declared_headroom)})"
+        f" graphs={_gib(cudagraphs)} paid={_gib(paid)}"
+        f" => kv={_gib(budget - paid)}",
         flush=True,
     )
+    assert (
+        transient_headroom >= observed_headroom
+        and transient_headroom >= declared_headroom
+    ), "headroom must not be below either term it takes the larger of"
     if paid > budget:
         print(
             f"[vram] boot r{rank}: the budget pays for nothing: non-KV terms "
