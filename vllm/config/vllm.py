@@ -3004,8 +3004,13 @@ class VllmConfig:
         compilation_config = self.compilation_config
         computed_compile_ranges_endpoints = []
 
-        # The upper bound of the compile ranges is the max_num_batched_tokens.
-        compile_range_end = self.scheduler_config.max_num_batched_tokens
+        # The bound is the width ONE forward carries: a super-chunk prefill runs
+        # wider than the scheduler's inner width, and the dummy run proves it.
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
+        compile_range_end = get_forward_token_width(
+            self.scheduler_config.max_num_batched_tokens
+        )
         if compile_range_end is not None:
             computed_compile_ranges_endpoints.append(compile_range_end)
 
