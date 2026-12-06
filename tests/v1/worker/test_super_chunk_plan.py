@@ -184,6 +184,35 @@ def test_slices_tile_each_request_and_chain_its_prefix():
             assert end == start
 
 
+def _cm_with_positions(qlen, ctx):
+    """A parent whose positions are each token's own, not its packed index."""
+    cm = _cm(qlen, ctx)
+    pos = [prefix + i for prefix, length in zip(ctx, qlen) for i in range(int(length))]
+    return dataclasses.replace(cm, positions=torch.tensor(pos))
+
+
+def test_a_request_ropes_the_same_rows_alone_and_beside_a_neighbour():
+    qlen, prefix = 3000, 64
+    alone = _cm_with_positions([qlen], [prefix])
+    packed = _cm_with_positions([600, qlen], [7, prefix])
+    alone_plan = plan_from_num_scheduled_tokens([qlen], 1024)
+    packed_plan = plan_from_num_scheduled_tokens([600, qlen], 1024)
+    # The neighbour's 600 rows must leave this request's windows alone.
+    assert [hi - lo for lo, hi in packed_plan[1:]] == [hi - lo for lo, hi in alone_plan]
+    for (alo, ahi), (plo, phi) in zip(alone_plan, packed_plan[1:]):
+        a = narrow_common_attn_metadata(alone, alo, ahi)
+        p = narrow_common_attn_metadata(packed, plo, phi)
+        assert a.positions.tolist() == p.positions.tolist()
+        assert a.seq_lens.tolist() == p.seq_lens.tolist()
+
+
+def test_a_child_roping_the_packed_axis_front_fails_the_contract_above():
+    packed = _cm_with_positions([600, 3000], [7, 64])
+    child = narrow_common_attn_metadata(packed, 1624, 2648)
+    from_front = packed.positions[: child.positions.numel()]
+    assert from_front.tolist() != child.positions.tolist()
+
+
 def test_slice_forward_context_cuts_every_layer():
     class Md:
         def __init__(self, n):
