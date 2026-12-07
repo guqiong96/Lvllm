@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""A prefill chunk chosen by the token budget alone can be block-infeasible.
+
+Fine-grained groups (small sliding-window block sizes) charge block cost per
+token, so a chunk that spans the whole prompt can need more blocks than the
+pool has while a smaller chunk of the same prompt fits. Two things hid that:
+the probe that finds a feasible width ran only on requests already being
+chunked, and it asked the admission question (`apply_admission_cap=True`)
+rather than the per-step allocation question, so with a group that answers
+admission with a window-bounded reservation it reported every width feasible.
+
+Shape: one sliding-window group, block 8, window 256, pool 200 blocks, a
+2000-token prompt, and a token budget of 2048 so the budget asks for the whole
+prompt in one step. Admission passes on the window; only the per-step demand of
+the whole prompt is out of reach.
+"""
+
+import pytest
+import torch
+
+from tests.v1.core.utils import (
+    create_requests,
+    create_scheduler,
+    new_sliding_window_layer,
+)
+from vllm.v1.outputs import ModelRunnerOutput
+
+pytestmark = pytest.mark.cpu_test
+
+BLOCK = 8
+WINDOW = 256
+BUDGET = 2048
+PROMPT = 2000
+NUM_BLOCKS = 200
+# Every BLOCK tokens of this group cost one block, so the pool pays for at most
+# this many rows in one step.
+FEASIBLE = NUM_BLOCKS * BLOCK
+
+
+def _window_resident_admission(scheduler):
+    """Have the group answer admission with the blocks its window keeps
+    resident, as a recycling-aware sliding-window manager does.
+    """
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    resident = (WINDOW + BLOCK - 1) // BLOCK
+
+    def get_num_blocks_to_reserve(request_id: str, num_tokens: int) -> int:
+        return resident
+
+    manager.get_num_blocks_to_reserve = get_num_blocks_to_reserve
+
+
+def _make_scheduler():
+    layer = new_sliding_window_layer(
+        sliding_window=WINDOW,
+        block_size=BLOCK,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    return create_scheduler(
+        num_blocks=NUM_BLOCKS,
+        block_size=BLOCK,
+        max_num_batched_tokens=BUDGET,
+        max_model_len=BUDGET,
+        kv_cache_layer_config=layer,
+    )
+
+
+def _model_output(req_id):
+    """An intermediate prefill chunk samples nothing."""
+    return ModelRunnerOutput(req_ids=[req_id], sampled_token_ids=[[]])
+
+
+def test_a_whole_prompt_chunk_is_shrunk_not_refused():
+    """The budget's whole-prompt width must be narrowed to what the pool can
+    pay for, not handed back as nothing to schedule."""
+    scheduler = _make_scheduler()
+    _window_resident_admission(scheduler)
+    (req,) = create_requests(num_requests=1, num_tokens=PROMPT, block_size=BLOCK)
+    scheduler.add_request(req)
+
+    out = scheduler.schedule()
+    assert out.total_num_scheduled_tokens > 0, (
+        "an infeasible whole-prompt chunk was retried instead of shrunk: the "
+        "step scheduled nothing and the request cannot advance"
+    )
+    # The widest the pool can pay for, not a token shaved off a feasible chunk.
+    assert FEASIBLE - 2 * BLOCK <= out.num_scheduled_tokens[req.request_id] <= FEASIBLE
+
+
+def test_the_next_chunk_of_that_prompt_is_admitted_too():
+    """Shrinking has to keep the prompt moving: shrinking once and then
+    starving is the same livelock one step later."""
+    scheduler = _make_scheduler()
+    _window_resident_admission(scheduler)
+    (req,) = create_requests(num_requests=1, num_tokens=PROMPT, block_size=BLOCK)
+    scheduler.add_request(req)
+
+    first = scheduler.schedule()
+    assert first.total_num_scheduled_tokens > 0
+    scheduler.update_from_output(first, _model_output(req.request_id))
+    second = scheduler.schedule()
+    assert second.total_num_scheduled_tokens > 0, (
+        "the request advanced once and then stalled"
+    )
