@@ -228,25 +228,48 @@ def test_a_captured_step_is_not_traced(trace_on):
     torch.cuda.synchronize()
 
 
+class _Req:
+    class status:
+        name = "WAITING"
+
+    def __init__(self, prompt=2049, tokens=2049, computed=0):
+        self.num_prompt_tokens = prompt
+        self.num_tokens = tokens
+        self.num_computed_tokens = computed
+
+
 class _Queues:
-    def __init__(self, n: int):
+    def __init__(self, n: int, head=None):
         self.n = n
+        self.head = head
 
     def __len__(self):
         return self.n
+
+    def peek_request(self):
+        return self.head
 
 
 class _Sched:
     def __init__(self, running=0, waiting=0, kv_holding=0, async_kv=0, deferred=0):
         self.running = [None] * running
-        self.waiting = _Queues(waiting)
+        self.waiting = _Queues(waiting, _Req() if waiting else None)
+        self.max_model_len = 163840
+        self.num_sampled_tokens_per_step = 1
         self.kv_holding_waiting = _Queues(kv_holding)
         self.async_kv_waiting = _Queues(async_kv)
         self.deferred_waiting = _Queues(deferred)
         self.max_num_scheduled_tokens = 16384
 
 
+def _clear_starvation():
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    super_chunk_plan._STARVATION_REPORTED.clear()
+
+
 def test_the_starved_queues_are_named_once(recorder, monkeypatch):
+    _clear_starvation()
     """A step that runs no model while requests wait must say which queue holds
     them, and a healthy signature must stay off the record."""
     monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
@@ -259,5 +282,19 @@ def test_the_starved_queues_are_named_once(recorder, monkeypatch):
 
 
 def test_the_starvation_report_needs_the_switch(recorder):
+    _clear_starvation()
     report_starvation(_Sched(waiting=1))
     assert recorder.lines == []
+
+
+def test_the_starved_head_carries_its_own_arithmetic(recorder, monkeypatch):
+    """The numbers that decide admission must be on the line: a head whose
+    computed rows already reach its token count cannot be admitted at all."""
+    _clear_starvation()
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    report_starvation(_Sched(waiting=1))
+    assert any("prompt 2049/tokens 2049 computed 0" in ln for ln in recorder.lines)
+    sched = _Sched(waiting=1)
+    sched.waiting.head = _Req(prompt=2049, tokens=2049, computed=2049)
+    report_starvation(sched)
+    assert sum("computed 2049" in ln for ln in recorder.lines) == 1

@@ -666,15 +666,28 @@ def report_starvation(scheduler) -> None:
         "async_kv": len(scheduler.async_kv_waiting),
         "deferred": len(scheduler.deferred_waiting),
     }
-    signature = (int(len(scheduler.running)), tuple(sorted(queues.items())))
+    head = ""
+    if queues["waiting"]:
+        req = scheduler.waiting.peek_request()
+        # The arithmetic that decides whether this request can be admitted at
+        # all, so a skipped head is readable without another step.
+        head = (
+            f" head=prompt {int(req.num_prompt_tokens)}/tokens {int(req.num_tokens)}"
+            f" computed {int(req.num_computed_tokens)}"
+            f" max_len {int(scheduler.max_model_len)}"
+            f" sampled {int(scheduler.num_sampled_tokens_per_step)}"
+            f" status {req.status.name}"
+        )
+    signature = (int(len(scheduler.running)), tuple(sorted(queues.items())), head)
     if signature in _STARVATION_REPORTED:
         return
     _STARVATION_REPORTED.add(signature)
     logger.info(
-        "[sc-starve] running=%d %s budget=%d",
+        "[sc-starve] running=%d %s budget=%d%s",
         len(scheduler.running),
         " ".join(f"{name}={count}" for name, count in queues.items()),
         scheduler.max_num_scheduled_tokens,
+        head,
     )
 
 
