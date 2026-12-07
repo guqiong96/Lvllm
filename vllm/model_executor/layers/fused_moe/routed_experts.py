@@ -127,6 +127,20 @@ def gpu_prefill_arg_problems(hidden_states, topk_weights, topk_ids, topk):
             f"{name}[{tuple(tensor.shape)}+{tensor.dtype}]@0x{tensor.data_ptr():x}"
             f" slack={slack}B"
         )
+    # The epilogue clamps the expert output but not the routing weight it is
+    # scaled by, so a NaN in either one silently drops every summand of the row.
+    for name, tensor in (
+        ("hidden_states", hidden_states),
+        ("topk_weights", topk_weights),
+    ):
+        flat = ~torch.isfinite(tensor).reshape(-1)
+        n_bad = int(flat.sum())
+        if n_bad:
+            stride = max(1, tensor.numel() // max(1, rows))
+            problems.append(
+                f"{name}: {n_bad} non-finite element(s), "
+                f"first in row {int(flat.nonzero()[0]) // stride}"
+            )
     return problems, " ".join(detail)
 
 
