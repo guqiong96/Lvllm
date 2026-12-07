@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
     SuperChunkPlan,
     band_bounds,
     census_over_inner,
+    report_row_capacity,
     trace_nonfinite,
 )
 
@@ -110,6 +111,42 @@ def test_a_slice_of_a_covered_stream_is_not_a_leak():
     groups = census_over_inner(INNER, cover=(parent,))
     assert groups.get((*shared[:2], "own"), 0) >= 1, groups
     del copy, band, parent
+
+
+class Recorder:
+    """Stands in for the module logger: caplog would depend on propagation."""
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def info(self, fmt, *args):
+        self.lines.append(fmt % args)
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    rec = Recorder()
+    monkeypatch.setattr(super_chunk_plan, "logger", rec)
+    return rec
+
+
+def test_a_buffer_short_of_the_steps_rows_is_named(recorder, monkeypatch):
+    """The must-fail control: a buffer that covers the step must be silent, so a
+    line means a capacity and an addressing scheme really disagree."""
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    report_row_capacity("covers_the_step", 4096, 2560, "site")
+    assert recorder.lines == []
+    report_row_capacity("band_width_only", 1024, 2560, "site")
+    assert any("band_width_only holds 1024" in ln for ln in recorder.lines)
+    report_row_capacity("band_width_only", 1024, 3072, "site")
+    assert sum("band_width_only" in ln for ln in recorder.lines) == 1
+
+
+def test_the_capacity_report_needs_the_switch(recorder):
+    report_row_capacity("silent_when_off", 1, 99, "site")
+    assert recorder.lines == []
 
 
 TRACE_SITE = "trace_test_site"

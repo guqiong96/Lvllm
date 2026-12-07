@@ -89,6 +89,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.worker.gpu.super_chunk_plan import report_row_capacity
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -854,10 +855,17 @@ def sparse_attn_indexer(
     # fill.
     if not skip_topk_buffer_clear:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
+    report_row_capacity(
+        "topk_indices_buffer[rows]", topk_indices_buffer.shape[0],
+        int(hidden_states.shape[0]), str(k_cache_prefix))
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None
         prefill_chunks = prefill_metadata.chunks
+        report_row_capacity(
+            "topk_indices_buffer[token_end]", topk_indices_buffer.shape[0],
+            max((int(c.token_end) for c in prefill_chunks), default=0),
+            str(k_cache_prefix))
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
         indices = prefill_metadata.shardq_gather_indices

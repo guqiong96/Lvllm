@@ -42,6 +42,7 @@ __all__ = [
     "band_bounds",
     "census_over_inner",
     "report_banding",
+    "report_row_capacity",
     "trace_nonfinite",
 ]
 
@@ -517,6 +518,7 @@ def concat_slices(parts):
 
 _BAND_REPORTED: set[tuple[str, str]] = set()
 _CENSUS_REPORTED: set[tuple] = set()
+_CAPACITY_REPORTED: set[tuple[str, int]] = set()
 _NONFINITE_REPORTED: set[tuple[str, str]] = set()
 
 
@@ -606,6 +608,26 @@ def census_over_inner(inner: int, cover=()) -> dict:
         key = (tuple(int(d) for d in obj.shape), str(obj.dtype), kind)
         groups[key] = groups.get(key, 0) + 1
     return groups
+
+
+def report_row_capacity(name: str, capacity: int, high: int, site: str = "") -> None:
+    """Report once that a per-token buffer was asked to hold more rows than it has.
+
+    A super-chunk step is wider than one band, so a buffer sized by the band
+    width is written past its end by the band that starts beyond it -- and the
+    failure surfaces as a later layer's non-finite output, not here.
+    """
+    from vllm.utils.lk_moe_env import super_chunk_census_enabled
+
+    if not super_chunk_census_enabled() or int(high) <= int(capacity):
+        return
+    key = (name, int(capacity))
+    if key in _CAPACITY_REPORTED:
+        return
+    _CAPACITY_REPORTED.add(key)
+    logger.info(
+        "[sc-cap] %s holds %d rows, %d addressed at %s",
+        name, int(capacity), int(high), site or "-")
 
 
 def report_banding(rows: int, site: str, cover=()) -> None:
