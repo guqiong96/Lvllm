@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
     SuperChunkPlan,
     band_bounds,
     census_over_inner,
+    trace_nonfinite,
 )
 
 INNER = 4
@@ -109,3 +110,48 @@ def test_a_slice_of_a_covered_stream_is_not_a_leak():
     groups = census_over_inner(INNER, cover=(parent,))
     assert groups.get((*shared[:2], "own"), 0) >= 1, groups
     del copy, band, parent
+
+
+TRACE_SITE = "trace_test_site"
+
+
+@pytest.fixture
+def trace_on(monkeypatch):
+    monkeypatch.setenv("LK_SUPER_CHUNK_TRACE", "1")
+
+
+@requires_cuda
+def test_a_clean_stage_reports_nothing(trace_on, caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        assert trace_nonfinite(
+            torch.zeros(ROWS, 8, device="cuda"), TRACE_SITE, "clean") == 0
+    assert "first non-finite" not in caplog.text
+
+
+@requires_cuda
+def test_the_stage_that_made_the_value_is_named(trace_on, caplog):
+    """The control that must FAIL without the probe: a staged tensor whose last
+    stage holds NaN has to name that stage, and the repeat call must not."""
+    import logging
+
+    made = torch.zeros(ROWS, 8, device="cuda")
+    made[INNER] = float("nan")
+    with caplog.at_level(logging.INFO):
+        assert trace_nonfinite(made, TRACE_SITE, "late") == 8
+    assert f"{TRACE_SITE} late" in caplog.text
+    with caplog.at_level(logging.INFO):
+        assert trace_nonfinite(made, TRACE_SITE, "late") == 8
+    assert caplog.text.count("first non-finite") == 1
+
+
+def test_the_probe_is_off_when_the_switch_is_off(caplog):
+    """Without the switch a NaN stage must report nothing -- the run mode pays
+    for a sync per stage, so it may not be quietly on."""
+    import logging
+
+    nan = torch.full((2, 2), float("nan"))
+    with caplog.at_level(logging.INFO):
+        assert trace_nonfinite(nan, "trace_switch_off_site", "any") == 0
+    assert "first non-finite" not in caplog.text

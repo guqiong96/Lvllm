@@ -87,7 +87,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.deep_gemm import bf16_mega_gate
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.gpu.super_chunk_plan import report_banding
+from vllm.v1.worker.gpu.super_chunk_plan import report_banding, trace_nonfinite
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
@@ -758,6 +758,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         layer that starts from `residual = x` never overwrites `x`."""
         report_banding(
             x.shape[0], self.sc_site, (x, residual, post_mix, res_mix))
+        trace_nonfinite(x, self.sc_site, "layer_in")
         fused_post_pre = (
             mhc_fused_post_pre_tilelang_reuse_residual
             if reuse_residual
@@ -825,6 +826,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         x = self.attn(positions, x, None)
         if self.use_sequence_parallel:
             x = sp_reduce_scatter(x)
+        trace_nonfinite(x, self.sc_site, "attn_out")
 
         ffn_norm_weight = self.ffn_norm.weight.data
         ffn_norm_eps = self.ffn_norm.variance_epsilon
@@ -847,7 +849,9 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm_eps=ffn_norm_eps,
         )
 
+        trace_nonfinite(x, self.sc_site, "ffn_in")
         x = self.ffn(x, input_ids, mega_gate_metadata)
+        trace_nonfinite(x, self.sc_site, "ffn_out")
         return x, residual, post_mix, res_mix
 
 

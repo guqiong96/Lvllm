@@ -234,6 +234,9 @@ class LKMoEEnvs:
     # Report every live block wider than the inner width, so a stage that never
     # got the plan is read off the log instead of guessed at.
     LK_SUPER_CHUNK_CENSUS = EnvBool(False)
+    # Report the first stage whose output holds a non-finite value. Each probe
+    # syncs, so it is a run mode rather than something a step always pays for.
+    LK_SUPER_CHUNK_TRACE = EnvBool(False)
 
     # Engram rows served from the checkpoint file by the lk_moe N1 filler: the
     # table is never materialized, so the rows live only in the safetensors shard.
@@ -618,6 +621,11 @@ def super_chunk_loops_disabled(site: str) -> bool:
 def super_chunk_census_enabled() -> bool:
     """Whether a wide forward reports the blocks above the inner width."""
     return bool(envs.LK_SUPER_CHUNK_CENSUS.get())
+
+
+def super_chunk_trace_enabled() -> bool:
+    """Whether each stage of a wide forward checks its own numbers."""
+    return bool(envs.LK_SUPER_CHUNK_TRACE.get())
 
 
 def get_pool_slots() -> int:

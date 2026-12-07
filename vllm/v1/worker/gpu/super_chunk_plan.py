@@ -42,6 +42,7 @@ __all__ = [
     "band_bounds",
     "census_over_inner",
     "report_banding",
+    "trace_nonfinite",
 ]
 
 
@@ -516,6 +517,32 @@ def concat_slices(parts):
 
 _BAND_REPORTED: set[tuple[str, str]] = set()
 _CENSUS_REPORTED: set[tuple] = set()
+_NONFINITE_REPORTED: set[tuple[str, str]] = set()
+
+
+def trace_nonfinite(values, site: str, stage: str) -> int:
+    """Report the first stage whose own output holds a non-finite value.
+
+    One line per stage, because the layer that made the value is the one asked
+    about and every later layer only carries it. Returns the count, so a caller
+    can assert the probe works without reading the log.
+    """
+    from vllm.utils.lk_moe_env import super_chunk_trace_enabled
+
+    if values is None or not super_chunk_trace_enabled():
+        return 0
+    bad = ~torch.isfinite(values)
+    count = int(bad.sum())
+    key = (site, stage)
+    if not count or key in _NONFINITE_REPORTED:
+        return count
+    _NONFINITE_REPORTED.add(key)
+    flat = bad.flatten(1) if bad.dim() > 1 else bad.reshape(1, -1)
+    logger.info(
+        "[sc-trace] first non-finite at %s %s shape=%s count=%d first_row=%d",
+        site, stage, tuple(int(d) for d in values.shape), count,
+        int(flat.any(dim=1).to(torch.int8).argmax()))
+    return count
 
 
 def band_bounds(plan, rows: int, site: str) -> list[tuple[int, int]] | None:
