@@ -485,7 +485,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         self.compress_ratio = mla_spec.tokens_per_state
         self.block_size = mla_spec.block_size
         self.max_model_len = self.vllm_config.model_config.max_model_len
-        self.max_num_batched_tokens = (
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
+        self.max_num_batched_tokens = get_forward_token_width(
             self.vllm_config.scheduler_config.max_num_batched_tokens
         )
 

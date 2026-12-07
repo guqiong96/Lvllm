@@ -30,6 +30,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.worker.gpu.super_chunk_plan import report_row_capacity
 
 # Pad C128A topk width to this alignment. 128 covers both h_q=64 (B_TOPK=64) and
 # h_q=128 (B_TOPK=128). FlashMLA decode asserts extra_topk % B_TOPK == 0;
@@ -140,7 +141,13 @@ class DeepseekV4SparseMLAMetadataBuilder(
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.topk_tokens = self.model_config.hf_config.index_topk
 
-        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
+        # A super-chunk forward carries max(inner, SUB_M) rows, so every buffer
+        # indexed by a step row must span that width, not the inner width.
+        max_num_batched_tokens = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.req_id_per_token_buffer = torch.empty(
             (max_num_batched_tokens,), dtype=torch.int32, device=device
         )
@@ -262,6 +269,9 @@ class DeepseekV4SparseMLAMetadataBuilder(
         assert active_topk_width >= cm.max_seq_len // self.compress_ratio
         assert active_topk_width % _C128A_TOPK_ALIGNMENT == 0
         block_size = self.kv_cache_spec.block_size // self.compress_ratio
+        report_row_capacity(
+            "c128a_prefill_buffer", self.c128a_prefill_buffer.shape[0],
+            int(num_total), "sparse_mla")
         global_decode, decode_lens, prefill_local = build_c128a_topk_metadata(
             cm.positions[:num_total],
             self.compress_ratio,

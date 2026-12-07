@@ -309,7 +309,9 @@ class DeepseekCompressor(nn.Module):
         self._use_two_stage_fused_compressor = (
             _prefer_two_stage_compressor() and head_dim == 512 and not self.overlap
         )
-        self.max_num_batched_tokens = (
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
+        self.max_num_batched_tokens = get_forward_token_width(
             vllm_config.scheduler_config.max_num_batched_tokens
         )
         self._compress_scratch: torch.Tensor | None = None

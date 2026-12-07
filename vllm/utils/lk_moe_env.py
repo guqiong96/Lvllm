@@ -588,12 +588,6 @@ def get_super_chunk_size() -> int:
     return get_lk_moe_config().super_chunk_size
 
 
-def get_index_topk_buffer_rows(scheduler_config) -> int:
-    # The indexer scores a whole super-chunk in one call, so the inner width
-    # would leave every band beyond it writing past the buffer's end.
-    return get_forward_token_width(scheduler_config.max_num_batched_tokens)
-
-
 def get_forward_token_width(inner_tokens: int | None) -> int:
     # The token width of ONE forward: every reader asks here, so none of them can
     # size a token-axis buffer by a width the scheduler never admits.
