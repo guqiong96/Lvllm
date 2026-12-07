@@ -42,7 +42,7 @@ def _make_scheduler():
         head_size=1,
         dtype=torch.float32,
     )
-    return create_scheduler(
+    scheduler = create_scheduler(
         async_scheduling=True,
         num_blocks=NUM_BLOCKS,
         block_size=BLOCK,
@@ -50,12 +50,15 @@ def _make_scheduler():
         max_model_len=PROMPT,
         kv_cache_layer_config=layer,
     )
+    # The pool is smaller than one full sequence, so the full-ISL gate would
+    # refuse the request before the defer-versus-preempt question is asked.
+    scheduler.scheduler_reserve_full_isl = False
+    return scheduler
 
 
 def _model_output(scheduler_output, req_id, sampled):
     return ModelRunnerOutput(
         req_ids=[req_id],
-        req_id_to_index={req_id: 0},
         sampled_token_ids=[sampled],
         logprobs=None,
         prompt_logprobs_dict={},
