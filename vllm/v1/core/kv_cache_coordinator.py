@@ -193,7 +193,7 @@ class KVCacheCoordinator(ABC):
                 the full-sequence admission gate; per-step allocation must
                 leave it False so the predictor matches `allocate_new_blocks`.
             skip_capped_groups: If True, count only the groups WITHOUT a
-                recycling-aware cap (full-attention / encoder groups). Used
+                fine-grained recycling cap (full-attention / encoder groups). Used
                 by the full-sequence gate to tell "the non-recycling part of
                 this sequence genuinely does not fit" (reject) apart from
                 "only the recycling groups' window+in-flight peak exceeds
@@ -212,8 +212,10 @@ class KVCacheCoordinator(ABC):
         for i, manager in enumerate(self.single_type_managers):
             if (
                 skip_capped_groups
-                and getattr(manager, "_max_admission_blocks_per_request", None)
-                is not None
+                and manager.max_admission_blocks_per_request is not None
+                # Below the scheduler's alignment the recycling group's term
+                # tracks the chunk, so it must not decide the gate.
+                and self.scheduler_block_size > manager.block_pool.hash_block_size
             ):
                 continue
             if isinstance(manager, CrossAttentionManager):

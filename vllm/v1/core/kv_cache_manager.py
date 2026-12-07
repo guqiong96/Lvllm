@@ -623,6 +623,9 @@ class KVCacheManager:
                     > self.block_pool.get_num_free_blocks()
                 ):
                     return None
+                # The chunked path is now responsible for the capped groups'
+                # peak, so the gate must not price it again below.
+                full_sequence_shortfall = 0
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
@@ -1073,7 +1076,7 @@ class KVCacheManager:
                 i,
                 type(mgr).__name__,
                 mgr.block_size,
-                getattr(mgr, "_max_admission_blocks_per_request", None),
+                mgr.max_admission_blocks_per_request,
             )
 
     def new_step_starts(self) -> None:
