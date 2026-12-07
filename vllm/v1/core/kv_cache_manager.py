@@ -232,6 +232,7 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+        self.report_geometry()
 
     @property
     def usage(self) -> float:
@@ -1050,6 +1051,30 @@ class KVCacheManager:
             group_id, block, boundary_tokens = finalized
             offloads.append((group_id, block.block_id, boundary_tokens))
         return offloads
+
+    def report_geometry(self) -> None:
+        """One line per group naming its block geometry, so the capacity
+        arithmetic and the demand arithmetic can be compared as written.
+        """
+        from vllm.utils.lk_moe_env import super_chunk_census_enabled
+
+        if not super_chunk_census_enabled():
+            return
+        logger.info(
+            "[sc-kvgeo] blocks=%d watermark=%d max_len=%d groups=%d",
+            self.block_pool.num_gpu_blocks,
+            self.watermark_blocks,
+            self.max_model_len,
+            len(self.coordinator.single_type_managers),
+        )
+        for i, mgr in enumerate(self.coordinator.single_type_managers):
+            logger.info(
+                "[sc-kvgeo] g%d %s block_size=%d cap=%s",
+                i,
+                type(mgr).__name__,
+                mgr.block_size,
+                getattr(mgr, "_max_admission_blocks_per_request", None),
+            )
 
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""

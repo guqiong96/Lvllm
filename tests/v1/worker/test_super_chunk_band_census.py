@@ -386,3 +386,34 @@ def test_the_notes_need_the_switch(monkeypatch):
     monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
     sc_note(deficit=1)
     assert super_chunk_plan.SC_NOTES == {"deficit": 1}
+
+
+def test_each_group_names_its_demand_on_the_line(recorder, monkeypatch):
+    """The pool budget is a sum over groups, so the line has to show the parts:
+    a Mamba group that reports the whole pool plus one is a retry, not a
+    capacity failure, and only the parts tell the two apart."""
+    _clear_starvation()
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    super_chunk_plan.SC_NOTES.clear()
+    assert KVCacheCoordinator._note_demand(None, 0, 212) == 212
+    assert KVCacheCoordinator._note_demand(None, 1, 1176) == 1176
+    sc_note(mamba_sentinel=1)
+    report_starvation(_Sched(waiting=1))
+    line = next(ln for ln in recorder.lines if "mamba_sentinel=1" in ln)
+    assert "g0=212" in line and "g1=1176" in line
+
+
+def test_the_demand_note_needs_the_switch(monkeypatch):
+    """It is called for every group of every allocation, so the switch has to
+    keep it off."""
+    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    _clear_starvation()
+    super_chunk_plan.SC_NOTES.clear()
+    monkeypatch.delenv("LK_SUPER_CHUNK_CENSUS", raising=False)
+    assert KVCacheCoordinator._note_demand(None, 0, 212) == 212
+    assert super_chunk_plan.SC_NOTES == {}

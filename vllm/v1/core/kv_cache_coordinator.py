@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.worker.gpu.super_chunk_plan import sc_note
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -152,6 +153,11 @@ class KVCacheCoordinator(ABC):
             manager.block_size for manager in self.single_type_managers
         )
 
+    def _note_demand(self, i: int, demand: int) -> int:
+        """Pass the number through, recorded for the starvation line."""
+        sc_note(**{f"g{i}": int(demand)})
+        return demand
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -213,7 +219,7 @@ class KVCacheCoordinator(ABC):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks_to_allocate += self._note_demand(i, manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -221,9 +227,9 @@ class KVCacheCoordinator(ABC):
                     0,
                     num_encoder_tokens,
                     apply_admission_cap=apply_admission_cap,
-                )
+                ))
             elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks_to_allocate += self._note_demand(i, manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -234,7 +240,7 @@ class KVCacheCoordinator(ABC):
                     prefill_end=prefill_end,
                     num_prompt_tokens=num_prompt_tokens,
                     retention_interval=self.retention_interval,
-                )
+                ))
             else:
                 if apply_admission_cap:
                     reservation = manager.get_num_blocks_to_reserve(
@@ -243,7 +249,7 @@ class KVCacheCoordinator(ABC):
                     if reservation is not None:
                         num_blocks_to_allocate += reservation
                         continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                num_blocks_to_allocate += self._note_demand(i, manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -252,7 +258,7 @@ class KVCacheCoordinator(ABC):
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
-                )
+                ))
         return num_blocks_to_allocate
 
     def allocate_new_computed_blocks(

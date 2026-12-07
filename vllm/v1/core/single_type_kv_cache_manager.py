@@ -11,6 +11,7 @@ from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.worker.gpu.super_chunk_plan import sc_note
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -2270,6 +2271,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # To put it in the next step, we return num_gpu_blocks + 1 so
             # that kv_cache_manager will think there is no enough blocks to allocate now
             # and don't schedule it in the current step.
+            sc_note(mamba_sentinel=1)
             return self.block_pool.num_gpu_blocks + 1
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
