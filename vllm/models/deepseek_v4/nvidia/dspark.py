@@ -53,6 +53,7 @@ from vllm.models.deepseek_v4.common.spec_decode import (
     context_wkv_quant_config,
     duplicate_context_wkv_weights,
 )
+from vllm.utils.lk_moe_env import get_index_topk_buffer_rows
 
 from .model import (
     DeepseekV4DecoderLayer,
@@ -108,7 +109,7 @@ class DSparkDeepseekV4Model(nn.Module):
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            get_index_topk_buffer_rows(vllm_config.scheduler_config),
             config.index_topk,
             dtype=torch.int32,
         )

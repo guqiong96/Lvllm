@@ -50,6 +50,7 @@ from vllm.models.deepseek_v4.common.ops.fused_mtp_input_rmsnorm import (
     _MTP_SHARED_HEAD_RMSNORM_KERNEL,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.lk_moe_env import get_index_topk_buffer_rows
 
 from .model import (
     DeepseekV4DecoderLayer,
@@ -214,7 +215,7 @@ class DeepSeekV4MultiTokenPredictor(nn.Module):
 
         topk_tokens = config.index_topk
         self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            get_index_topk_buffer_rows(vllm_config.scheduler_config),
             topk_tokens,
             dtype=torch.int32,
         )

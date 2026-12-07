@@ -85,6 +85,7 @@ from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.deep_gemm import bf16_mega_gate
+from vllm.utils.lk_moe_env import get_index_topk_buffer_rows
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.super_chunk_plan import report_banding, trace_nonfinite
@@ -894,7 +895,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         # Reserved topk indices buffer for all Indexer layers to reuse.
         self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            get_index_topk_buffer_rows(vllm_config.scheduler_config),
             config.index_topk,
             dtype=torch.int32,
         )
