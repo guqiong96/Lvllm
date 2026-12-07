@@ -43,6 +43,7 @@ __all__ = [
     "census_over_inner",
     "report_banding",
     "report_row_capacity",
+    "report_row_window",
     "trace_nonfinite",
 ]
 
@@ -519,6 +520,7 @@ def concat_slices(parts):
 _BAND_REPORTED: set[tuple[str, str]] = set()
 _CENSUS_REPORTED: set[tuple] = set()
 _CAPACITY_REPORTED: set[tuple[str, int]] = set()
+_WINDOW_REPORTED: set[tuple[str, tuple[int, int]]] = set()
 _NONFINITE_REPORTED: set[tuple[str, str]] = set()
 
 
@@ -628,6 +630,23 @@ def report_row_capacity(name: str, capacity: int, high: int, site: str = "") -> 
     logger.info(
         "[sc-cap] %s holds %d rows, %d addressed at %s",
         name, int(capacity), int(high), site or "-")
+
+
+def report_row_window(name: str, lo: int, hi: int, site: str = "") -> None:
+    """Report once the row window a stage addresses, so writer and reader can be
+    compared: a shared per-token buffer addressed by step-wide rows in one stage
+    and by slice-local rows in another reads valid memory at the wrong offset.
+    """
+    from vllm.utils.lk_moe_env import super_chunk_census_enabled
+
+    if not super_chunk_census_enabled():
+        return
+    key = (name, (int(lo), int(hi)))
+    if key in _WINDOW_REPORTED:
+        return
+    _WINDOW_REPORTED.add(key)
+    logger.info(
+        "[sc-win] %s rows [%d,%d) at %s", name, int(lo), int(hi), site or "-")
 
 
 def report_banding(rows: int, site: str, cover=()) -> None:

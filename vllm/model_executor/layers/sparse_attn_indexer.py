@@ -89,7 +89,10 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.worker.gpu.super_chunk_plan import report_row_capacity
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    report_row_capacity,
+    report_row_window,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -954,6 +957,9 @@ def sparse_attn_indexer(
                 )
 
             row_start, row_end = chunk.token_start, chunk.token_end
+            report_row_window(
+                "topk_indices_buffer[write:prefill]", row_start, row_end,
+                str(k_cache_prefix))
 
             # PCP + DCP KV all-gather.
             deinterleave_idx = chunk.pcp_deinterleave_idx

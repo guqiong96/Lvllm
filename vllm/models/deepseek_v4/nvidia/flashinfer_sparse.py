@@ -28,6 +28,7 @@ from vllm.models.deepseek_v4.sparse_mla import (
 )
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
+from vllm.v1.worker.gpu.super_chunk_plan import report_row_window
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_dspark_swa_index_width,
@@ -394,6 +395,12 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             if self.compress_ratio == 4:
                 assert self.topk_indices_buffer is not None
                 if num_prefill_tokens > 0:
+                    report_row_window(
+                        "topk_indices_buffer[read:prefill]",
+                        num_decode_tokens,
+                        int(num_tokens),
+                        "flashinfer_sparse",
+                    )
                     prefill_topk_indices = self.topk_indices_buffer[
                         num_decode_tokens:num_tokens
                     ]

@@ -25,6 +25,7 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
     band_bounds,
     census_over_inner,
     report_row_capacity,
+    report_row_window,
     trace_nonfinite,
 )
 
@@ -146,6 +147,24 @@ def test_a_buffer_short_of_the_steps_rows_is_named(recorder, monkeypatch):
 
 def test_the_capacity_report_needs_the_switch(recorder):
     report_row_capacity("silent_when_off", 1, 99, "site")
+    assert recorder.lines == []
+
+
+def test_each_rows_window_is_named_once(recorder, monkeypatch):
+    """A shared per-token buffer can be addressed by step-wide rows in one stage
+    and by slice-local rows in another, and both windows must be on the record
+    once for them to be compared."""
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    report_row_window("shared_buffer", 0, 1024, "writer")
+    report_row_window("shared_buffer", 0, 1024, "writer")
+    assert sum("shared_buffer" in ln for ln in recorder.lines) == 1
+    report_row_window("shared_buffer", 1024, 2048, "writer")
+    assert sum("shared_buffer" in ln for ln in recorder.lines) == 2
+    assert any("shared_buffer rows [1024,2048)" in ln for ln in recorder.lines)
+
+
+def test_the_window_report_needs_the_switch(recorder):
+    report_row_window("silent_when_off", 0, 10, "site")
     assert recorder.lines == []
 
 
