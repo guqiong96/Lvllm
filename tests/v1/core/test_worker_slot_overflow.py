@@ -208,3 +208,29 @@ def test_reset_prefix_cache_same_step_resume_purges_then_re_adds():
     # it. No overflow, A still occupies its single slot afterward.
     slots.apply(out)
     assert slots.occupied == {"A"}
+
+
+def test_aborting_a_paused_session_gives_the_counted_slot_back():
+    """A paused session is admitted against `num_waiting_for_streaming_input`,
+    which is what keeps its worker slot reserved. An abort has to hand that
+    count back, or the slot is held for a request that no longer exists."""
+    STOP_TOKEN = 7
+    scheduler = create_scheduler(max_num_seqs=1)
+    (session,) = create_requests(
+        num_requests=1,
+        num_tokens=4,
+        req_ids=["session"],
+        stop_token_ids=[STOP_TOKEN],
+        max_tokens=16,
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+    out = scheduler.schedule()
+    scheduler.update_from_output(out, _model_runner_output(["session"], [[STOP_TOKEN]]))
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert scheduler.num_waiting_for_streaming_input == 1
+
+    scheduler.finish_requests(["session"], RequestStatus.FINISHED_ABORTED)
+    assert scheduler.num_waiting_for_streaming_input == 0, (
+        "the aborted session is still counted against the admission limit"
+    )
