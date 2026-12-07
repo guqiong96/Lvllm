@@ -712,6 +712,26 @@ def report_starvation(scheduler) -> None:
         f" free={int(pool.get_num_free_blocks())}/{int(pool.num_gpu_blocks)}"
         f" watermark={int(scheduler.kv_cache_manager.watermark_blocks)}"
     )
+    if scheduler.running:
+        # Recycling frees on the processed-token basis, so a lone running
+        # request can be out of blocks with an empty waiting queue.
+        run = scheduler.running[0]
+        in_flight = int(run.num_in_flight_tokens)
+        held = sum(
+            1
+            for group in scheduler.kv_cache_manager.coordinator.get_blocks(
+                run.request_id
+            )
+            for block in group
+            if not block.is_null
+        )
+        notes += (
+            f" run=prompt {int(run.num_prompt_tokens)}/computed"
+            f" {int(run.num_computed_tokens)} in_flight {in_flight}"
+            f" stale {int(run.num_stale_output_tokens)}"
+            f" free_basis {max(0, int(run.num_computed_tokens) - in_flight)}"
+            f" preempts {int(run.num_preemptions)} held {held}"
+        )
     signature = (int(len(scheduler.running)), tuple(sorted(queues.items())), head,
                  notes)
     if signature in _STARVATION_REPORTED:
