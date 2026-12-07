@@ -671,9 +671,16 @@ def report_starvation(scheduler) -> None:
         req = scheduler.waiting.peek_request()
         # The arithmetic that decides whether this request can be admitted at
         # all, so a skipped head is readable without another step.
+        # The rows the scheduler would want for this request, recomputed with
+        # its own arithmetic: 0 here means admission arithmetic, not capacity.
+        rows = min(
+            int(scheduler.max_model_len) - int(req.num_computed_tokens)
+            - int(scheduler.num_sampled_tokens_per_step),
+            int(req.num_tokens) - int(req.num_computed_tokens),
+        )
         head = (
             f" head=prompt {int(req.num_prompt_tokens)}/tokens {int(req.num_tokens)}"
-            f" computed {int(req.num_computed_tokens)}"
+            f" computed {int(req.num_computed_tokens)} want {rows}"
             f" max_len {int(scheduler.max_model_len)}"
             f" sampled {int(scheduler.num_sampled_tokens_per_step)}"
             f" status {req.status.name}"
@@ -683,10 +690,12 @@ def report_starvation(scheduler) -> None:
         return
     _STARVATION_REPORTED.add(signature)
     logger.info(
-        "[sc-starve] running=%d %s budget=%d%s",
+        "[sc-starve] running=%d %s budget=%d active=%d streaming=%d%s",
         len(scheduler.running),
         " ".join(f"{name}={count}" for name, count in queues.items()),
         scheduler.max_num_scheduled_tokens,
+        scheduler.max_num_active_reqs,
+        scheduler.num_waiting_for_streaming_input,
         head,
     )
 

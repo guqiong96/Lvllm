@@ -256,6 +256,8 @@ class _Sched:
         self.waiting = _Queues(waiting, _Req() if waiting else None)
         self.max_model_len = 163840
         self.num_sampled_tokens_per_step = 1
+        self.max_num_active_reqs = 2
+        self.num_waiting_for_streaming_input = 0
         self.kv_holding_waiting = _Queues(kv_holding)
         self.async_kv_waiting = _Queues(async_kv)
         self.deferred_waiting = _Queues(deferred)
@@ -298,3 +300,13 @@ def test_the_starved_head_carries_its_own_arithmetic(recorder, monkeypatch):
     sched.waiting.head = _Req(prompt=2049, tokens=2049, computed=2049)
     report_starvation(sched)
     assert sum("computed 2049" in ln for ln in recorder.lines) == 1
+
+
+def test_the_starved_line_separates_arithmetic_from_capacity(recorder, monkeypatch):
+    """want>0 with running below the active limit rules out both admission
+    arithmetic and the request-slot cap, leaving allocation."""
+    _clear_starvation()
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    report_starvation(_Sched(waiting=1))
+    line = next(ln for ln in recorder.lines if "want 2049" in ln)
+    assert "active=2 streaming=0" in line
