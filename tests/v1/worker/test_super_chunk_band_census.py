@@ -155,3 +155,17 @@ def test_the_probe_is_off_when_the_switch_is_off(caplog):
     with caplog.at_level(logging.INFO):
         assert trace_nonfinite(nan, "trace_switch_off_site", "any") == 0
     assert "first non-finite" not in caplog.text
+
+
+@requires_cuda
+def test_a_captured_step_is_not_traced(trace_on):
+    """Without the capture guard this raises instead of returning: counting is a
+    sync and a capture may not hold one, which is how the probe killed a boot."""
+    made = torch.zeros(ROWS, device="cuda")
+    made[0] = float("nan")
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert trace_nonfinite(made, "capture_site", "captured") == 0
+    graph.replay()
+    torch.cuda.synchronize()

@@ -531,6 +531,10 @@ def trace_nonfinite(values, site: str, stage: str) -> int:
 
     if values is None or not super_chunk_trace_enabled():
         return 0
+    if values.is_cuda and torch.cuda.is_current_stream_capturing():
+        # Counting needs a sync, and a capture may not hold one: the captured
+        # step is a dummy forward, so nothing is lost by skipping it.
+        return 0
     bad = ~torch.isfinite(values)
     count = int(bad.sum())
     key = (site, stage)
