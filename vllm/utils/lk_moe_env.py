@@ -129,7 +129,6 @@ _LK_ENV_RENAMES = {
     "LVLLM_GPU_RESIDENT_MOE_LAYERS_MTP": "LK_GPU_RESIDENT_MOE_LAYERS_MTP",
     "LVLLM_GPU_RESIDENT_MOE_LAYERS_DSPARK": "LK_GPU_RESIDENT_MOE_LAYERS_DSPARK",
     "LVLLM_ENABLE_MOE_LAYERWISE_LOAD": "LK_MOE_LAYERWISE_LOAD",
-    "LVLLM_SC_SLICE_FORWARD": "LK_SUPER_CHUNK_SLICE_FORWARD",
     "LVLLM_PLE_WHOLE_WINDOW": "LK_PLE_WHOLE_WINDOW",
 }
 
@@ -221,9 +220,6 @@ class LKMoEEnvs:
     # The per-step state dumps ([qsa-dump], [qsa-write], [split], [ckpt],
     # [sc-plan], [mamba-align], [gdn-state]): off, none of them print.
     LK_DIAG_DUMPS = EnvBool(False)
-    # Walk the plan one slice at a time instead of one CAP-wide forward; the
-    # reference runs this way, so it is the way the peak was measured.
-    LK_SUPER_CHUNK_SLICE_FORWARD = EnvBool(False)
     # Run a PLE window as one conv over the whole window instead of one block per
     # row.  On: the dense path's own shape; off: the blocked loop, for A/B.
     LK_PLE_WHOLE_WINDOW = EnvBool(True)
@@ -587,10 +583,6 @@ def get_forward_token_width(inner_tokens: int | None) -> int:
     # The token width of ONE forward: every reader asks here, so none of them can
     # size a token-axis buffer by a width the scheduler never admits.
     return max(inner_tokens or 0, get_super_chunk_size())
-
-
-def is_super_chunk_slice_forward() -> bool:
-    return bool(envs.LK_SUPER_CHUNK_SLICE_FORWARD.get())
 
 
 def is_ple_whole_window() -> bool:

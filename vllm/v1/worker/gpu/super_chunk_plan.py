@@ -485,3 +485,23 @@ def slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int):
         if isinstance(value, torch.Tensor):
             out[key] = value.narrow(_token_axis(value, key, total), lo, hi - lo)
     return out
+
+
+def concat_slices(parts):
+    """Join the per-slice model outputs back into one step's output.
+
+    A model with aux hidden states returns a tuple whose elements are per-layer
+    sequences, so the join is structural; a plain `torch.cat` on it fails.
+    """
+    if len(parts) == 1:
+        return parts[0]
+    first = parts[0]
+    if isinstance(first, torch.Tensor):
+        return torch.cat(list(parts), dim=0)
+    if first is None:
+        return None
+    if isinstance(first, tuple):
+        return tuple(concat_slices([p[i] for p in parts]) for i in range(len(first)))
+    if isinstance(first, list):
+        return [concat_slices([p[i] for p in parts]) for i in range(len(first))]
+    raise TypeError(f"cannot join a model output of type {type(first).__name__}")

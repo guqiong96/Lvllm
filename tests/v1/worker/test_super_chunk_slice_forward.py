@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The runner's slice-forward helpers (CPU only).
 
-`LK_SUPER_CHUNK_SLICE_FORWARD` runs the whole model once per plan slice, which is how
+A step wider than `inner` runs the whole model once per plan slice, which is how
 the reference keeps every kernel inside its own chunk. Two helpers were called
-but never written, so the path was dead; these pin the behaviour that replaces
+but never written, so the path was dead; these pin the behaviour that replaced
 the silent "one wide step" call:
 
   * `slice_model_inputs` cuts the **token** axis, and only that axis. M-RoPE
@@ -24,6 +24,7 @@ import torch
 
 from vllm.forward_context import ForwardContext
 from vllm.v1.worker.gpu.super_chunk_plan import (
+    concat_slices,
     plan_from_num_scheduled_tokens,
     slice_attn_metadata,
     slice_model_inputs,
@@ -152,3 +153,86 @@ def test_a_plain_step_is_returned_unchanged():
 def test_profile_runs_have_nothing_to_narrow():
     ctx = _ctx(None)
     assert slice_attn_metadata(ctx, 0) is None
+
+
+def test_the_walk_has_no_switch_to_turn_it_off():
+    """A plan wider than inner is the whole condition; no knob may skip it."""
+    import inspect
+
+    from vllm import envs
+    from vllm.v1.worker.gpu import model_runner
+
+    assert not hasattr(envs, "LK_SUPER_CHUNK_SLICE_FORWARD")
+    source = inspect.getsource(model_runner.GPUModelRunner.execute_model)
+    walk = "elif super_chunk_plan is not None:"
+    assert source.count(walk) == 1, "the walk must depend on the plan alone"
+
+
+def _concat():
+    from vllm.v1.worker.gpu.super_chunk_plan import concat_slices
+
+    return concat_slices
+
+
+def test_slices_of_hidden_states_join_back_to_the_step():
+    parts = [torch.arange(4).view(2, 2) for _ in range(3)]
+    out = _concat()(parts)
+    assert out.shape == (6, 2)
+    assert torch.equal(out[2:4], parts[1]), "slice order is the token order"
+
+
+def test_slices_of_a_model_output_tuple_join_elementwise():
+    # What a speculator's model returns: (hidden, (per-layer aux, ...)).
+    parts = [
+        (torch.full((2, 2), float(i)), (torch.full((2, 1), float(i)),) * 2)
+        for i in range(3)
+    ]
+    hidden, (aux0, aux1) = _concat()(parts)
+    assert hidden.shape == (6, 2) and aux0.shape == (6, 1)
+    assert torch.equal(aux1[4:], parts[2][1][1])
+
+
+def test_joining_a_slice_refuses_a_type_it_cannot_stack():
+    with pytest.raises(TypeError):
+        _concat()([1.0, 2.0])
+
+
+def test_a_walked_step_equals_one_wide_step():
+    """The walk is a re-cut, not a re-shape: same rows, same order, no gaps.
+
+    This is the invariant every bug found on the branch broke: inputs cut on the
+    token axis, slices exactly `inner` wide, the union covering every row once.
+    """
+    total, inner = 8, 3
+    plan = plan_from_num_scheduled_tokens([total], inner, cut_align=1)
+    wide_embeds = torch.arange(total * 4).view(total, 4)
+    wide_ids = torch.arange(total)
+
+    outs = []
+    seen_rows = []
+    for lo, hi in plan:
+        inputs = slice_model_inputs(
+            {"input_ids": wide_ids, "inputs_embeds": wide_embeds}, lo, hi, total
+        )
+        assert inputs["input_ids"].shape[0] == hi - lo
+        assert inputs["inputs_embeds"].shape[0] == hi - lo
+        seen_rows += list(inputs["input_ids"].tolist())
+        outs.append(inputs["inputs_embeds"] * 2)
+
+    assert sorted(seen_rows) == list(range(total)), "a row was cut twice or lost"
+    assert torch.equal(concat_slices(outs), wide_embeds * 2)
+    widths = [hi - lo for lo, hi in plan]
+    assert max(widths) <= inner and sum(widths) == total
+
+
+def test_a_walk_that_drops_a_slice_is_caught_by_the_join():
+    """Must fail: a walk that skips the last slice cannot rebuild the step."""
+    total, inner = 8, 3
+    plan = plan_from_num_scheduled_tokens([total], inner, cut_align=1)
+    wide = torch.arange(total * 4).view(total, 4)
+    outs = [
+        slice_model_inputs({"inputs_embeds": wide}, lo, hi, total)["inputs_embeds"]
+        for lo, hi in list(plan)[:-1]
+    ]
+    joined = concat_slices(outs)
+    assert joined.shape != wide.shape

@@ -57,7 +57,6 @@ DOCUMENTED_DEFAULTS = {
     "LK_VERIFY_PUMP": False,
     "LK_HF_MBOX": 1,
     "LK_DIAG_DUMPS": False,
-    "LK_SUPER_CHUNK_SLICE_FORWARD": False,
     "LK_PLE_WHOLE_WINDOW": True,
     "LK_SYNC_STAGES": False,
     "LK_VRAM_LEDGER": False,

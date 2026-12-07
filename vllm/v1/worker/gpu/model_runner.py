@@ -88,7 +88,6 @@ from vllm.tasks import SupportedTask
 from vllm.utils import vram_ledger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.lk_moe_env import (
-    is_super_chunk_slice_forward,
     lk_prefill_frozen_chunk,
     record_spec_draft_pool_cells,
 )
@@ -346,6 +345,7 @@ def _install_nan_stage_probe(model) -> None:
 
 from vllm.v1.worker.gpu.super_chunk_plan import (
     SuperChunkBundle,
+    concat_slices,
     slice_attn_metadata,
     slice_model_inputs,
 )
@@ -1176,16 +1176,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_active_loras=num_active_loras,
         ):
             # Execute the model.
-            self.execute_model(
-                dummy_scheduler_output,
-                intermediate_tensors=intermediate_tensors,
-                dummy_run=True,
-                skip_attn_for_dummy_run=skip_attn,
-                is_profile=is_profile,
-                context_len=context_len,
-                valid_dummy_state_slots=valid_dummy_state_slots,
-                randomize_inputs=randomize_inputs,
-            )
+            if is_profile:
+                vram_ledger.stage_begin(self.model)
+            try:
+                self.execute_model(
+                    dummy_scheduler_output,
+                    intermediate_tensors=intermediate_tensors,
+                    dummy_run=True,
+                    skip_attn_for_dummy_run=skip_attn,
+                    is_profile=is_profile,
+                    context_len=context_len,
+                    valid_dummy_state_slots=valid_dummy_state_slots,
+                    randomize_inputs=randomize_inputs,
+                )
+            finally:
+                if is_profile:
+                    vram_ledger.stage_end()
         self.kv_connector.set_disabled(False)
 
         # Non-last PP ranks don't produce output for sampling.
@@ -2559,10 +2565,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.ubatch_runner.run(
                         self.model, model_inputs, ubatch_state
                     )
-                elif (
-                    super_chunk_plan is not None
-                    and is_super_chunk_slice_forward()
-                ):
+                elif super_chunk_plan is not None:
                     # Walk the plan, not one SUB_M-wide call, so every buffer a
                     # layer materializes spans inner rows, not SUB_M.
                     from vllm.forward_context import get_forward_context
@@ -2578,7 +2581,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             cudagraph_runtime_mode=batch_desc.cg_mode,
                             batch_descriptor=BatchDescriptor(
                                 num_tokens=hi - lo,
-                                has_lora=self.lora_config is not None,
                                 num_active_loras=batch_desc.num_active_loras,
                             ),
                             slot_mapping=(
@@ -2596,9 +2598,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                                     **slice_model_inputs(model_inputs, lo, hi, total)
                                 )
                             )
-                    model_output = (
-                        parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-                    )
+                    model_output = concat_slices(parts)
                 elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
                     # The PIECEWISE graph (compiled PW or breakable cudagraph)
                     # is chosen inside run_pw_graph, once the manager exists.
