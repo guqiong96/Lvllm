@@ -136,3 +136,29 @@ def test_the_probe_prices_the_rows_the_allocator_will_ask_for():
         num_tokens_main_model=chunk,
     )
     assert needed <= manager.block_pool.get_num_free_blocks()
+
+
+def test_a_preempted_prompt_comes_back_at_a_payable_width():
+    """A preempted prompt holds no blocks and starts from row zero again, so its
+    re-admission pays for the whole prompt at once: the width has to be narrowed
+    there too, not only on a request's first step."""
+    scheduler = _make_scheduler()
+    _window_resident_admission(scheduler)
+    (req,) = create_requests(num_requests=1, num_tokens=PROMPT, block_size=BLOCK)
+    scheduler.add_request(req)
+
+    first = scheduler.schedule()
+    assert first.total_num_scheduled_tokens > 0
+    scheduler.update_from_output(first, _model_output(req.request_id))
+    scheduler.running.remove(req)
+    scheduler._preempt_request(req, timestamp=0.0)
+    assert req.num_computed_tokens == 0
+    assert not any(scheduler.kv_cache_manager.get_block_ids(req.request_id)), (
+        "preemption was expected to free the request's blocks"
+    )
+
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens.get(req.request_id, 0) > 0, (
+        "a preempted prompt was retried at a width the pool cannot pay"
+    )
+    assert resumed.num_scheduled_tokens[req.request_id] <= FEASIBLE
