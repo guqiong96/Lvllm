@@ -596,6 +596,13 @@ class KVCacheManager:
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
+            if full_sequence_shortfall > 0:
+                from vllm.v1.worker.gpu.super_chunk_plan import sc_note
+
+                sc_note(fs_shortfall=int(full_sequence_shortfall),
+                        fs_required=int(required_blocks),
+                        fs_free=int(self.block_pool.get_num_free_blocks()),
+                        fs_full_tokens=int(full_num_tokens))
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 # Fall through only if the uncapped groups' full demand fits: a
                 # capped group's peak tracks the chunk size, not the prompt.
@@ -656,6 +663,12 @@ class KVCacheManager:
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
+        if deficit > 0:
+            from vllm.v1.worker.gpu.super_chunk_plan import sc_note
+
+            sc_note(deficit=int(deficit), required=int(required_blocks),
+                    avail=int(available_blocks), reserve=int(reserved_blocks or 0),
+                    need_slot=int(num_tokens_need_slot))
         # Blocks taken by the hook could evict this request's untouched hits.
         if deficit > 0 and (
             self.reclaim_blocks is None

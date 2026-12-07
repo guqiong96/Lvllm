@@ -42,7 +42,7 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 import inspect  # noqa: F401  (used by the skip-reason note)
 from vllm.utils.lk_moe_env import get_super_chunk_size, lk_diag_dump_budget
-from vllm.v1.worker.gpu.super_chunk_plan import sc_note
+from vllm.v1.worker.gpu.super_chunk_plan import sc_note, sc_note_clear
 
 # One-shot admission log: how much of a prompt the cache actually reused.
 _HIT_LOG_LEFT = [lk_diag_dump_budget(20)]
@@ -810,6 +810,7 @@ class Scheduler(SchedulerInterface):
         ) or self.vllm_config.profiler_config.profiler is not None:
             iteration_details = IterationDetails()
 
+        sc_note_clear()
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
@@ -1187,8 +1188,7 @@ class Scheduler(SchedulerInterface):
 
             def skip_request(from_queue: RequestQueue) -> None:
                 # Every skip exits here, so the call site is the reason.
-                sc_note(skip_line=inspect.getframeinfo(
-                    inspect.currentframe(), context=0).lineno - 3)
+                sc_note(skip_line=inspect.currentframe().f_back.f_lineno)
                 request_to_skip = from_queue.pop_request()
                 self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
@@ -1229,10 +1229,12 @@ class Scheduler(SchedulerInterface):
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
                 else:
+                    sc_note(exit_queue=1)
                     break
                 if not request_queue or (
                     not loads_only and input_budget <= draft_slots
                 ):
+                    sc_note(exit_budget=1, budget_left=int(token_budget))
                     break
 
                 request = request_queue.peek_request()
@@ -1473,6 +1475,7 @@ class Scheduler(SchedulerInterface):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
+                        sc_note(exit_kvload=1)
                         break
                     take_async_kv = False
                     continue
@@ -1487,6 +1490,7 @@ class Scheduler(SchedulerInterface):
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
+                    sc_note(exit_defer=1)
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
@@ -1525,6 +1529,7 @@ class Scheduler(SchedulerInterface):
                         ):
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.
+                                sc_note(exit_pad=1)
                                 break
                             num_new_tokens = padded_num_tokens
                             pad_spec_decode = True
@@ -1541,6 +1546,7 @@ class Scheduler(SchedulerInterface):
                     ):
                         # If chunked_prefill is disabled,
                         # we can stop the scheduling here.
+                        sc_note(exit_nocp=1)
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
@@ -1555,6 +1561,7 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
+                            sc_note(exit_align=1)
                             break
                         if (
                             pad_spec_decode
@@ -1727,6 +1734,8 @@ class Scheduler(SchedulerInterface):
                         if request.has_encoder_inputs:
                             self.encoder_cache_manager.free(request)
                         stopped_on_kv = True
+                        sc_note(exit_alloc=1, want_rows=int(num_new_tokens),
+                                computed=int(num_computed_tokens))
                         break
 
                 # KVTransfer: the connector uses this info to determine

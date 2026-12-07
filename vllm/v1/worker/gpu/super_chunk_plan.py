@@ -46,6 +46,7 @@ __all__ = [
     "report_row_window",
     "report_starvation",
     "sc_note",
+    "sc_note_clear",
     "trace_nonfinite",
 ]
 
@@ -657,7 +658,16 @@ def sc_note(**fields: int) -> None:
     """Remember the scheduler's own intermediate values for the starvation
     line: the walk is branched, so the values are captured where they are set.
     """
-    SC_NOTES.update(fields)
+    from vllm.utils.lk_moe_env import super_chunk_census_enabled
+
+    if super_chunk_census_enabled():
+        SC_NOTES.update(fields)
+
+
+def sc_note_clear() -> None:
+    """Start a schedule pass with no stale values, so the starvation line can
+    only ever report the pass that just ran."""
+    SC_NOTES.clear()
 
 
 def report_starvation(scheduler) -> None:
@@ -695,6 +705,13 @@ def report_starvation(scheduler) -> None:
             f" status {req.status.name}"
         )
     notes = " ".join(f"{k}={v}" for k, v in sorted(SC_NOTES.items()))
+    pool = scheduler.kv_cache_manager.block_pool
+    notes += (
+        f" step={int(scheduler.sched_step_seq)}"
+        f" kv_stopped={int(scheduler.prefill_kv_stopped)}"
+        f" free={int(pool.get_num_free_blocks())}/{int(pool.num_gpu_blocks)}"
+        f" watermark={int(scheduler.kv_cache_manager.watermark_blocks)}"
+    )
     signature = (int(len(scheduler.running)), tuple(sorted(queues.items())), head,
                  notes)
     if signature in _STARVATION_REPORTED:

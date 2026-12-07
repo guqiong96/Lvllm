@@ -28,6 +28,7 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
     report_row_window,
     report_starvation,
     sc_note,
+    sc_note_clear,
     trace_nonfinite,
 )
 
@@ -229,6 +230,18 @@ def test_a_captured_step_is_not_traced(trace_on):
     torch.cuda.synchronize()
 
 
+class _Pool:
+    def get_num_free_blocks(self):
+        return 1200
+
+    num_gpu_blocks = 5000
+
+
+class _KVManager:
+    block_pool = _Pool()
+    watermark_blocks = 3
+
+
 class _Req:
     class status:
         name = "WAITING"
@@ -259,6 +272,9 @@ class _Sched:
         self.num_sampled_tokens_per_step = 1
         self.max_num_active_reqs = 2
         self.num_waiting_for_streaming_input = 0
+        self.prefill_kv_stopped = False
+        self.sched_step_seq = 7
+        self.kv_cache_manager = _KVManager()
         self.kv_holding_waiting = _Queues(kv_holding)
         self.async_kv_waiting = _Queues(async_kv)
         self.deferred_waiting = _Queues(deferred)
@@ -326,3 +342,47 @@ def test_the_skip_reason_and_chain_ride_the_starvation_line(recorder, monkeypatc
     report_starvation(_Sched(waiting=1))
     line = next(ln for ln in recorder.lines if "skip_line=1306" in ln)
     assert "local_hit=0" in line and "ext_before_cap=0" in line
+
+
+def test_the_exit_and_block_arithmetic_ride_the_line(recorder, monkeypatch):
+    """The walk names how it left and the allocator names what it was short
+    of, so one line says whether the request was skipped or could not be
+    given blocks."""
+    _clear_starvation()
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    super_chunk_plan.SC_NOTES.clear()
+    sc_note(exit_alloc=1, deficit=4, required=1204, avail=1200, need_slot=3372)
+    sched = _Sched(waiting=1)
+    sched.prefill_kv_stopped = True
+    report_starvation(sched)
+    line = next(ln for ln in recorder.lines if "exit_alloc=1" in ln)
+    assert "deficit=4" in line and "kv_stopped=1" in line
+    assert "free=1200/5000" in line and "watermark=3" in line
+    assert "step=7" in line
+
+
+def test_stale_notes_do_not_reach_a_later_line(recorder, monkeypatch):
+    """A pass boundary drops the previous pass's values: without that, a
+    reported reason could belong to a request that is no longer the head."""
+    _clear_starvation()
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    sc_note(deficit=99)
+    sc_note_clear()
+    report_starvation(_Sched(waiting=1))
+    assert not any("deficit=99" in ln for ln in recorder.lines)
+
+
+def test_the_notes_need_the_switch(monkeypatch):
+    """The walk notes on every pass, so the switch has to keep it off."""
+    _clear_starvation()
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    super_chunk_plan.SC_NOTES.clear()
+    monkeypatch.delenv("LK_SUPER_CHUNK_CENSUS", raising=False)
+    sc_note(deficit=1)
+    assert super_chunk_plan.SC_NOTES == {}
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    sc_note(deficit=1)
+    assert super_chunk_plan.SC_NOTES == {"deficit": 1}
