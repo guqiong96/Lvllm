@@ -71,7 +71,7 @@ def test_a_bad_switch_is_an_error_not_a_quiet_default(monkeypatch):
 def test_a_block_wider_than_inner_is_counted():
     wide = [torch.zeros(ROWS, 8, dtype=torch.bfloat16, device="cuda") for _ in (0, 1)]
     groups = census_over_inner(INNER)
-    key = ((ROWS, 8), "torch.bfloat16")
+    key = ((ROWS, 8), "torch.bfloat16", "own")
     assert groups.get(key, 0) >= 2, groups
     del wide
 
@@ -80,7 +80,7 @@ def test_a_block_wider_than_inner_is_counted():
 def test_blocks_within_inner_are_not_counted():
     narrow = torch.zeros(INNER, 8, dtype=torch.bfloat16, device="cuda")
     groups = census_over_inner(INNER)
-    assert ((int(narrow.shape[0]), 8), "torch.bfloat16") not in groups
+    assert not [k for k in groups if k[0][0] == INNER and k[0][1] == 8]
     del narrow
 
 
@@ -88,5 +88,24 @@ def test_blocks_within_inner_are_not_counted():
 def test_the_streams_a_layer_may_hold_are_excluded():
     wide = torch.zeros(ROWS, 8, dtype=torch.bfloat16, device="cuda")
     groups = census_over_inner(INNER, cover=(wide, None))
-    assert ((ROWS, 8), "torch.bfloat16") not in groups
+    assert not [k for k in groups if k[:2] == ((ROWS, 8), "torch.bfloat16")]
     del wide
+
+
+@requires_cuda
+def test_a_slice_of_a_covered_stream_is_not_a_leak():
+    """The census's second control: a band's slice names the same bytes as a
+    covered stream, so it must be filed as shared rather than own -- and a fresh
+    allocation of that shape must still be filed as own."""
+    width = 12
+    parent = torch.zeros(2 * ROWS, width, dtype=torch.bfloat16, device="cuda")
+    band = parent[INNER:]
+    assert int(band.shape[0]) > INNER
+    groups = census_over_inner(INNER, cover=(parent,))
+    shared = ((int(band.shape[0]), width), "torch.bfloat16", "shared")
+    assert groups.get(shared, 0) >= 1, groups
+    assert not any(k[2] == "own" and k[0] == shared[0] for k in groups), groups
+    copy = band.clone()
+    groups = census_over_inner(INNER, cover=(parent,))
+    assert groups.get((*shared[:2], "own"), 0) >= 1, groups
+    del copy, band, parent

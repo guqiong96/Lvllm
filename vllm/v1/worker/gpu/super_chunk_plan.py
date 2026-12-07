@@ -548,13 +548,20 @@ def census_over_inner(inner: int, cover=()) -> dict:
     """Group the live CUDA blocks holding more than ``inner`` rows.
 
     The invariant is that only a layer's own in/out streams may be that wide, so
-    ``cover`` names those by ``data_ptr()`` and what is left is a stage that never
-    consumed the plan. Nothing is allocated here on purpose: a census that
-    allocates reports its own temporaries as a per-layer leak.
+    ``cover`` names those and what is left is a stage that never consumed the
+    plan. Nothing is allocated here on purpose: a census that allocates reports
+    its own temporaries as a per-layer leak.
+
+    A block is filed as ``own`` or ``shared`` against the covered streams by
+    *storage*, not by address: a band's slice of the layer's whole-step stream
+    starts at its own pointer while naming the same bytes, and reading that as a
+    fresh wide allocation is how a correct stage gets accused of skipping a loop.
     """
     import gc
 
-    cover_ptrs = {t.data_ptr() for t in cover if t is not None}
+    live = [t for t in cover if t is not None]
+    cover_ptrs = {t.data_ptr() for t in live}
+    cover_storages = {t.untyped_storage().data_ptr() for t in live}
     groups: dict[tuple, int] = {}
     for obj in gc.get_objects():
         if not isinstance(obj, torch.Tensor) or not obj.is_cuda or obj.dim() < 2:
@@ -563,7 +570,9 @@ def census_over_inner(inner: int, cover=()) -> dict:
             continue
         if int(obj.shape[0]) <= int(inner) or obj.data_ptr() in cover_ptrs:
             continue
-        key = (tuple(int(d) for d in obj.shape), str(obj.dtype))
+        holder = obj.untyped_storage().data_ptr()
+        kind = "shared" if holder in cover_storages else "own"
+        key = (tuple(int(d) for d in obj.shape), str(obj.dtype), kind)
         groups[key] = groups.get(key, 0) + 1
     return groups
 
@@ -571,8 +580,8 @@ def census_over_inner(inner: int, cover=()) -> dict:
 def report_banding(rows: int, site: str, cover=()) -> None:
     """Say how this stage is banded, and what stayed wider than ``inner``.
 
-    One line per verdict, not per layer: a 43-fold repeat of the same table adds
-    nothing, while the first one names the stage.
+    Deduplicated per layer and table: the layer a wide block first appears at is
+    the answer here, so a single global line would hide it.
     """
     from vllm.forward_context import get_forward_context
     from vllm.utils.lk_moe_env import super_chunk_census_enabled
@@ -584,17 +593,25 @@ def report_banding(rows: int, site: str, cover=()) -> None:
     if int(rows) <= int(plan.inner):
         return
     groups = census_over_inner(plan.inner, cover)
-    key = tuple(sorted((str(k), v) for k, v in groups.items()))
+    key = (site, tuple(sorted((str(k), v) for k, v in groups.items())))
     if key in _CENSUS_REPORTED:
         return
     _CENSUS_REPORTED.add(key)
-    ordered = sorted(groups.items(), key=lambda kv: -kv[1])[:6]
+    own: dict[tuple, int] = {}
+    shared = 0
+    for (shape, dt, kind), n in groups.items():
+        if kind == "own":
+            own[(shape, dt)] = own.get((shape, dt), 0) + n
+        else:
+            shared += n
+    ordered = sorted(own.items(), key=lambda kv: -kv[1])[:6]
     table = " ".join(
         f"{list(shape)}x{n}+{dt.rsplit('.', 1)[-1]}"
         for (shape, dt), n in ordered)
     logger.info(
-        "[sc-census] first seen at %s rows=%d inner=%d banded=%s wider=%s%s",
-        site, rows, plan.inner, bounds is not None, len(groups),
+        "[sc-census] first seen at %s rows=%d inner=%d banded=%s own=%d "
+        "same-storage=%d%s",
+        site, rows, plan.inner, bounds is not None, sum(own.values()), shared,
         " | " + table if table else "")
 
 
