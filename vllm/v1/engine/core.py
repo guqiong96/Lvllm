@@ -58,7 +58,6 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
-from vllm.v1.worker.gpu.super_chunk_plan import report_starvation
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
@@ -1989,7 +1988,6 @@ class EngineCoreProc(EngineCore):
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
         if not model_executed and self.scheduler.has_requests():
-            report_starvation(self.scheduler)
             time.sleep(0.001)
 
         return model_executed

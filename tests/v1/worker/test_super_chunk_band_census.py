@@ -26,7 +26,6 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
     census_over_inner,
     report_row_capacity,
     report_row_window,
-    report_starvation,
     trace_nonfinite,
 )
 
@@ -226,38 +225,3 @@ def test_a_captured_step_is_not_traced(trace_on):
         assert trace_nonfinite(made, "capture_site", "captured") == 0
     graph.replay()
     torch.cuda.synchronize()
-
-
-class _Queues:
-    def __init__(self, n: int):
-        self.n = n
-
-    def __len__(self):
-        return self.n
-
-
-class _Sched:
-    def __init__(self, running=0, waiting=0, kv_holding=0, async_kv=0, deferred=0):
-        self.running = [None] * running
-        self.waiting = _Queues(waiting)
-        self.kv_holding_waiting = _Queues(kv_holding)
-        self.async_kv_waiting = _Queues(async_kv)
-        self.deferred_waiting = _Queues(deferred)
-        self.max_num_scheduled_tokens = 16384
-
-
-def test_the_starved_queues_are_named_once(recorder, monkeypatch):
-    """A step that runs no model while requests wait must say which queue holds
-    them, and a healthy signature must stay off the record."""
-    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
-    report_starvation(_Sched(waiting=1))
-    assert sum("waiting=1" in ln for ln in recorder.lines) == 1
-    report_starvation(_Sched(waiting=1))
-    assert sum("waiting=1" in ln for ln in recorder.lines) == 1
-    report_starvation(_Sched(kv_holding=1))
-    assert any("kv_holding=1" in ln for ln in recorder.lines)
-
-
-def test_the_starvation_report_needs_the_switch(recorder):
-    report_starvation(_Sched(waiting=1))
-    assert recorder.lines == []
