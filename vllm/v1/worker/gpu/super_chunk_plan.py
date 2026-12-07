@@ -44,6 +44,7 @@ __all__ = [
     "report_banding",
     "report_row_capacity",
     "report_row_window",
+    "report_starvation",
     "trace_nonfinite",
 ]
 
@@ -521,6 +522,7 @@ _BAND_REPORTED: set[tuple[str, str]] = set()
 _CENSUS_REPORTED: set[tuple] = set()
 _CAPACITY_REPORTED: set[tuple[str, int]] = set()
 _WINDOW_REPORTED: set[tuple[str, tuple[int, int]]] = set()
+_STARVATION_REPORTED: set[tuple[int, tuple]] = set()
 _NONFINITE_REPORTED: set[tuple[str, str]] = set()
 
 
@@ -647,6 +649,33 @@ def report_row_window(name: str, lo: int, hi: int, site: str = "") -> None:
     _WINDOW_REPORTED.add(key)
     logger.info(
         "[sc-win] %s rows [%d,%d) at %s", name, int(lo), int(hi), site or "-")
+
+
+def report_starvation(scheduler) -> None:
+    """Report once per queue signature that requests wait while a step ran no
+    model: the scheduler sleeps and asks again with nothing advanced, so the
+    first thing to learn is which queue is holding the work.
+    """
+    from vllm.utils.lk_moe_env import super_chunk_census_enabled
+
+    if not super_chunk_census_enabled():
+        return
+    queues = {
+        "waiting": len(scheduler.waiting),
+        "kv_holding": len(scheduler.kv_holding_waiting),
+        "async_kv": len(scheduler.async_kv_waiting),
+        "deferred": len(scheduler.deferred_waiting),
+    }
+    signature = (int(len(scheduler.running)), tuple(sorted(queues.items())))
+    if signature in _STARVATION_REPORTED:
+        return
+    _STARVATION_REPORTED.add(signature)
+    logger.info(
+        "[sc-starve] running=%d %s budget=%d",
+        len(scheduler.running),
+        " ".join(f"{name}={count}" for name, count in queues.items()),
+        scheduler.max_num_scheduled_tokens,
+    )
 
 
 def report_banding(rows: int, site: str, cover=()) -> None:
