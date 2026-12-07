@@ -105,3 +105,29 @@ def test_the_next_chunk_of_that_prompt_is_admitted_too():
     assert second.total_num_scheduled_tokens > 0, (
         "the request advanced once and then stalled"
     )
+
+
+def test_the_probe_prices_the_rows_the_allocator_will_ask_for():
+    """`allocate_slots` pays for the chunk plus the lookahead rows, so the
+    width the probe returns has to leave room for those rows as well."""
+    scheduler = _make_scheduler()
+    _window_resident_admission(scheduler)
+    (req,) = create_requests(num_requests=1, num_tokens=PROMPT, block_size=BLOCK)
+    scheduler.add_request(req)
+
+    lookahead = 2 * BLOCK
+    chunk = scheduler._largest_block_feasible_chunk(
+        req, 0, PROMPT, 0, False, lookahead
+    )
+    assert chunk > 0
+    manager = scheduler.kv_cache_manager
+    needed = manager.coordinator.get_num_blocks_to_allocate(
+        request_id=req.request_id,
+        num_tokens=chunk + lookahead,
+        new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
+        num_encoder_tokens=0,
+        total_computed_tokens=0,
+        num_local_computed_tokens=0,
+        num_tokens_main_model=chunk,
+    )
+    assert needed <= manager.block_pool.get_num_free_blocks()

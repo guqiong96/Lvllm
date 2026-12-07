@@ -1699,6 +1699,7 @@ class Scheduler(SchedulerInterface):
                             apply_admission_cap=(chunked or bool(
                                 num_computed_tokens
                             )),
+                            num_lookahead_tokens=effective_lookahead_tokens,
                         )
                         shrunk = self._reserve_prefill_lookahead(
                             request, num_computed_tokens, shrunk
@@ -4090,6 +4091,7 @@ class Scheduler(SchedulerInterface):
         hi: int,
         reserved_blocks: int,
         apply_admission_cap: bool = True,
+        num_lookahead_tokens: int = 0,
     ) -> int:
         """Largest prefill chunk (in tokens, <= hi) whose block demand fits
         the free pool, ignoring the token budget. Pure probe; returns 0 if
@@ -4106,7 +4108,7 @@ class Scheduler(SchedulerInterface):
             mid = lo + (hi - lo + 1) // 2
             probe = self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
-                num_tokens=num_computed_tokens + mid,
+                num_tokens=num_computed_tokens + mid + num_lookahead_tokens,
                 new_computed_blocks=(
                     self.kv_cache_manager.empty_kv_cache_blocks.blocks
                 ),
