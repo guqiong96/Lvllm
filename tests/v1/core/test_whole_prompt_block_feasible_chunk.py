@@ -117,7 +117,12 @@ def test_the_probe_prices_the_rows_the_allocator_will_ask_for():
 
     lookahead = 2 * BLOCK
     chunk = scheduler._largest_block_feasible_chunk(
-        req, 0, PROMPT, 0, num_lookahead_tokens=lookahead
+        req,
+        0,
+        PROMPT,
+        0,
+        num_lookahead_tokens=lookahead,
+        new_computed_blocks=scheduler.kv_cache_manager.empty_kv_cache_blocks.blocks,
     )
     assert chunk > 0
     manager = scheduler.kv_cache_manager
