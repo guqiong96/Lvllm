@@ -985,6 +985,7 @@ class Scheduler(SchedulerInterface):
 
             # Schedule newly needed KV blocks for the request.
             defer_self_prefill = False
+            chunk_width_shrunk = False
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
@@ -1002,6 +1003,41 @@ class Scheduler(SchedulerInterface):
                         and self.connector.has_pending_block_frees()
                     ):
                         break
+
+                    # A budget-width continuation chunk can cost more blocks
+                    # than the pool pays, with nothing in flight to free them.
+                    if (
+                        not chunk_width_shrunk
+                        and request.is_prefill_chunk
+                        and self.kv_cache_manager.reclaim_blocks is None
+                        and not request.num_in_flight_tokens
+                        and num_new_tokens > 1
+                    ):
+                        chunk_width_shrunk = True
+                        shrunk = self._largest_block_feasible_chunk(
+                            request,
+                            request.num_computed_tokens,
+                            num_new_tokens,
+                            0,
+                            num_lookahead_tokens=self.num_lookahead_tokens,
+                            new_computed_blocks=(
+                                self.kv_cache_manager.empty_kv_cache_blocks.blocks
+                            ),
+                        )
+                        shrunk = self._reserve_prefill_lookahead(
+                            request, request.num_computed_tokens, shrunk
+                        )
+                        self._kv_step_trace(
+                            "running_shrink",
+                            req=request.request_id,
+                            want=num_new_tokens,
+                            shrunk=shrunk,
+                            computed=request.num_computed_tokens,
+                            free=self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                        )
+                        if 0 < shrunk < num_new_tokens:
+                            num_new_tokens = shrunk
+                            continue
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.

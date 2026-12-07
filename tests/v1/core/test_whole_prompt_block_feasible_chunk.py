@@ -162,3 +162,46 @@ def test_a_preempted_prompt_comes_back_at_a_payable_width():
         "a preempted prompt was retried at a width the pool cannot pay"
     )
     assert resumed.num_scheduled_tokens[req.request_id] <= FEASIBLE
+
+
+# A prompt wider than two feasible chunks, so the token budget asks for the
+# whole rest of it as the second chunk.
+LONG_NUM_BLOCKS = 100
+
+
+def _make_long_scheduler():
+    layer = new_sliding_window_layer(
+        sliding_window=WINDOW,
+        block_size=BLOCK,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    return create_scheduler(
+        num_blocks=LONG_NUM_BLOCKS,
+        block_size=BLOCK,
+        max_num_batched_tokens=BUDGET,
+        max_model_len=BUDGET,
+        kv_cache_layer_config=layer,
+    )
+
+
+def test_a_continuation_chunk_is_narrowed_not_preempted():
+    """The pool prices a continuation chunk's rows too: once the first chunk is
+    in, the recycling window is narrower than the budget's width, and the only
+    way the scheduler had to answer that was to preempt itself - which leaves it
+    recomputing the same chunk forever."""
+    scheduler = _make_long_scheduler()
+    _window_resident_admission(scheduler)
+    (req,) = create_requests(num_requests=1, num_tokens=PROMPT, block_size=BLOCK)
+    scheduler.add_request(req)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens[req.request_id] > 0
+    scheduler.update_from_output(first, _model_output(req.request_id))
+
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens.get(req.request_id, 0) > 0, (
+        "the continuation chunk was refused outright"
+    )
+    assert req.num_preemptions == 0, "the request self-preempted to recompute a chunk"
