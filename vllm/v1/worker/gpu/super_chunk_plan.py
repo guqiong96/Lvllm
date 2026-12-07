@@ -30,11 +30,18 @@ import torch
 
 import numpy as np
 
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 __all__ = [
     "SuperChunkPlan",
     "slice_row_ranges",
     "compute_token_bounds",
     "plan_from_num_scheduled_tokens",
+    "band_bounds",
+    "census_over_inner",
+    "report_banding",
 ]
 
 
@@ -505,3 +512,93 @@ def concat_slices(parts):
     if isinstance(first, list):
         return [concat_slices([p[i] for p in parts]) for i in range(len(first))]
     raise TypeError(f"cannot join a model output of type {type(first).__name__}")
+
+
+_BAND_REPORTED: set[tuple[str, str]] = set()
+_CENSUS_REPORTED: set[tuple] = set()
+
+
+def band_bounds(plan, rows: int, site: str) -> list[tuple[int, int]] | None:
+    """The bands ``site`` must loop over, or None for a monolithic run.
+
+    None is a verdict, not an absence: a stage that quietly keeps its whole-step
+    shape is how a block wider than ``inner`` survives a super-chunk step, and
+    that is the one failure mode the plan cannot fix by itself.
+    """
+    from vllm.utils.lk_moe_env import super_chunk_loops_disabled
+
+    bounds = [(int(lo), int(hi)) for lo, hi in (plan.bounds if plan else ())]
+    if len(bounds) > 1 and bounds[-1][1] == int(rows):
+        if super_chunk_loops_disabled(site):
+            reason = "loop off"
+        else:
+            _report_band(site, f"BAND bands={len(bounds)} rows={rows}")
+            return bounds
+    if not bounds:
+        reason = "no plan"
+    elif len(bounds) == 1:
+        reason = "single band"
+    elif bounds[-1][1] != int(rows):
+        reason = f"plan ends at {bounds[-1][1]} rows, forward has {rows}"
+    _report_band(site, f"FALLBACK {reason}")
+    return None
+
+
+def census_over_inner(inner: int, cover=()) -> dict:
+    """Group the live CUDA blocks holding more than ``inner`` rows.
+
+    The invariant is that only a layer's own in/out streams may be that wide, so
+    ``cover`` names those by ``data_ptr()`` and what is left is a stage that never
+    consumed the plan. Nothing is allocated here on purpose: a census that
+    allocates reports its own temporaries as a per-layer leak.
+    """
+    import gc
+
+    cover_ptrs = {t.data_ptr() for t in cover if t is not None}
+    groups: dict[tuple, int] = {}
+    for obj in gc.get_objects():
+        if not isinstance(obj, torch.Tensor) or not obj.is_cuda or obj.dim() < 2:
+            continue
+        if obj.dtype not in (torch.bfloat16, torch.float16):
+            continue
+        if int(obj.shape[0]) <= int(inner) or obj.data_ptr() in cover_ptrs:
+            continue
+        key = (tuple(int(d) for d in obj.shape), str(obj.dtype))
+        groups[key] = groups.get(key, 0) + 1
+    return groups
+
+
+def report_banding(rows: int, site: str, cover=()) -> None:
+    """Say how this stage is banded, and what stayed wider than ``inner``.
+
+    One line per verdict, not per layer: a 43-fold repeat of the same table adds
+    nothing, while the first one names the stage.
+    """
+    from vllm.forward_context import get_forward_context
+    from vllm.utils.lk_moe_env import super_chunk_census_enabled
+
+    plan = getattr(get_forward_context(), "super_chunk_plan", None)
+    bounds = band_bounds(plan, rows, site)
+    if not super_chunk_census_enabled() or plan is None:
+        return
+    if int(rows) <= int(plan.inner):
+        return
+    groups = census_over_inner(plan.inner, cover)
+    key = tuple(sorted((str(k), v) for k, v in groups.items()))
+    if key in _CENSUS_REPORTED:
+        return
+    _CENSUS_REPORTED.add(key)
+    ordered = sorted(groups.items(), key=lambda kv: -kv[1])[:6]
+    table = " ".join(
+        f"{list(shape)}x{n}+{dt.rsplit('.', 1)[-1]}"
+        for (shape, dt), n in ordered)
+    logger.info(
+        "[sc-census] first seen at %s rows=%d inner=%d banded=%s wider=%s%s",
+        site, rows, plan.inner, bounds is not None, len(groups),
+        " | " + table if table else "")
+
+
+def _report_band(site: str, verdict: str) -> None:
+    if (site, verdict) not in _BAND_REPORTED:
+        _BAND_REPORTED.add((site, verdict))
+        logger.info("[sc-band] site=%s %s", site, verdict)

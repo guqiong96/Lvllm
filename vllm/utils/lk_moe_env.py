@@ -228,6 +228,12 @@ class LKMoEEnvs:
     LK_SYNC_STAGES = EnvBool(False)
     # Attribute every boot-time GiB to the holder that took it (vram_ledger).
     LK_VRAM_LEDGER = EnvBool(False)
+    # Control for the banding census: <SITE>'s stage runs monolithic instead of
+    # per band. A census PASS means nothing unless switching a site makes it FAIL.
+    LK_SUPER_CHUNK_NO_LOOPS = EnvBool(False)
+    # Report every live block wider than the inner width, so a stage that never
+    # got the plan is read off the log instead of guessed at.
+    LK_SUPER_CHUNK_CENSUS = EnvBool(False)
 
     # Engram rows served from the checkpoint file by the lk_moe N1 filler: the
     # table is never materialized, so the rows live only in the safetensors shard.
@@ -595,6 +601,23 @@ def is_sync_stages() -> bool:
 
 def is_vram_ledger_enabled() -> bool:
     return bool(envs.LK_VRAM_LEDGER.get())
+
+
+def super_chunk_loops_disabled(site: str) -> bool:
+    """Whether a model-side stage must run monolithic for a census run.
+
+    The one reader of LK_SUPER_CHUNK_NO_<SITE>; a value that does not parse is an
+    error rather than a silently banded stage.
+    """
+    if envs.LK_SUPER_CHUNK_NO_LOOPS.get():
+        return True
+    raw = os.getenv(f"LK_SUPER_CHUNK_NO_{site.upper()}")
+    return EnvBool(False).parse(raw) if raw is not None else False
+
+
+def super_chunk_census_enabled() -> bool:
+    """Whether a wide forward reports the blocks above the inner width."""
+    return bool(envs.LK_SUPER_CHUNK_CENSUS.get())
 
 
 def get_pool_slots() -> int:

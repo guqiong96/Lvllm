@@ -87,6 +87,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.deep_gemm import bf16_mega_gate
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.gpu.super_chunk_plan import report_banding
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
@@ -603,6 +604,8 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         config = vllm_config.model_config.hf_config
         self.hidden_size = config.hidden_size
+        # Names this layer in the banding report, which logs once per verdict.
+        self.sc_site = prefix
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
 
         self.rms_norm_eps = config.rms_norm_eps
@@ -753,6 +756,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         """With `reuse_residual`, the caller hands `residual` over and the
         unfused mHC post/pre writes the next residual into its storage. A first
         layer that starts from `residual = x` never overwrites `x`."""
+        report_banding(
+            x.shape[0], self.sc_site, (x, residual, post_mix, res_mix))
         fused_post_pre = (
             mhc_fused_post_pre_tilelang_reuse_residual
             if reuse_residual
