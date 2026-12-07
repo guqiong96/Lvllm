@@ -147,8 +147,12 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         assert isinstance(self.kv_cache_spec, MLAAttentionSpec)
         self.block_size = self.kv_cache_spec.block_size
 
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
         self.token_to_req_indices = torch.zeros(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            get_forward_token_width(
+                self.vllm_config.scheduler_config.max_num_batched_tokens
+            ),
             dtype=torch.int32,
             device=self.device,
         )

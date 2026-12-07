@@ -951,7 +951,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         spec_config = vllm_config.speculative_config
         if get_pp_group().is_last_rank and needs_mtp_hidden_buffer(spec_config):
             self._mtp_hidden_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                get_forward_token_width(
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                ),
                 self.hc_dim,
                 dtype=vllm_config.model_config.dtype,
             )
