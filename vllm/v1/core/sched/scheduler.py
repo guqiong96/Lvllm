@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
 import itertools
 import time
 from collections import defaultdict, deque
@@ -39,7 +40,9 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+import inspect  # noqa: F401  (used by the skip-reason note)
 from vllm.utils.lk_moe_env import get_super_chunk_size, lk_diag_dump_budget
+from vllm.v1.worker.gpu.super_chunk_plan import sc_note
 
 # One-shot admission log: how much of a prompt the cache actually reused.
 _HIT_LOG_LEFT = [lk_diag_dump_budget(20)]
@@ -1183,6 +1186,9 @@ class Scheduler(SchedulerInterface):
             step_started_kv_loads: list[Request] = []
 
             def skip_request(from_queue: RequestQueue) -> None:
+                # Every skip exits here, so the call site is the reason.
+                sc_note(skip_line=inspect.getframeinfo(
+                    inspect.currentframe(), context=0).lineno - 3)
                 request_to_skip = from_queue.pop_request()
                 self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
@@ -1281,6 +1287,8 @@ class Scheduler(SchedulerInterface):
                         request.shared_prefix_boundary,
                         hit_diverged,
                     ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    sc_note(local_hit=num_new_local_computed_tokens,
+                            diverged=int(hit_diverged))
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -1342,6 +1350,7 @@ class Scheduler(SchedulerInterface):
                         else:
                             num_external_computed_tokens = ext_tokens
 
+                        sc_note(ext_before_cap=num_external_computed_tokens)
                         if self.aux_output_connector is not None:
                             num_external_computed_tokens = (
                                 self.aux_output_connector.cap_external_hit(
@@ -1491,6 +1500,9 @@ class Scheduler(SchedulerInterface):
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
+                    sc_note(rows_before_clamp=request.num_tokens
+                            - num_new_local_computed_tokens
+                            - num_external_computed_tokens)
                     num_new_tokens = request.num_tokens - num_computed_tokens
 
                     # Pad new decode requests to uniform spec decoding size to

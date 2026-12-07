@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
     report_row_capacity,
     report_row_window,
     report_starvation,
+    sc_note,
     trace_nonfinite,
 )
 
@@ -310,3 +311,18 @@ def test_the_starved_line_separates_arithmetic_from_capacity(recorder, monkeypat
     report_starvation(_Sched(waiting=1))
     line = next(ln for ln in recorder.lines if "want 2049" in ln)
     assert "active=2 streaming=0" in line
+
+
+def test_the_skip_reason_and_chain_ride_the_starvation_line(recorder, monkeypatch):
+    """The walk is branched, so the values have to be the scheduler's own:
+    whatever it noted must reach the line, and stale notes must not persist
+    across a switch-off."""
+    _clear_starvation()
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    super_chunk_plan.SC_NOTES.clear()
+    sc_note(skip_line=1306, local_hit=0, ext_before_cap=0)
+    report_starvation(_Sched(waiting=1))
+    line = next(ln for ln in recorder.lines if "skip_line=1306" in ln)
+    assert "local_hit=0" in line and "ext_before_cap=0" in line

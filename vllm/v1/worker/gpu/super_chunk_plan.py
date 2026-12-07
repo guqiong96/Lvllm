@@ -45,6 +45,7 @@ __all__ = [
     "report_row_capacity",
     "report_row_window",
     "report_starvation",
+    "sc_note",
     "trace_nonfinite",
 ]
 
@@ -523,6 +524,7 @@ _CENSUS_REPORTED: set[tuple] = set()
 _CAPACITY_REPORTED: set[tuple[str, int]] = set()
 _WINDOW_REPORTED: set[tuple[str, tuple[int, int]]] = set()
 _STARVATION_REPORTED: set[tuple[int, tuple]] = set()
+SC_NOTES: dict[str, int] = {}
 _NONFINITE_REPORTED: set[tuple[str, str]] = set()
 
 
@@ -651,6 +653,13 @@ def report_row_window(name: str, lo: int, hi: int, site: str = "") -> None:
         "[sc-win] %s rows [%d,%d) at %s", name, int(lo), int(hi), site or "-")
 
 
+def sc_note(**fields: int) -> None:
+    """Remember the scheduler's own intermediate values for the starvation
+    line: the walk is branched, so the values are captured where they are set.
+    """
+    SC_NOTES.update(fields)
+
+
 def report_starvation(scheduler) -> None:
     """Report once per queue signature that requests wait while a step ran no
     model: the scheduler sleeps and asks again with nothing advanced, so the
@@ -685,17 +694,20 @@ def report_starvation(scheduler) -> None:
             f" sampled {int(scheduler.num_sampled_tokens_per_step)}"
             f" status {req.status.name}"
         )
-    signature = (int(len(scheduler.running)), tuple(sorted(queues.items())), head)
+    notes = " ".join(f"{k}={v}" for k, v in sorted(SC_NOTES.items()))
+    signature = (int(len(scheduler.running)), tuple(sorted(queues.items())), head,
+                 notes)
     if signature in _STARVATION_REPORTED:
         return
     _STARVATION_REPORTED.add(signature)
     logger.info(
-        "[sc-starve] running=%d %s budget=%d active=%d streaming=%d%s",
+        "[sc-starve] running=%d %s budget=%d active=%d streaming=%d %s%s",
         len(scheduler.running),
         " ".join(f"{name}={count}" for name, count in queues.items()),
         scheduler.max_num_scheduled_tokens,
         scheduler.max_num_active_reqs,
         scheduler.num_waiting_for_streaming_input,
+        notes,
         head,
     )
 
