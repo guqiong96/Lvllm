@@ -1681,6 +1681,9 @@ class Scheduler(SchedulerInterface):
                         # A reclaim hook answers "no" with "not this step";
                         # chopping its chunk would allocate what it refused.
                         and self.kv_cache_manager.reclaim_blocks is None
+                        # An in-flight chunk of this request frees its blocks
+                        # when it settles, so waiting is the fix, not a chop.
+                        and not request.num_in_flight_tokens
                         and num_new_tokens > 1
                     ):
                         # A chunk spanning the rest of the prompt is the one the
@@ -1694,11 +1697,6 @@ class Scheduler(SchedulerInterface):
                             num_computed_tokens,
                             num_new_tokens - 1 if chunked else num_new_tokens,
                             reserved_blocks,
-                            # Nothing computed yet means nothing recyclable: the
-                            # first chunk pays the per-step demand in full.
-                            apply_admission_cap=(chunked or bool(
-                                num_computed_tokens
-                            )),
                             num_lookahead_tokens=effective_lookahead_tokens,
                         )
                         shrunk = self._reserve_prefill_lookahead(
@@ -4090,7 +4088,6 @@ class Scheduler(SchedulerInterface):
         num_computed_tokens: int,
         hi: int,
         reserved_blocks: int,
-        apply_admission_cap: bool = True,
         num_lookahead_tokens: int = 0,
     ) -> int:
         """Largest prefill chunk (in tokens, <= hi) whose block demand fits
@@ -4116,7 +4113,9 @@ class Scheduler(SchedulerInterface):
                 total_computed_tokens=0,
                 num_local_computed_tokens=0,
                 num_tokens_main_model=num_computed_tokens + mid,
-                apply_admission_cap=apply_admission_cap,
+                # `allocate_slots` compares the per-step demand, so the probe
+                # has to price that one.
+                apply_admission_cap=False,
             )
             if probe <= free - reserved_blocks:
                 lo = mid
