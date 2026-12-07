@@ -164,8 +164,8 @@ def test_the_walk_has_no_switch_to_turn_it_off():
 
     assert not hasattr(envs, "LK_SUPER_CHUNK_SLICE_FORWARD")
     source = inspect.getsource(model_runner.GPUModelRunner.execute_model)
-    walk = "elif super_chunk_plan is not None:"
-    assert source.count(walk) == 1, "the walk must depend on the plan alone"
+    walk = "elif super_chunk_plan is not None and dummy_run:"
+    assert source.count(walk) == 1, "only the profile may be cut by the runner"
 
 
 def _concat():

@@ -2565,9 +2565,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.ubatch_runner.run(
                         self.model, model_inputs, ubatch_state
                     )
-                elif super_chunk_plan is not None:
-                    # Walk the plan, not one SUB_M-wide call, so every buffer a
-                    # layer materializes spans inner rows, not SUB_M.
+                elif super_chunk_plan is not None and dummy_run:
+                    # A served step is sliced by its components; a component that
+                    # needs whole-batch tensors would see a narrow view from here.
                     from vllm.forward_context import get_forward_context
 
                     total = input_batch.num_tokens_after_padding
