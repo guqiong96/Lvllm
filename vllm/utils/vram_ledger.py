@@ -682,3 +682,114 @@ def step_peak_bytes() -> int:
     peak; the free-memory drop sees it, and it competes with KV just the same.
     """
     return _CARD_PEAK_BYTES
+
+
+_STAGE: dict | None = None
+_STAGE_PRINT_MIB = 8.0
+
+
+def _stage_tensors(values):
+    import torch
+
+    for v in values:
+        if isinstance(v, torch.Tensor):
+            yield v
+        elif isinstance(v, (list, tuple)):
+            yield from _stage_tensors(v)
+
+
+def _stage_note(name: str, kind: str, values) -> None:
+    """One component boundary, both accounts, relative to the window start."""
+    st = _STAGE
+    if st is None:
+        return
+    import torch
+
+    tensors = [t for t in _stage_tensors(values) if t.is_cuda and t.dim()]
+    if not st["rows"] and kind == "in" and tensors:
+        st["rows"] = max(t.size(0) for t in tensors)
+    carries = st["rows"] != 0 and any(
+        t.size(0) == st["rows"] for t in tensors if t.dim()
+    )
+    alloc = torch.cuda.memory_allocated() / _GiB
+    free = torch.cuda.mem_get_info()[0] / _GiB
+    st["min_free"] = min(st["min_free"], free)
+    advanced = alloc > st["peak"] + st["print_mib"] / 1024
+    if kind == "out" and (carries or advanced):
+        st["peak"] = max(st["peak"], alloc)
+        moved = advanced or free <= st["last_free"] - st["print_mib"] / 1024
+        st["last_free"] = free
+        if moved or st["count"] < 24:
+            st["count"] += 1
+            print(
+                f"[vram] stage {name} {kind}: live={alloc - st['alloc0']:+.3f} "
+                f"peak={st['peak'] - st['alloc0']:+.3f} free={free:.3f} "
+                f"rows={st['rows']}\n",
+                end="",
+                flush=True,
+            )
+
+
+def stage_begin(model, max_depth: int = 4) -> None:
+    """Measure a forward per component: entry/exit of every shallow module."""
+    if not enabled():
+        return
+    import torch
+
+    st = {
+        "alloc0": torch.cuda.memory_allocated() / _GiB,
+        "peak": torch.cuda.memory_allocated() / _GiB,
+        "min_free": torch.cuda.mem_get_info()[0] / _GiB,
+        "last_free": torch.cuda.mem_get_info()[0] / _GiB,
+        "rows": 0,
+        "count": 0,
+        "handles": [],
+        "print_mib": _STAGE_PRINT_MIB,
+    }
+    _set_stage(st)
+    for name, module in model.named_modules():
+        if not name or name.count(".") > max_depth:
+            continue
+        st["handles"].append(
+            module.register_forward_pre_hook(_stage_hook(name, "in"), with_kwargs=True)
+        )
+        st["handles"].append(
+            module.register_forward_hook(_stage_hook(name, "out"))
+        )
+
+
+def _set_stage(st: dict) -> None:
+    global _STAGE
+    _STAGE = st
+
+
+def _stage_hook(name: str, kind: str):
+    def pre(module, args, kwargs):
+        _stage_note(name, kind, list(args) + list(kwargs.values()))
+
+    def post(module, args, output):
+        _stage_note(name, kind, output if isinstance(output, tuple) else [output])
+
+    return pre if kind == "in" else post
+
+
+def stage_end() -> None:
+    """Close the component window, reporting what it never let go of."""
+    st = _STAGE
+    if st is None:
+        return
+    import torch
+
+    for handle in st["handles"]:
+        handle.remove()
+    alloc = torch.cuda.memory_allocated() / _GiB
+    free = torch.cuda.mem_get_info()[0] / _GiB
+    print(
+        f"[vram] stage_end: live={alloc - st['alloc0']:+.3f}"
+        f" peak={st['peak'] - st['alloc0']:+.3f}"
+        f" low_free={st['min_free']:.3f} end_free={free:.3f}"
+        f" rows={st['rows']}\n",
+        end="",
+        flush=True,
+    )
+    _set_stage(None)
