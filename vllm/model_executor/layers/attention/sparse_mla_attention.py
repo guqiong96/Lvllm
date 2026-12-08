@@ -351,8 +351,16 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self.model_config = vllm_config.model_config
         self.mla_dims = get_mla_dims(self.model_config)
         self.topk_tokens: int = vllm_config.model_config.hf_text_config.index_topk
+        from vllm.utils.lk_moe_env import get_forward_token_width
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+        # A super-chunk forward carries max(inner, SUB_M) rows, and a slice's map
+        # sits above the step's: see CommonAttentionMetadata.super_chunk_rows.
+        self._req_id_step_rows = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.req_id_per_token_buffer = torch.empty(
-            (vllm_config.scheduler_config.max_num_batched_tokens,),
+            (super_chunk_buffer_rows(self._req_id_step_rows),),
             dtype=torch.int32,
             device=device,
         )
@@ -496,7 +504,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self,
         common_attn_metadata: "CommonAttentionMetadata",
     ) -> torch.Tensor:
-        return common_attn_metadata.token_to_req_indices(self.req_id_per_token_buffer)
+        return common_attn_metadata.token_to_req_indices(
+            self.req_id_per_token_buffer, self._req_id_step_rows
+        )
 
     def _build_chunked_context_fields(
         self,

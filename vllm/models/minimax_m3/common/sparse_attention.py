@@ -68,6 +68,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    super_chunk_buffer_rows,
 )
 from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
@@ -305,17 +306,23 @@ class MiniMaxM3SparseMetadataBuilder(
         # The request itself, not the gate: the buffer is the same whatever the
         # head count, and a builder cannot see which indexer its layers picked.
         self.use_aiter_sparse_pa = _minimax_m3_aiter_sparse_pa_requested()
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
+        self._page16_step_rows = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.page16_slot_mapping_buffer: torch.Tensor | None = None
         if self.use_aiter_sparse_pa:
             self.page16_slot_mapping_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                super_chunk_buffer_rows(self._page16_step_rows),
                 dtype=torch.int64,
                 device=device,
             )
         self.varlen_decode = self._use_varlen_decode(vllm_config)
-        self.token_to_req_buffer = make_token_to_req_buffer(
-            vllm_config, device, self.varlen_decode
-        )
+        (
+            self.token_to_req_buffer,
+            self._req_id_step_rows,
+        ) = make_token_to_req_buffer(vllm_config, device, self.varlen_decode)
 
     def build(
         self,
@@ -391,6 +398,7 @@ class MiniMaxM3SparseMetadataBuilder(
                 num_decode_tokens,
                 self.token_to_req_buffer,
                 self.varlen_decode,
+                self._req_id_step_rows,
             )
             decode_metadata = MiniMaxM3SparseDecodeMetadata(
                 seq_lens=seq_lens[:num_decodes],
@@ -406,7 +414,9 @@ class MiniMaxM3SparseMetadataBuilder(
             page16_slot_mapping = minimax_m3_rebase_slots_to_page16(
                 slot_mapping,
                 self.kv_cache_spec.block_size,
-                out=self.page16_slot_mapping_buffer[: slot_mapping.shape[0]],
+                out=common_attn_metadata.super_chunk_rows(
+                    self.page16_slot_mapping_buffer, self._page16_step_rows
+                )[: slot_mapping.shape[0]],
             )
 
         return MiniMaxM3SparseMetadata(

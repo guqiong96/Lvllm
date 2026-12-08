@@ -183,21 +183,6 @@ class CompressedSlotMappingKernel(
         )
 
 
-def compressed_slot_rows(step_rows: int) -> int:
-    """Rows a compressed slot buffer needs: the step's, plus room for a slice's."""
-    return 2 * step_rows
-
-
-def compressed_slot_region(
-    buffer: torch.Tensor, step_rows: int, slice_start: int | None
-) -> torch.Tensor:
-    """One build's own rows in a buffer every build of the step shares: a slice
-    sits above the step's rows, because the step is built last."""
-    if slice_start is None:
-        return buffer[:step_rows]
-    return buffer[step_rows + int(slice_start) :]
-
-
 def get_compressed_slot_mapping(
     num_tokens: int,
     slot_mapping: torch.Tensor,

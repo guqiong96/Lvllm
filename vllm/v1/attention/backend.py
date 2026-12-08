@@ -406,6 +406,11 @@ class AttentionMetadata:
 T = TypeVar("T", bound=AttentionMetadata)
 
 
+def super_chunk_buffer_rows(step_rows: int) -> int:
+    """Rows a builder buffer needs: the step's, plus room for a slice's."""
+    return 2 * step_rows
+
+
 @dataclass(slots=True)
 class CommonAttentionMetadata:
     """Per-batch attention metadata, shared across layers and backends.
@@ -526,8 +531,29 @@ class CommonAttentionMetadata:
             self._num_computed_tokens_cache = self.seq_lens - query_lens
         return self._num_computed_tokens_cache
 
-    def token_to_req_indices(self, buffer: torch.Tensor) -> torch.Tensor:
-        """Build or reuse the per-token request index mapping."""
+    def super_chunk_row_offset(self, step_rows: int) -> int:
+        """Where this build's rows start in a buffer every build of the step shares.
+
+        The step is built after its slices, so a slice sits above the step's rows."""
+        slice_start = self.super_chunk_slice_start
+        return 0 if slice_start is None else step_rows + int(slice_start)
+
+    def super_chunk_rows(self, buffer: torch.Tensor, step_rows: int) -> torch.Tensor:
+        """This build's own rows of a builder buffer, as a view."""
+        start = self.super_chunk_row_offset(step_rows)
+        end = step_rows if self.super_chunk_slice_start is None else buffer.shape[0]
+        return buffer[start:end]
+
+    def token_to_req_indices(
+        self, buffer: torch.Tensor, step_rows: int
+    ) -> torch.Tensor:
+        """This build's own rows of the per-token request index map.
+
+        `step_rows` is the width of the step the buffer was sized for: the map is
+        cached as a view of these rows, so rows another build of the same step
+        writes would read back that build's request numbering.
+        """
+        buffer = self.super_chunk_rows(buffer, step_rows)
         num_tokens = self.num_actual_tokens
         if self._token_to_req_indices_cache is not None:
             assert self._token_to_req_indices_cache.device == buffer.device

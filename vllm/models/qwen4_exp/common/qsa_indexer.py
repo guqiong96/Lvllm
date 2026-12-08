@@ -491,6 +491,7 @@ def build_qsa_metadata_triton(
     visible_blocks_buffer: torch.Tensor,
     slot_mapping_buffer: torch.Tensor,
     *,
+    token_to_req_step_rows: int,
     storage_block_size: int,
     compress_ratio: int,
     circular_buffer_size: int = 0,
@@ -501,7 +502,9 @@ def build_qsa_metadata_triton(
     num_tokens = common_attn_metadata.num_actual_tokens
     # One query_start_loc boundary per request plus the leading zero.
     num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
-    token_to_req = token_to_req_buffer[:num_tokens]
+    token_to_req = common_attn_metadata.super_chunk_rows(
+        token_to_req_buffer, token_to_req_step_rows
+    )[:num_tokens]
     logical_positions = logical_positions_buffer[:num_tokens]
     visible_blocks = visible_blocks_buffer[:num_tokens]
     slot_mapping = slot_mapping_buffer[:num_tokens]
@@ -612,6 +615,7 @@ def _build_qsa_metadata_torch(
     visible_blocks_buffer: torch.Tensor,
     slot_mapping_buffer: torch.Tensor,
     *,
+    token_to_req_step_rows: int,
     storage_block_size: int,
     compress_ratio: int,
     circular_buffer_size: int = 0,
@@ -624,9 +628,9 @@ def _build_qsa_metadata_torch(
     logical_positions = logical_positions_buffer[:num_tokens]
     visible_blocks = visible_blocks_buffer[:num_tokens]
 
-    token_to_req = common_attn_metadata.token_to_req_indices(token_to_req_buffer)[
-        :num_tokens
-    ]
+    token_to_req = common_attn_metadata.token_to_req_indices(
+        token_to_req_buffer, token_to_req_step_rows
+    )[:num_tokens]
     logical_positions[:num_mapped_tokens].copy_(
         _logical_positions(
             common_attn_metadata.query_start_loc,
@@ -794,8 +798,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         max_tokens = get_forward_token_width(
             vllm_config.scheduler_config.max_num_batched_tokens
         )
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+        self._req_id_step_rows = max_tokens
         self.token_to_req_buffer = torch.empty(
-            max_tokens, dtype=torch.int32, device=device
+            super_chunk_buffer_rows(max_tokens), dtype=torch.int32, device=device
         )
         self.slot_mapping_buffer = torch.empty(
             max_tokens, dtype=torch.int64, device=device
@@ -865,6 +872,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                 self.logical_positions_buffer,
                 self.visible_blocks_buffer,
                 self.slot_mapping_buffer,
+                token_to_req_step_rows=self._req_id_step_rows,
                 storage_block_size=self.storage_block_size,
                 compress_ratio=self.compress_ratio,
                 circular_buffer_size=(

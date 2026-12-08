@@ -528,6 +528,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             self._layer_types.add(_layer_type_for(int(ratio)))
 
         from vllm.utils.lk_moe_env import get_forward_token_width
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
 
         max_tokens = get_forward_token_width(
             self.vllm_config.scheduler_config.max_num_batched_tokens
@@ -535,7 +536,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # Two step widths: one super-chunk step builds each slice and then the
         # step itself, and these rows hold build-local request indices.
         self.token_to_req_indices = torch.zeros(
-            2 * max_tokens,
+            super_chunk_buffer_rows(max_tokens),
             dtype=torch.int32,
             device=self.device,
         )
@@ -586,7 +587,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 max_tokens, dtype=torch.int32, device=self.device
             )
         self.is_valid_token = torch.zeros(
-            2 * max_tokens,
+            super_chunk_buffer_rows(max_tokens),
             dtype=torch.bool,
             device=self.device,
         )
@@ -652,10 +653,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # A super-chunk slice's own values go above the step's rows; the fill
         # output is a function of absolute position, so that stays on the step's.
         slice_start = common_attn_metadata.super_chunk_slice_start
-        value_rows = 0 if slice_start is None else self._max_tokens + slice_start
+        value_rows = common_attn_metadata.super_chunk_row_offset(self._max_tokens)
         fill_rows = (0 if slice_start is None else slice_start) + num_decode_tokens
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices[value_rows:]
+            self.token_to_req_indices, self._max_tokens
         )
         is_valid_token = self.is_valid_token[
             value_rows : value_rows + slot_mapping.shape[0]

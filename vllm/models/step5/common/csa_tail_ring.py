@@ -97,7 +97,15 @@ class Step5CSATailRingMetadataBuilder(AttentionMetadataBuilder):
         context = self.vllm_config.compilation_config.static_forward_context
         self.layers = [cast("Step5CSATailRing", context[n]) for n in self.layer_names]
         tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
-        self.token_to_req = torch.zeros(tokens, dtype=torch.int32, device=self.device)
+        from vllm.utils.lk_moe_env import get_forward_token_width
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+        self._req_id_step_rows = get_forward_token_width(tokens)
+        self.token_to_req = torch.zeros(
+            super_chunk_buffer_rows(self._req_id_step_rows),
+            dtype=torch.int32,
+            device=self.device,
+        )
         self.base = torch.empty(tokens, dtype=torch.int64, device=self.device)
         self.slot_mapping = torch.empty(tokens, dtype=torch.int64, device=self.device)
 
@@ -116,7 +124,9 @@ class Step5CSATailRingMetadataBuilder(AttentionMetadataBuilder):
             self.slot_mapping,
             block_table,
             block_table.stride(0),
-            common_attn_metadata.token_to_req_indices(self.token_to_req),
+            common_attn_metadata.token_to_req_indices(
+                self.token_to_req, self._req_id_step_rows
+            ),
             positions,
             common_attn_metadata.seq_lens,
             common_attn_metadata.query_start_loc,

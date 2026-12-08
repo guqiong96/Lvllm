@@ -42,10 +42,9 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    super_chunk_buffer_rows,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import (
-    compressed_slot_region,
-    compressed_slot_rows,
     get_compressed_slot_mapping,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
@@ -858,8 +857,11 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # A super-chunk step builds each slice and then itself into these rows:
+        # see CommonAttentionMetadata.super_chunk_rows.
+        self._slot_step_rows = _token_budget(vllm_config.scheduler_config)
         self.slot_mapping_buffer = torch.empty(
-            _token_budget(vllm_config.scheduler_config),
+            super_chunk_buffer_rows(self._slot_step_rows),
             dtype=torch.int64,
             device=device,
         )
@@ -876,9 +878,9 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         slot_mapping = common_attn_metadata.slot_mapping
         positions = common_attn_metadata.positions
         if positions is not None:
-            slot_mapping_buffer = self.slot_mapping_buffer[
-                : slot_mapping.numel()
-            ].view_as(slot_mapping)
+            slot_mapping_buffer = common_attn_metadata.super_chunk_rows(
+                self.slot_mapping_buffer, self._slot_step_rows
+            )[: slot_mapping.numel()].view_as(slot_mapping)
             slot_mapping = compute_kpool_tail_slot_mapping(
                 slot_mapping,
                 common_attn_metadata.block_table_tensor,
@@ -1237,7 +1239,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # slice's rows sit above the step's so the two builds never share one.
         self._indexer_slot_step_rows = token_budget
         self.compressed_slot_mapping_buffer = torch.zeros(
-            (compressed_slot_rows(token_budget),),
+            (super_chunk_buffer_rows(token_budget),),
             dtype=torch.int64,
             device=self.device,
         )
@@ -1592,10 +1594,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.pcp_rank * padded_num_tokens : (self.pcp_rank + 1)
                     * padded_num_tokens
                 ]
-            slot_region = compressed_slot_region(
+            slot_region = common_attn_metadata.super_chunk_rows(
                 self.compressed_slot_mapping_buffer,
                 self._indexer_slot_step_rows,
-                common_attn_metadata.super_chunk_slice_start,
             )
             compressed_slot_mapping = get_compressed_slot_mapping(
                 num_tokens,

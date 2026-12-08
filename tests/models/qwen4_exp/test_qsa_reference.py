@@ -1080,6 +1080,7 @@ def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
     builder.is_circular_buffer = False
     builder.storage_block_size = 64
     builder.token_to_req_buffer = torch.empty(16, dtype=torch.int32, device=device)
+    builder._req_id_step_rows = 16
     builder.slot_mapping_buffer = torch.empty(16, dtype=torch.int64, device=device)
     builder.logical_positions_buffer = torch.empty(16, dtype=torch.int64, device=device)
     builder.visible_blocks_buffer = torch.empty(16, dtype=torch.int32, device=device)
@@ -1096,7 +1097,8 @@ def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
         seq_lens=torch.tensor([68, 68, 68, 0], dtype=torch.int32, device=device),
         slot_mapping=torch.tensor(list(range(12)) + [-1] * 4, device=device),
         block_table_tensor=torch.empty((4, 0), dtype=torch.int32, device=device),
-        token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
+        token_to_req_indices=lambda buffer, step_rows: buffer.copy_(token_to_req),
+        super_chunk_rows=lambda buffer, step_rows: buffer[:step_rows],
     )
 
     metadata = builder.build(0, common)
@@ -1133,6 +1135,7 @@ def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
     builder.kv_cache_spec = SimpleNamespace(block_size=4)
     builder.storage_block_size = 4
     builder.token_to_req_buffer = torch.empty(16, dtype=torch.int32, device=device)
+    builder._req_id_step_rows = 16
     builder.slot_mapping_buffer = torch.empty(16, dtype=torch.int64, device=device)
     builder.logical_positions_buffer = torch.empty(16, dtype=torch.int64, device=device)
     builder.visible_blocks_buffer = torch.empty(16, dtype=torch.int32, device=device)
@@ -1150,7 +1153,8 @@ def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
         seq_lens=torch.tensor([9, 11, 0], dtype=torch.int32, device=device),
         slot_mapping=torch.full((16,), -1, dtype=torch.int64, device=device),
         block_table_tensor=block_table,
-        token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
+        token_to_req_indices=lambda buffer, step_rows: buffer.copy_(token_to_req),
+        super_chunk_rows=lambda buffer, step_rows: buffer[:step_rows],
     )
 
     metadata = builder.build(0, common)
@@ -1302,6 +1306,7 @@ def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
     builder.is_circular_buffer = False
     builder.storage_block_size = 16
     builder.token_to_req_buffer = torch.empty(8, dtype=torch.int32, device=device)
+    builder._req_id_step_rows = 8
     builder.slot_mapping_buffer = torch.empty(8, dtype=torch.int64, device=device)
     builder.logical_positions_buffer = torch.empty(8, dtype=torch.int64, device=device)
     builder.visible_blocks_buffer = torch.empty(8, dtype=torch.int32, device=device)
@@ -1322,7 +1327,8 @@ def test_qsa_compressed_metadata_keeps_dummy_slots_inert() -> None:
         seq_lens=torch.tensor([7, 0, 12], dtype=torch.int32, device=device),
         slot_mapping=torch.full((8,), -1, dtype=torch.int64, device=device),
         block_table_tensor=torch.zeros((3, 1), dtype=torch.int32, device=device),
-        token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
+        token_to_req_indices=lambda buffer, step_rows: buffer.copy_(token_to_req),
+        super_chunk_rows=lambda buffer, step_rows: buffer[:step_rows],
     )
 
     metadata = builder.build(0, common)
@@ -1525,7 +1531,8 @@ def test_qsa_triton_metadata_matches_pytorch(
             [0, 1, -1, 3, 4, -1, -1, -1], dtype=torch.int64, device=device
         ),
         block_table_tensor=block_table_storage[:, ::2],
-        token_to_req_indices=lambda buffer: buffer.copy_(token_to_req),
+        token_to_req_indices=lambda buffer, step_rows: buffer.copy_(token_to_req),
+        super_chunk_rows=lambda buffer, step_rows: buffer[:step_rows],
     )
 
     def make_buffers() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1550,6 +1557,7 @@ def test_qsa_triton_metadata_matches_pytorch(
     actual = qsa_common.build_qsa_metadata_triton(
         common,
         *actual_buffers,
+        token_to_req_step_rows=num_tokens,
         storage_block_size=2,
         compress_ratio=compress_ratio,
         k_work_metadata_buffer=actual_k_work,
@@ -1563,6 +1571,7 @@ def test_qsa_triton_metadata_matches_pytorch(
     expected = qsa_common._build_qsa_metadata_torch(
         common,
         *expected_buffers,
+        token_to_req_step_rows=num_tokens,
         storage_block_size=2,
         compress_ratio=compress_ratio,
         k_work_metadata_buffer=expected_k_work,
@@ -1596,7 +1605,8 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
             dtype=torch.int64,
             device=device,
         ),
-        token_to_req_indices=lambda buffer: buffer.zero_(),
+        token_to_req_indices=lambda buffer, step_rows: buffer.zero_(),
+        super_chunk_rows=lambda buffer, step_rows: buffer[:step_rows],
     )
 
     def make_buffers() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1613,6 +1623,7 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
     actual = qsa_common.build_qsa_metadata_triton(
         common,
         *make_buffers(),
+        token_to_req_step_rows=num_tokens,
         storage_block_size=8,
         compress_ratio=4,
         k_work_metadata_buffer=actual_k_work,
@@ -1620,6 +1631,7 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
     expected = qsa_common._build_qsa_metadata_torch(
         common,
         *make_buffers(),
+        token_to_req_step_rows=num_tokens,
         storage_block_size=8,
         compress_ratio=4,
         k_work_metadata_buffer=expected_k_work,

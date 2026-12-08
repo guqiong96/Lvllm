@@ -62,14 +62,22 @@ class VarlenDecodeBuilderMixin:
 
 def make_token_to_req_buffer(
     vllm_config: VllmConfig, device: torch.device, varlen: bool
-) -> torch.Tensor | None:
-    """Token-to-request scratch for ragged decode; uniform builders skip it."""
+) -> tuple[torch.Tensor | None, int]:
+    """Ragged decode's token-to-request scratch and the step width it spans;
+    uniform builders have neither. A build writes its own rows of the buffer."""
     if not varlen:
-        return None
-    return torch.empty(
-        vllm_config.scheduler_config.max_num_batched_tokens,
-        dtype=torch.int32,
-        device=device,
+        return None, 0
+    from vllm.utils.lk_moe_env import get_forward_token_width
+    from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+    step_rows = get_forward_token_width(
+        vllm_config.scheduler_config.max_num_batched_tokens
+    )
+    return (
+        torch.empty(
+            super_chunk_buffer_rows(step_rows), dtype=torch.int32, device=device
+        ),
+        step_rows,
     )
 
 
@@ -80,6 +88,7 @@ def build_decode_query_layout(
     num_decode_tokens: int,
     token_to_req_buffer: torch.Tensor | None,
     varlen: bool,
+    token_to_req_step_rows: int,
 ) -> tuple[int, torch.Tensor | None, torch.Tensor | None]:
     """Return `(decode_query_len, query_start_loc, token_to_req_indices)`.
 
@@ -88,7 +97,9 @@ def build_decode_query_layout(
     """
     if varlen:
         assert token_to_req_buffer is not None
-        token_to_req = common_attn_metadata.token_to_req_indices(token_to_req_buffer)
+        token_to_req = common_attn_metadata.token_to_req_indices(
+            token_to_req_buffer, token_to_req_step_rows
+        )
         return (
             0,
             query_start_loc[: num_decodes + 1],

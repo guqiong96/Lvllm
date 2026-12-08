@@ -117,14 +117,20 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         assert isinstance(self.kv_cache_spec, AttentionSpec)
         self.capacity = self.kv_cache_spec.block_size
         self.pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
-        max_num_batched_tokens = (
+        from vllm.utils.lk_moe_env import get_forward_token_width
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+        step_rows = get_forward_token_width(
             self.vllm_config.scheduler_config.max_num_batched_tokens
         )
+        # A super-chunk step builds each slice and then itself into these maps, so
+        # each build writes its own rows: see CommonAttentionMetadata.super_chunk_rows.
+        self._compressor_step_rows = step_rows
         self.token_to_req_indices = torch.zeros(
-            max_num_batched_tokens, dtype=torch.int32, device=self.device
+            super_chunk_buffer_rows(step_rows), dtype=torch.int32, device=self.device
         )
         self.slot_mapping_buffer = torch.empty(
-            max_num_batched_tokens, dtype=torch.int64, device=self.device
+            super_chunk_buffer_rows(step_rows), dtype=torch.int64, device=self.device
         )
         # Speculative rejection can resume before the chunk's last row, so
         # every PCP rank needs the full ring tail. Ordinary decode only needs
@@ -141,9 +147,11 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         positions = common_attn_metadata.positions
         assert positions is not None
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices
+            self.token_to_req_indices, self._compressor_step_rows
         )
-        slot_mapping = self.slot_mapping_buffer[:num_tokens]
+        slot_mapping = common_attn_metadata.super_chunk_rows(
+            self.slot_mapping_buffer, self._compressor_step_rows
+        )[:num_tokens]
         block_table = common_attn_metadata.block_table_tensor
         _ring_slot_mapping_kernel[(triton.cdiv(num_tokens, 256),)](
             slot_mapping,

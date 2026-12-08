@@ -331,12 +331,15 @@ def test_device_token_request_mapping(query_lens, use_sparse_mla_builder):
     )
 
     def build_mapping():
+        # The buffer is this step: no super-chunk slice, so its own rows are it.
         if use_sparse_mla_builder:
-            builder = SimpleNamespace(req_id_per_token_buffer=output)
+            builder = SimpleNamespace(
+                req_id_per_token_buffer=output, _req_id_step_rows=output.numel()
+            )
             return SparseMLACommonMetadataBuilder._build_req_id_per_token(
                 builder, common
             )
-        return common.token_to_req_indices(output)
+        return common.token_to_req_indices(output, output.numel())
 
     result = build_mapping()
     assert result.data_ptr() == output.data_ptr()

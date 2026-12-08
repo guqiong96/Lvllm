@@ -19,11 +19,10 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    super_chunk_buffer_rows,
     max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import (
-    compressed_slot_region,
-    compressed_slot_rows,
     get_compressed_slot_mapping,
 )
 from vllm.v1.attention.backends.mla.sparse_swa import (
@@ -200,8 +199,13 @@ class DeepseekV4SparseMLAMetadataBuilder(
         self.topk_tokens = self.model_config.hf_config.index_topk
 
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # A slice's map sits above the step's: this map is cached on the metadata as a
+        # view of these rows, so shared rows are the step built last's answers.
+        self._req_id_step_rows = max_num_batched_tokens
         self.req_id_per_token_buffer = torch.empty(
-            (max_num_batched_tokens,), dtype=torch.int32, device=device
+            (super_chunk_buffer_rows(max_num_batched_tokens),),
+            dtype=torch.int32,
+            device=device,
         )
 
         assert isinstance(self.kv_cache_spec.tokens_per_state, int)
@@ -219,7 +223,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
         if self.compress_ratio > 1:
             self._compressed_slot_step_rows = max_num_batched_tokens
             self.compressed_slot_mapping_buffer = torch.empty(
-                compressed_slot_rows(max_num_batched_tokens),
+                super_chunk_buffer_rows(max_num_batched_tokens),
                 dtype=torch.int64,
                 device=device,
             )
@@ -231,17 +235,17 @@ class DeepseekV4SparseMLAMetadataBuilder(
         fast_build: bool = False,
     ) -> DeepseekV4FlashMLAMetadata:
         cm = common_attn_metadata
-        req_id_per_token = cm.token_to_req_indices(self.req_id_per_token_buffer)
+        req_id_per_token = cm.token_to_req_indices(
+            self.req_id_per_token_buffer, self._req_id_step_rows
+        )
 
         slot_mapping = cm.slot_mapping
         if self.compress_ratio > 1:
             local_slots = slot_mapping
             if self.pcp_size > 1:
                 local_slots = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
-            region = compressed_slot_region(
-                self.compressed_slot_mapping_buffer,
-                self._compressed_slot_step_rows,
-                cm.super_chunk_slice_start,
+            region = cm.super_chunk_rows(
+                self.compressed_slot_mapping_buffer, self._compressed_slot_step_rows
             )
             slot_mapping = get_compressed_slot_mapping(
                 cm.num_actual_tokens,

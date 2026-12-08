@@ -312,7 +312,9 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
     if indices.shape[-1] != width:
         return None
 
-    token_to_req = cam.token_to_req_indices(builder.token_to_req_indices)
+    token_to_req = cam.token_to_req_indices(
+        builder.token_to_req_indices, builder._max_tokens
+    )
     is_valid_token = builder.is_valid_token[:num_decode_tokens]
     if replay_start is None:
         replay_start = builder.no_replay_start

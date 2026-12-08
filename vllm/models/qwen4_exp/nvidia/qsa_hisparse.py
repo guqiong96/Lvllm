@@ -173,8 +173,14 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        from vllm.utils.lk_moe_env import get_forward_token_width
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+        self._req_id_step_rows = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.token_to_req_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            super_chunk_buffer_rows(self._req_id_step_rows),
             dtype=torch.int32,
             device=device,
         )
@@ -212,7 +218,7 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             num_decode_tokens=num_decode_tokens,
             block_size=block_size,
             req_id_per_token=common_attn_metadata.token_to_req_indices(
-                self.token_to_req_buffer
+                self.token_to_req_buffer, self._req_id_step_rows
             ),
             query_start_loc=common_attn_metadata.query_start_loc,
             prefill=prefill,

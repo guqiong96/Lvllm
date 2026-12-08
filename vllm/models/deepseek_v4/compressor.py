@@ -150,10 +150,13 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
 
         from vllm.utils.lk_moe_env import get_forward_token_width
 
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+        self._compressor_step_rows = get_forward_token_width(
+            self.vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.token_to_req_indices = torch.zeros(
-            get_forward_token_width(
-                self.vllm_config.scheduler_config.max_num_batched_tokens
-            ),
+            super_chunk_buffer_rows(self._compressor_step_rows),
             dtype=torch.int32,
             device=self.device,
         )
@@ -165,7 +168,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         fast_build: bool = False,
     ) -> CompressorMetadata:
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices
+            self.token_to_req_indices, self._compressor_step_rows
         )
         num_decode_tokens = None
         if _prefer_two_stage_compressor():

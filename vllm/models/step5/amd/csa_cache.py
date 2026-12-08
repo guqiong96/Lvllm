@@ -69,8 +69,14 @@ class Step5CSAMetadataBuilder(AttentionMetadataBuilder[Step5CSAMetadata]):
             spec.num_speculative_tokens if spec is not None else 0
         )
         self.num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        from vllm.utils.lk_moe_env import get_forward_token_width
+        from vllm.v1.attention.backend import super_chunk_buffer_rows
+
+        self._req_id_step_rows = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self.token_req_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            super_chunk_buffer_rows(self._req_id_step_rows),
             dtype=torch.int32,
             device=device,
         )
@@ -84,7 +90,9 @@ class Step5CSAMetadataBuilder(AttentionMetadataBuilder[Step5CSAMetadata]):
         del common_prefix_len, fast_build
         m = common_attn_metadata
         n = m.num_actual_tokens
-        token_req = m.token_to_req_indices(self.token_req_buffer)
+        token_req = m.token_to_req_indices(
+            self.token_req_buffer, self._req_id_step_rows
+        )
         if m.positions is None:
             positions = (
                 m.compute_num_computed_tokens().index_select(0, token_req)

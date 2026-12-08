@@ -279,9 +279,10 @@ class MiniMaxM3IndexerMetadataBuilder(
             device=device,
         )
         self.varlen_decode = self._use_varlen_decode(vllm_config)
-        self.token_to_req_buffer = make_token_to_req_buffer(
-            vllm_config, device, self.varlen_decode
-        )
+        (
+            self.token_to_req_buffer,
+            self._req_id_step_rows,
+        ) = make_token_to_req_buffer(vllm_config, device, self.varlen_decode)
 
 
 class MiniMaxM3IndexerTritonMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
@@ -341,6 +342,7 @@ class MiniMaxM3IndexerTritonMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 num_decode_tokens,
                 self.token_to_req_buffer,
                 self.varlen_decode,
+                self._req_id_step_rows,
             )
             decode_metadata = MiniMaxM3IndexerDecodeMetadata(
                 seq_lens=seq_lens[:num_decodes],
