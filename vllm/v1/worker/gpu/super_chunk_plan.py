@@ -372,6 +372,7 @@ def narrow_common_attn_metadata(cm, lo: int, hi: int):
               if r in cm.mm_req_doc_ranges}
 
     return cm.replace(
+        super_chunk_slice_start=lo,
         query_start_loc=qsl_t.to(device),
         query_start_loc_cpu=qsl_t,
         seq_lens=seq_t,

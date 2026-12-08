@@ -470,6 +470,14 @@ class CommonAttentionMetadata:
     decode rows (assumes every draft was accepted). Not safe for kernels
     that need exact per-row context lengths on decode rows."""
 
+    super_chunk_slice_start: int | None = None
+    """Token row of the step where this slice begins; None for the step itself.
+
+    Builders keep one fixed-address array per step for CUDA graph stability, so
+    the builds of one super-chunk step -- each slice, then the step -- must not
+    write each other's rows. This is what tells those builds apart.
+    """
+
     parent_query_starts: list[int] | None = None
     """Absolute token position where each row's *step* (not slice) query starts.
 

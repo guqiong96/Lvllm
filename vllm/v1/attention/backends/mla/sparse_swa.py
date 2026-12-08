@@ -532,8 +532,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         max_tokens = get_forward_token_width(
             self.vllm_config.scheduler_config.max_num_batched_tokens
         )
+        # Two step widths: one super-chunk step builds each slice and then the
+        # step itself, and these rows hold build-local request indices.
         self.token_to_req_indices = torch.zeros(
-            max_tokens,
+            2 * max_tokens,
             dtype=torch.int32,
             device=self.device,
         )
@@ -567,10 +569,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # bounded by max_tokens because each span holds at least one token.
         if self.max_image_tokens > 0:
             self.left_visible = torch.zeros(
-                max_tokens, dtype=torch.int32, device=self.device
+                2 * max_tokens, dtype=torch.int32, device=self.device
             )
             self.right_visible = torch.zeros(
-                max_tokens, dtype=torch.int32, device=self.device
+                2 * max_tokens, dtype=torch.int32, device=self.device
             )
             self.span_indptr = torch.zeros(
                 self.vllm_config.scheduler_config.max_num_seqs + 1,
@@ -584,7 +586,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 max_tokens, dtype=torch.int32, device=self.device
             )
         self.is_valid_token = torch.zeros(
-            max_tokens,
+            2 * max_tokens,
             dtype=torch.bool,
             device=self.device,
         )
@@ -647,11 +649,17 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
 
         # NOTE: Ensure all metadata tensors maintain fixed memory addresses
         # for CUDA graph compatibility.
+        # A super-chunk slice's own values go above the step's rows; the fill
+        # output is a function of absolute position, so that stays on the step's.
+        slice_start = common_attn_metadata.super_chunk_slice_start
+        value_rows = 0 if slice_start is None else self._max_tokens + slice_start
+        fill_rows = (0 if slice_start is None else slice_start) + num_decode_tokens
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
-            self.token_to_req_indices
+            self.token_to_req_indices[value_rows:]
         )
-
-        is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
+        is_valid_token = self.is_valid_token[
+            value_rows : value_rows + slot_mapping.shape[0]
+        ]
         torch.ge(slot_mapping, 0, out=is_valid_token)
         if replay_start is None:
             # Graph captures build without it; their dummy batches replay nothing.
@@ -717,6 +725,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # decode tokens sit past the spans, which are prefilled atomically.
         prefill_left_visible: torch.Tensor | None = None
         prefill_right_visible: torch.Tensor | None = None
+        prefill_swa_indices: torch.Tensor | None = None
+        prefill_swa_lens: torch.Tensor | None = None
         mm_ranges = common_attn_metadata.mm_req_doc_ranges
         if (
             self.max_image_tokens > 0
@@ -732,6 +742,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 seq_lens,
                 query_start_loc,
                 token_to_req_indices,
+                value_rows,
             )
 
         # Prefill SWA indices live in paged coordinates. `token_offset` lets
@@ -739,8 +750,12 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # prefill positions while writing output starting at index 0.
         if num_prefill_tokens > 0:
             has_image = prefill_left_visible is not None
-            prefill_swa_indices = self.prefill_swa_indices[:num_prefill_tokens]
-            prefill_swa_lens = self.prefill_swa_lens[:num_prefill_tokens]
+            prefill_swa_indices = self.prefill_swa_indices[
+                fill_rows : fill_rows + num_prefill_tokens
+            ]
+            prefill_swa_lens = self.prefill_swa_lens[
+                fill_rows : fill_rows + num_prefill_tokens
+            ]
             _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
                 prefill_swa_indices,
                 prefill_swa_lens,
@@ -788,16 +803,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             decode_swa_indices=decode_swa_indices[:num_decode_tokens],
             decode_swa_lens=self.decode_swa_lens[:num_decode_tokens],
             decode_swa_width=decode_swa_width,
-            prefill_swa_indices=(
-                self.prefill_swa_indices[:num_prefill_tokens]
-                if num_prefill_tokens > 0
-                else None
-            ),
-            prefill_swa_lens=(
-                self.prefill_swa_lens[:num_prefill_tokens]
-                if num_prefill_tokens > 0
-                else None
-            ),
+            prefill_swa_indices=prefill_swa_indices,
+            prefill_swa_lens=prefill_swa_lens,
             prefill_left_visible=prefill_left_visible,
             prefill_right_visible=prefill_right_visible,
             replay_start=replay_start,
@@ -830,6 +837,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         seq_lens: torch.Tensor,
         query_start_loc: torch.Tensor,
         token_to_req_indices: torch.Tensor,
+        token_row: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Upload image spans and compute per-token in-image visibility.
 
@@ -851,8 +859,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             self.span_starts[:num_spans].copy_(torch.tensor(starts, dtype=torch.int32))
             self.span_ends[:num_spans].copy_(torch.tensor(ends, dtype=torch.int32))
         _compute_image_visibility_kernel[(num_prefill_tokens,)](
-            self.left_visible,
-            self.right_visible,
+            self.left_visible[token_row:],
+            self.right_visible[token_row:],
             self.span_indptr,
             self.span_starts,
             self.span_ends,
@@ -863,7 +871,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             token_offset=num_decode_tokens,
         )
         end = num_decode_tokens + num_prefill_tokens
-        return self.left_visible[:end], self.right_visible[:end]
+        return (
+            self.left_visible[token_row : token_row + end],
+            self.right_visible[token_row : token_row + end],
+        )
 
     def update_draft_decode_metadata(
         self,
@@ -1433,5 +1444,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
 
 
 _COMPUTE_PREFILL_METADATA_KERNEL = ComputePrefillMetadataKernel()
+
+
 _COMPUTE_SWA_INDICES_AND_LENS_KERNEL = ComputeSWAIndicesAndLensKernel()
 _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL = ComputeDSparkNoncausalSWAIndicesKernel()
