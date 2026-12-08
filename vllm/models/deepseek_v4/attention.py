@@ -714,18 +714,39 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         raw = get_forward_context().attn_metadata
         own = raw.get(self.swa_cache_layer.prefix) if isinstance(raw, dict) else None
         if isinstance(own, list):
-            # Super-chunk step: SWA metadata is one entry per slice while this
-            # stage is per row, so each slice is walked with its own metadata.
             from vllm.forward_context import (
                 override_forward_context,
+                whole_step_forward_context,
                 slice_forward_context,
                 slice_token_count,
             )
 
+            ctx = get_forward_context()
+            whole_step = whole_step_forward_context(ctx, raw)
+            if whole_step is not None:
+                # Nothing here is per slice: run the stage once, over the whole
+                # step, on the metadata that describes the whole step.
+                with override_forward_context(whole_step):
+                    if self.indexer is not None and index_q is not None:
+                        self.indexer.indexer_op(
+                            hidden_states,
+                            (index_q, index_q_scale)
+                            if index_q_scale is not None
+                            else index_q,
+                            None,
+                            index_weights,
+                        )
+                    self.forward_mqa(
+                        self._pad_q_heads(q), kv, positions, out
+                    )
+                return
+
+            # No whole-step metadata: SWA metadata is one entry per slice while
+            # this stage is per row, so each slice is walked with its own.
+
             # forward_mqa writes into the padded out buffer, so q must carry
             # the padded head width here too, as _pad_q_heads does elsewhere.
             q = self._pad_q_heads(q)
-            ctx = get_forward_context()
             offset = 0
             for index, _slice in enumerate(own):
                 lo, hi = offset, offset + slice_token_count(_slice)
@@ -786,15 +807,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if isinstance(attn_metadata, dict):
             _own = attn_metadata.get(self.swa_cache_layer.prefix)
             if isinstance(_own, list):
-                # Super-chunk step: one metadata per slice, and the insert is
-                # per row (q/kv/positions/slot_mapping): walk the slices.
                 from vllm.forward_context import (
                     override_forward_context,
+                    whole_step_forward_context,
                     slice_forward_context,
                     slice_token_count,
                 )
 
                 ctx = get_forward_context()
+                whole_step = whole_step_forward_context(ctx, attn_metadata)
+                if whole_step is not None:
+                    # The insert is per row and every row's slot is defined by
+                    # its absolute position, so it runs once over the whole step.
+                    with override_forward_context(whole_step):
+                        return self._fused_qnorm_rope_kv_insert(
+                            q, kv, positions, whole_step.attn_metadata
+                        )
+
+                # No whole-step metadata: walk the slices.
                 offset = 0
                 for index, _slice in enumerate(_own):
                     lo, hi = offset, offset + slice_token_count(_slice)
@@ -808,11 +838,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                             q[lo:hi],
                             aligned_token_slice(kv, 0, lo, hi - lo),
                             aligned_token_slice(positions, 0, lo, hi - lo),
-                            _slice,
+                            {self.swa_cache_layer.prefix: _slice},
                         )
                     offset = hi
                 return q
-        if not isinstance(attn_metadata, dict):
+        if attn_metadata is not None and not isinstance(attn_metadata, dict):
+            raise TypeError(
+                "expected the layer-name mapping of a forward context, got "
+                f"{type(attn_metadata).__name__}: a slice's metadata is not a "
+                "mapping, and reading it as one silently skips the insert"
+            )
+        if attn_metadata is None:
             # Profile run: kernel doesn't fire; produce a padded tensor so
             # downstream FlashMLA gets the right shape.
             if self.n_local_heads < self.padded_heads:
@@ -823,6 +859,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 )
             return q
 
+        assert isinstance(attn_metadata, dict)
         swa_metadata = cast(
             "DeepseekSparseSWAMetadata | None",
             attn_metadata.get(self.swa_cache_layer.prefix),

@@ -324,6 +324,24 @@ def slice_token_count(metadata: Any) -> int:
     )
 
 
+def whole_step_forward_context(
+    forward_context: ForwardContext, metadata: Any
+) -> ForwardContext | None:
+    """The context to run a stage over the whole step, or None if there is none.
+
+    A super-chunk step carries one metadata per slice plus the step's own. Stages
+    whose work is defined by absolute position -- attention windows, top-k, the
+    KV insert -- must run on the step's, because the slice builds share their
+    output arrays and only the last build of the step survives in them. None is
+    the verdict that the step carries no whole-step metadata, so the caller has
+    to use its slice grid.
+    """
+    parent = forward_context.super_chunk_parent
+    if not parent or not isinstance(metadata, dict):
+        return None
+    return replace(forward_context, attn_metadata={**metadata, **parent})
+
+
 def slice_forward_context(
     forward_context: ForwardContext,
     index: int,
