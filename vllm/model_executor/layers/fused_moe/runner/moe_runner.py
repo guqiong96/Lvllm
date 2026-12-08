@@ -20,6 +20,7 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -268,7 +269,7 @@ def _run_resident_moe_impl(
         hi = min(lo + inner, num_tokens)
         sliced = {
             name: (
-                value[lo:hi]
+                aligned_token_slice(value, 0, lo, hi - lo)
                 if isinstance(value, torch.Tensor)
                 and value.dim() > 0
                 and value.size(0) == num_tokens
@@ -276,7 +277,9 @@ def _run_resident_moe_impl(
             )
             for name, value in kwargs.items()
         }
-        part = run(hidden_states[lo:hi], **sliced)
+        part = run(
+            aligned_token_slice(hidden_states, 0, lo, hi - lo), **sliced
+        )
         if not isinstance(part, torch.Tensor):
             raise TypeError(
                 "resident MoE returned "

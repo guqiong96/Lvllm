@@ -847,7 +847,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             lo, hi = offset, offset + width
             with override_forward_context(slice_forward_context(ctx, index, [self.prefix])):
                 out[lo:hi] = self._forward_single(
-                    hidden_states[lo:hi], positions[..., lo:hi]
+                    aligned_token_slice(hidden_states, 0, lo, hi - lo),
+                    aligned_token_slice(positions, positions.dim() - 1, lo, hi - lo),
                 )
             offset = hi
         return out

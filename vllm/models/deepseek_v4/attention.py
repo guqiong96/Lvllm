@@ -42,6 +42,7 @@ from vllm.config import (
 )
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -730,9 +731,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 lo, hi = offset, offset + slice_token_count(_slice)
                 q_quant = None
                 if self.indexer is not None and index_q is not None:
-                    vals = index_q[lo:hi]
+                    vals = aligned_token_slice(index_q, 0, lo, hi - lo)
                     if index_q_scale is not None:
-                        q_quant = (vals, index_q_scale[lo:hi])
+                        q_quant = (
+                            vals,
+                            aligned_token_slice(index_q_scale, 0, lo, hi - lo),
+                        )
                     else:
                         q_quant = vals
                 with override_forward_context(
@@ -742,13 +746,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 ):
                     if q_quant is not None:
                         self.indexer.indexer_op(
-                            hidden_states[lo:hi],
+                            aligned_token_slice(hidden_states, 0, lo, hi - lo),
                             q_quant,
                             None,
-                            index_weights[lo:hi],
+                            aligned_token_slice(index_weights, 0, lo, hi - lo),
                         )
                     self.forward_mqa(
-                        q[lo:hi], kv[lo:hi], positions[lo:hi], out[lo:hi]
+                        aligned_token_slice(q, 0, lo, hi - lo),
+                        aligned_token_slice(kv, 0, lo, hi - lo),
+                        aligned_token_slice(positions, 0, lo, hi - lo),
+                        out[lo:hi],
                     )
                 offset = hi
             return
@@ -797,7 +804,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                         )
                     ):
                         self._fused_qnorm_rope_kv_insert(
-                            q[lo:hi], kv[lo:hi], positions[lo:hi], _slice
+                            # q is written in place here, so it stays a view.
+                            q[lo:hi],
+                            aligned_token_slice(kv, 0, lo, hi - lo),
+                            aligned_token_slice(positions, 0, lo, hi - lo),
+                            _slice,
                         )
                     offset = hi
                 return q
@@ -1279,13 +1290,17 @@ class DeepseekV4Indexer(nn.Module):
             ):
                 outs.append(
                     self._forward_full(
-                        hidden_states[lo:hi],
-                        qr[lo:hi],
-                        None if compressed_kv_score is None else compressed_kv_score[lo:hi],
-                        indexer_weights[lo:hi],
-                        positions[lo:hi],
+                        aligned_token_slice(hidden_states, 0, lo, hi - lo),
+                        aligned_token_slice(qr, 0, lo, hi - lo),
+                        None
+                        if compressed_kv_score is None
+                        else aligned_token_slice(compressed_kv_score, 0, lo, hi - lo),
+                        aligned_token_slice(indexer_weights, 0, lo, hi - lo),
+                        aligned_token_slice(positions, 0, lo, hi - lo),
                         rotary_emb,
-                        None if qr_scale is None else qr_scale[lo:hi],
+                        None
+                        if qr_scale is None
+                        else aligned_token_slice(qr_scale, 0, lo, hi - lo),
                         skip_compressor,
                     )
                 )

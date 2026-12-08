@@ -24,6 +24,7 @@ from vllm.forward_context import (
     override_forward_context,
     slice_forward_context,
 )
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -1344,7 +1345,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 ):
                     outs.append(
                         self._forward_attn(
-                            0, positions[lo:hi], hidden_states[lo:hi]
+                            0,
+                            aligned_token_slice(positions, 0, lo, hi - lo),
+                            aligned_token_slice(hidden_states, 0, lo, hi - lo),
                         )
                     )
             import torch as _torch
@@ -1403,13 +1406,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     self.indexer.raw_key_cache.prefix
                 ]
                 self._qsa_attn(
-                    query[lo:hi],
+                    aligned_token_slice(query, 0, lo, hi - lo),
+                    # The kernel writes the attention output into these rows.
                     attn_output[lo:hi],
-                    gate[lo:hi],
+                    aligned_token_slice(gate, 0, lo, hi - lo),
                     child,
                     child_indexer,
-                    self.topk_indices_buffer[lo:hi],
-                    block_indices[lo:hi],
+                    aligned_token_slice(self.topk_indices_buffer, 0, lo, hi - lo),
+                    aligned_token_slice(block_indices, 0, lo, hi - lo),
                     token_offset=lo,
                     parent_metadata=ctx.super_chunk_parent[self.layer_name],
                 )

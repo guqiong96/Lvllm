@@ -482,6 +482,37 @@ def _token_axis(value: torch.Tensor, key: str, total: int) -> int:
     return axis
 
 
+#: Triton specializes on 64-byte-aligned pointers, and a band starts where the
+#: batch packing puts it, not where a kernel's element size wants it.
+_SLICE_ALIGN = 64
+
+#: A copy made here has to outlive the launch, not the call: these models read it
+#: from an aux stream, so a block freed at the call is reused while still in use.
+_BAND_SLICE_KEEPALIVE: list[torch.Tensor] = []
+
+
+def begin_band_step() -> None:
+    """Forget the previous step's band copies. Called once per step."""
+    _BAND_SLICE_KEEPALIVE.clear()
+
+
+def aligned_token_slice(value: torch.Tensor, axis: int, lo: int, length: int):
+    """``value`` cut at [lo, lo+length) on ``axis``, safe for a compiled kernel.
+
+    The plan may cut on a request's own grid, so the absolute row -- and so the
+    byte offset -- is anything; copying an unaligned cut keeps the values and
+    returns a pointer the kernel accepts. An aligned cut stays a view.
+    """
+    part = value.narrow(axis, lo, length)
+    if part.data_ptr() % _SLICE_ALIGN == 0:
+        return part
+    # A leading-axis cut stays contiguous while drifting off the boundary, so ask
+    # for the copy directly; a strided cut gets it from `contiguous`.
+    part = part.clone() if part.is_contiguous() else part.contiguous()
+    _BAND_SLICE_KEEPALIVE.append(part)
+    return part
+
+
 def slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int):
     """The token-axis inputs of one slice.
 
@@ -496,7 +527,9 @@ def slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int):
     for key in ("input_ids", "positions", "inputs_embeds"):
         value = out.get(key)
         if isinstance(value, torch.Tensor):
-            out[key] = value.narrow(_token_axis(value, key, total), lo, hi - lo)
+            out[key] = aligned_token_slice(
+                value, _token_axis(value, key, total), lo, hi - lo
+            )
     return out
 
 

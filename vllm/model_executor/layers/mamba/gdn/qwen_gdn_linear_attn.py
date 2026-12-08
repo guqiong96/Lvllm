@@ -32,6 +32,7 @@ from vllm.forward_context import (
     override_forward_context,
     slice_forward_context,
 )
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -1628,7 +1629,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         for index, (m, (lo, hi)) in enumerate(zip(metas, ranges)):
             n = hi - lo
             with override_forward_context(slice_forward_context(ctx, index, [self.prefix])):
-                out[lo:hi] = self._forward_method(hidden_states[lo:hi])
+                out[lo:hi] = self._forward_method(
+                    aligned_token_slice(hidden_states, 0, lo, hi - lo)
+                )
             if probe:
                 import torch as _torch
 
@@ -1646,7 +1649,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     bad = ~_torch.isfinite(out[lo:hi])
                     if bool(bad.any()):
                         first = int(bad.any(dim=-1).nonzero().flatten()[0])
-                        src_bad = ~_torch.isfinite(hidden_states[lo:hi])
+                        src_bad = ~_torch.isfinite(
+                            aligned_token_slice(hidden_states, 0, lo, hi - lo)
+                        )
                         print(
                             f"[gdn-slice] index={index}/{len(metas)} n={n} "
                             f"rows=[{lo},{hi}) first_bad_row={lo + first} "

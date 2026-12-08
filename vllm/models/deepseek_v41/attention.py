@@ -62,6 +62,7 @@ from vllm.forward_context import (
     override_forward_context,
     slice_forward_context,
 )
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -874,9 +875,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 slice_forward_context(ctx, index, [self.prefix])
             ):
                 out[lo:hi] = self._forward_single(
-                    positions[..., lo:hi],
-                    hidden_states[lo:hi],
-                    llama_4_scaling[lo:hi] if llama_4_scaling is not None else None,
+                    aligned_token_slice(positions, positions.dim() - 1, lo, hi - lo),
+                    aligned_token_slice(hidden_states, 0, lo, hi - lo),
+                    aligned_token_slice(llama_4_scaling, 0, lo, hi - lo)
+                    if llama_4_scaling is not None
+                    else None,
                 )
             offset = hi
         return out
@@ -932,7 +935,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 slice_forward_context(ctx, index, [self.prefix])
             ):
                 self._forward_kv_single(
-                    positions[..., lo:hi], hidden_states[lo:hi]
+                    aligned_token_slice(positions, positions.dim() - 1, lo, hi - lo),
+                    aligned_token_slice(hidden_states, 0, lo, hi - lo),
                 )
             offset = hi
 

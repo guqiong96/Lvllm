@@ -15,6 +15,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.v1.worker.ubatch_utils import UBatchSlices
 
 logger = init_logger(__name__)
@@ -380,7 +381,7 @@ def slice_forward_context(
     if isinstance(slot_mapping, dict):
         slot_mapping = {
             name: (
-                value[lo:hi]
+                aligned_token_slice(value, 0, lo, hi - lo)
                 if isinstance(value, torch.Tensor) and value.shape[0] >= hi
                 else value
             )
@@ -388,7 +389,7 @@ def slice_forward_context(
         }
     is_padding = forward_context.is_padding
     if isinstance(is_padding, torch.Tensor) and is_padding.shape[0] >= hi:
-        is_padding = is_padding[lo:hi]
+        is_padding = aligned_token_slice(is_padding, 0, lo, hi - lo)
     return replace(
         forward_context,
         attn_metadata=sliced,

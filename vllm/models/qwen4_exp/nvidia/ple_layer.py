@@ -16,6 +16,7 @@ from vllm.forward_context import (
     override_forward_context,
     slice_forward_context,
 )
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -462,9 +463,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             lo, hi = offset, offset + n
             with override_forward_context(slice_forward_context(ctx, index, [self.prefix])):
                 self._short_conv(
-                    inputs[lo:hi],
+                    aligned_token_slice(inputs, 0, lo, hi - lo),
+                    # The conv's add writes through `residual`.
                     residual[lo:hi],
-                    outer_residual[lo:hi] if outer_residual is not None else None,
+                    aligned_token_slice(outer_residual, 0, lo, hi - lo)
+                    if outer_residual is not None
+                    else None,
                 )
             offset = hi
 

@@ -345,6 +345,8 @@ def _install_nan_stage_probe(model) -> None:
 
 from vllm.v1.worker.gpu.super_chunk_plan import (
     SuperChunkBundle,
+    aligned_token_slice,
+    begin_band_step,
     concat_slices,
     slice_attn_metadata,
     slice_model_inputs,
@@ -2177,6 +2179,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        # A band copy is only referenced by kernel launches, so its step, not its
+        # call, is what has to keep the block out of the allocator's way.
+        begin_band_step()
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -2587,7 +2592,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                                 None
                                 if slot_mappings_by_layer is None
                                 else {
-                                    k: (v[lo:hi] if isinstance(v, torch.Tensor) else v)
+                                    k: (
+                                        aligned_token_slice(v, 0, lo, hi - lo)
+                                        if isinstance(v, torch.Tensor)
+                                        else v
+                                    )
                                     for k, v in slot_mappings_by_layer.items()
                                 }
                             ),

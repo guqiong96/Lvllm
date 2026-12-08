@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     MLAAttentionSpec,
 )
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 
 logger = init_logger(__name__)
 
@@ -468,7 +469,10 @@ class DeepseekCompressor(nn.Module):
                     slice_forward_context(forward_context, index, [self.state_cache.prefix])
                 ):
                     self._forward_slice(
-                        kv[lo:hi], score[lo:hi], positions[lo:hi], rotary_emb
+                        aligned_token_slice(kv, 0, lo, hi - lo),
+                        aligned_token_slice(score, 0, lo, hi - lo),
+                        aligned_token_slice(positions, 0, lo, hi - lo),
+                        rotary_emb,
                     )
                 offset = hi
             return

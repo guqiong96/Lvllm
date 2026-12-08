@@ -1319,13 +1319,18 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 req_off = 0
                 for index in range(count):
                     width = own[index].num_actual_tokens
-                    token_sl = slice(token_off, token_off + width)
+                    band_input_ids = aligned_token_slice(
+                        input_ids, 0, token_off, width
+                    )
+                    band_positions = aligned_token_slice(
+                        positions, positions.dim() - 1, token_off, width
+                    )
                     with override_forward_context(slice_forward_context(ctx, index)):
                         swa = typing.cast(
                             "DeepseekSparseSWAMetadata",
                             get_forward_context().attn_metadata[self.engram_swa_prefix],
                         )
-                        image_mask_slice = image_sentinel_mask(input_ids[token_sl])
+                        image_mask_slice = image_sentinel_mask(band_input_ids)
                         num_slice_reqs = swa.num_decodes + swa.num_prefills
                         if lookback_token_ids is None:
                             lookback_slice = input_ids.new_full(
@@ -1333,13 +1338,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                 -1,
                             )
                         else:
-                            lookback_slice = lookback_token_ids[
-                                req_off : req_off + num_slice_reqs
-                            ]
+                            lookback_slice = aligned_token_slice(
+                                lookback_token_ids, 0, req_off, num_slice_reqs
+                            )
                         hash_parts.append(
                             self.engram_hash(
-                                input_ids[token_sl],
-                                positions[..., token_sl],
+                                band_input_ids,
+                                band_positions,
                                 swa.query_start_loc,
                                 image_mask_slice,
                                 lookback_slice,

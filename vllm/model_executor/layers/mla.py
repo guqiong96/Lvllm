@@ -184,7 +184,11 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         ctx = get_forward_context()
         # A profile run has no batch (attn_metadata is None); slice_count_of
         # answers "plain step" for that, which is what the warm-up needs.
-        from vllm.v1.worker.gpu.super_chunk_plan import slice_count_of, trace_nonfinite
+        from vllm.v1.worker.gpu.super_chunk_plan import (
+            aligned_token_slice,
+            slice_count_of,
+            trace_nonfinite,
+        )
 
         count = slice_count_of(ctx.attn_metadata, self.mla_attn.layer_name)
         if count is not None:
@@ -204,9 +208,11 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
                     slice_forward_context(ctx, index, [self.mla_attn.layer_name])
                 ):
                     part = self.forward(
-                        positions[..., lo:hi],
-                        hidden_states[lo:hi],
-                        llama_4_scaling[lo:hi]
+                        aligned_token_slice(
+                            positions, positions.dim() - 1, lo, hi - lo
+                        ),
+                        aligned_token_slice(hidden_states, 0, lo, hi - lo),
+                        aligned_token_slice(llama_4_scaling, 0, lo, hi - lo)
                         if llama_4_scaling is not None
                         else None,
                     )
