@@ -43,7 +43,11 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    compressed_slot_region,
+    compressed_slot_rows,
+    get_compressed_slot_mapping,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
 from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
@@ -1229,9 +1233,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         # Sized for CUDA graph capture. The kernel page size is chosen after
-        # construction, so even ratio-1 layers may need the slot buffer.
+        # construction, so even ratio-1 layers may need the slot buffer, and a
+        # slice's rows sit above the step's so the two builds never share one.
+        self._indexer_slot_step_rows = token_budget
         self.compressed_slot_mapping_buffer = torch.zeros(
-            (token_budget,),
+            (compressed_slot_rows(token_budget),),
             dtype=torch.int64,
             device=self.device,
         )
@@ -1586,6 +1592,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     self.pcp_rank * padded_num_tokens : (self.pcp_rank + 1)
                     * padded_num_tokens
                 ]
+            slot_region = compressed_slot_region(
+                self.compressed_slot_mapping_buffer,
+                self._indexer_slot_step_rows,
+                common_attn_metadata.super_chunk_slice_start,
+            )
             compressed_slot_mapping = get_compressed_slot_mapping(
                 num_tokens,
                 local_slot_mapping,
@@ -1596,13 +1607,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # block-table column; dividing again shrinks the page pitch.
                 self.kv_cache_spec.num_states,
                 self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+                out=slot_region,
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
             if self.pcp_world_size > 1:
                 compressed_slot_mapping = get_pcp_group().all_gather(
-                    self.compressed_slot_mapping_buffer[:padded_num_tokens],
+                    slot_region[:padded_num_tokens],
                     dim=0,
                 )
 

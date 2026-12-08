@@ -16,6 +16,8 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import (
+    compressed_slot_region,
+    compressed_slot_rows,
     get_compressed_slot_mapping,
 )
 from vllm.v1.attention.backends.mla.indexer import (
@@ -86,7 +88,7 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             # DCP ranks, so the chunk planner gets the same per-rank budget.
             self._rowshard_dcp_prefill = self._needs_global_row_bounds
         self.slot_mapping_buffer = torch.zeros(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            compressed_slot_rows(self._indexer_slot_step_rows),
             dtype=torch.int64,
             device=self.device,
         )
@@ -105,7 +107,11 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             common_attn_metadata.block_table_tensor,
             self.kv_cache_spec.block_size,
             compress_ratio=1,
-            out=self.slot_mapping_buffer,
+            out=compressed_slot_region(
+                self.slot_mapping_buffer,
+                self._indexer_slot_step_rows,
+                common_attn_metadata.super_chunk_slice_start,
+            ),
             dcp_world_size=self.dcp_world_size,
             cp_interleave=self.cp_kv_cache_interleave_size,
         )

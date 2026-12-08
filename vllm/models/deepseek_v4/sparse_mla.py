@@ -27,7 +27,11 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
-from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    compressed_slot_region,
+    compressed_slot_rows,
+    get_compressed_slot_mapping,
+)
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu.super_chunk_plan import report_row_capacity
@@ -156,10 +160,13 @@ class DeepseekV4SparseMLAMetadataBuilder(
         self.compress_ratio = self.kv_cache_spec.tokens_per_state
 
         # Pre-allocate compressed slot mapping buffer for CUDA graph address
-        # stability when compress_ratio > 1.
+        # stability when compress_ratio > 1, with room for a slice's own rows.
         if self.compress_ratio > 1:
+            self._compressed_slot_step_rows = max_num_batched_tokens
             self.compressed_slot_mapping_buffer = torch.empty(
-                max_num_batched_tokens, dtype=torch.int64, device=device
+                compressed_slot_rows(max_num_batched_tokens),
+                dtype=torch.int64,
+                device=device,
             )
 
         # Pre-allocate C128A topk buffers for CUDA graph address stability.
@@ -202,6 +209,13 @@ class DeepseekV4SparseMLAMetadataBuilder(
 
         slot_mapping = cm.slot_mapping
         if self.compress_ratio > 1:
+            # A build that shared rows with the step's build would read the step's
+            # destinations, and the step is built last.
+            region = compressed_slot_region(
+                self.compressed_slot_mapping_buffer,
+                self._compressed_slot_step_rows,
+                cm.super_chunk_slice_start,
+            )
             slot_mapping = get_compressed_slot_mapping(
                 cm.num_actual_tokens,
                 cm.slot_mapping,
@@ -210,7 +224,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 cm.block_table_tensor.clamp_(min=0),
                 int(self.kv_cache_spec.num_states),
                 self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+                out=region,
             )
 
         c128a_fields: dict[str, torch.Tensor | None] = {}

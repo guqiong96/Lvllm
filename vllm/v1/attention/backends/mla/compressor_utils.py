@@ -183,6 +183,21 @@ class CompressedSlotMappingKernel(
         )
 
 
+def compressed_slot_rows(step_rows: int) -> int:
+    """Rows a compressed slot buffer needs: the step's, plus room for a slice's."""
+    return 2 * step_rows
+
+
+def compressed_slot_region(
+    buffer: torch.Tensor, step_rows: int, slice_start: int | None
+) -> torch.Tensor:
+    """One build's own rows in a buffer every build of the step shares: a slice
+    sits above the step's rows, because the step is built last."""
+    if slice_start is None:
+        return buffer[:step_rows]
+    return buffer[step_rows + int(slice_start) :]
+
+
 def get_compressed_slot_mapping(
     num_tokens: int,
     slot_mapping: torch.Tensor,
@@ -204,6 +219,12 @@ def get_compressed_slot_mapping(
     states must not be rewritten either.
     """
     if out is not None:
+        if int(out.shape[0]) < num_tokens:
+            # A short map makes the store skip the rows it has no destination for.
+            raise ValueError(
+                f"the compressed slot map holds {out.shape[0]} rows for a stage "
+                f"that writes {num_tokens}; size the buffer for the widest step"
+            )
         # Guard: for padded / invalid sequences.
         # Negative positions produce bogus block indices that lead to illegal memory
         # accesses inside the block_table load.

@@ -24,7 +24,10 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    compressed_slot_region,
+    get_compressed_slot_mapping,
+)
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
@@ -88,7 +91,11 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 m.block_table_tensor,
                 self.kv_cache_spec.num_states,
                 self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+                out=compressed_slot_region(
+                    self.compressed_slot_mapping_buffer,
+                    self._indexer_slot_step_rows,
+                    m.super_chunk_slice_start,
+                ),
             )
         metadata = DeepseekV32IndexerMetadata(
             seq_lens=m.seq_lens,

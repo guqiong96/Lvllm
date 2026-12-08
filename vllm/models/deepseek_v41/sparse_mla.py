@@ -21,7 +21,11 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     max_decode_query_len,
 )
-from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.mla.compressor_utils import (
+    compressed_slot_region,
+    compressed_slot_rows,
+    get_compressed_slot_mapping,
+)
 from vllm.v1.attention.backends.mla.sparse_swa import (
     _LAYER_TYPE_C1A,
     _LAYER_TYPE_C2A,
@@ -211,10 +215,13 @@ class DeepseekV4SparseMLAMetadataBuilder(
             )
 
         # Pre-allocate compressed slot mapping buffer for CUDA graph address
-        # stability when compress_ratio > 1.
+        # stability when compress_ratio > 1, with room for a slice's own rows.
         if self.compress_ratio > 1:
+            self._compressed_slot_step_rows = max_num_batched_tokens
             self.compressed_slot_mapping_buffer = torch.empty(
-                max_num_batched_tokens, dtype=torch.int64, device=device
+                compressed_slot_rows(max_num_batched_tokens),
+                dtype=torch.int64,
+                device=device,
             )
 
     def build(
@@ -231,6 +238,11 @@ class DeepseekV4SparseMLAMetadataBuilder(
             local_slots = slot_mapping
             if self.pcp_size > 1:
                 local_slots = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
+            region = compressed_slot_region(
+                self.compressed_slot_mapping_buffer,
+                self._compressed_slot_step_rows,
+                cm.super_chunk_slice_start,
+            )
             slot_mapping = get_compressed_slot_mapping(
                 cm.num_actual_tokens,
                 local_slots,
@@ -239,11 +251,11 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 cm.block_table_tensor.clamp_(min=0),
                 int(self.kv_cache_spec.num_states),
                 self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
+                out=region,
             )
             if self.pcp_size > 1:
                 slot_mapping = get_pcp_group().all_gather(
-                    self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
+                    region[: local_slots.numel()], dim=0
                 )
 
         return DeepseekV4FlashMLAMetadata(
