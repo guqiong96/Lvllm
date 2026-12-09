@@ -102,6 +102,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
+from vllm.v1.worker.gpu.super_chunk_view import slice_request_rows
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import (
@@ -1247,6 +1249,71 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
         return IntermediateTensors(tensors)
 
+    def _engram_hashes_for_slices(
+        self,
+        ctx: typing.Any,
+        slices: list,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        lookback_token_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Hash every slice with its own SWA metadata, in token order.
+
+        A slice never straddles a request, so its request rows are the step's rows
+        that overlap it; counting them as the walk goes drifts whenever a step
+        carries a request with no query tokens, which no slice holds.
+        """
+        assert self.engram_swa_prefix is not None
+        if lookback_token_ids is None and not self.engram_hash.use_slot_cache:
+            raise NotImplementedError(
+                "engram needs `lookback_token_ids` from the model "
+                "runner (the DBO/ubatch wrapper drops model kwargs)"
+            )
+        step = ctx.super_chunk_parent
+        if not step or self.engram_swa_prefix not in step:
+            raise ValueError(
+                "a super-chunk step's Engram hash needs the step's SWA "
+                "metadata, and this forward carries none"
+            )
+        step_query_starts = step[self.engram_swa_prefix].query_start_loc_cpu
+        parts = []
+        token_off = 0
+        for index, swa in enumerate(slices):
+            width = swa.num_actual_tokens
+            band_input_ids = aligned_token_slice(input_ids, 0, token_off, width)
+            band_positions = aligned_token_slice(
+                positions, positions.dim() - 1, token_off, width
+            )
+            rows = slice_request_rows(step_query_starts, token_off, token_off + width)
+            if lookback_token_ids is None:
+                lookback_slice = input_ids.new_full(
+                    (len(rows), self.engram_hash.lookback_depth), -1
+                )
+            else:
+                lookback_slice = lookback_token_ids[rows]
+            with override_forward_context(
+                slice_forward_context(ctx, index, [self.engram_swa_prefix])
+            ):
+                parts.append(
+                    self.engram_hash(
+                        band_input_ids,
+                        band_positions,
+                        swa.query_start_loc,
+                        image_sentinel_mask(band_input_ids),
+                        lookback_slice,
+                        image_sentinel_mask(lookback_slice),
+                        swa.slot_mapping,
+                        swa.block_table,
+                    )
+                )
+            token_off += width
+        if token_off != input_ids.shape[0]:
+            raise ValueError(
+                f"the step's slices cover {token_off} of the {input_ids.shape[0]} "
+                "tokens this forward carries"
+            )
+        return torch.cat(parts, dim=0), ~image_sentinel_mask(input_ids)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1310,59 +1377,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             count = len(own) if isinstance(own, list) else None
             if count is not None:
-                # Per token: hash each slice with its own SWA metadata; a slice
-                # never straddles a request, so the rows just advance as we go.
-                if lookback_token_ids is None and not self.engram_hash.use_slot_cache:
-                    raise NotImplementedError(
-                        "engram needs `lookback_token_ids` from the model "
-                        "runner (the DBO/ubatch wrapper drops model kwargs)"
-                    )
-                ctx = get_forward_context()
-                hash_parts = []
-                token_off = 0
-                req_off = 0
-                for index in range(count):
-                    width = own[index].num_actual_tokens
-                    band_input_ids = aligned_token_slice(
-                        input_ids, 0, token_off, width
-                    )
-                    band_positions = aligned_token_slice(
-                        positions, positions.dim() - 1, token_off, width
-                    )
-                    with override_forward_context(
-                        slice_forward_context(ctx, index, [self.engram_swa_prefix])
-                    ):
-                        swa = typing.cast(
-                            "DeepseekSparseSWAMetadata",
-                            get_forward_context().attn_metadata[self.engram_swa_prefix],
-                        )
-                        image_mask_slice = image_sentinel_mask(band_input_ids)
-                        num_slice_reqs = swa.num_decodes + swa.num_prefills
-                        if lookback_token_ids is None:
-                            lookback_slice = input_ids.new_full(
-                                (num_slice_reqs, self.engram_hash.lookback_depth),
-                                -1,
-                            )
-                        else:
-                            lookback_slice = aligned_token_slice(
-                                lookback_token_ids, 0, req_off, num_slice_reqs
-                            )
-                        hash_parts.append(
-                            self.engram_hash(
-                                band_input_ids,
-                                band_positions,
-                                swa.query_start_loc,
-                                image_mask_slice,
-                                lookback_slice,
-                                image_sentinel_mask(lookback_slice),
-                                swa.slot_mapping,
-                                swa.block_table,
-                            )
-                        )
-                    token_off += width
-                    req_off += num_slice_reqs
-                engram_hashes = torch.cat(hash_parts, dim=0)
-                engram_mask = ~image_sentinel_mask(input_ids)
+                engram_hashes, engram_mask = self._engram_hashes_for_slices(
+                    get_forward_context(),
+                    own,
+                    input_ids,
+                    positions,
+                    lookback_token_ids,
+                )
             elif isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
                 assert self.engram_swa_prefix is not None
                 swa_metadata = typing.cast(

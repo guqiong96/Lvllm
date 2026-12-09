@@ -15,6 +15,8 @@ So the contract is on the argument's route, not on any buffer: the plan the
 runner passes is the plan the metadata build gets.
 """
 
+import ast
+import pathlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -169,9 +171,6 @@ def test_every_slice_call_names_its_grid_layers():
     component unbanded. The one that did (the Engram hash loop) was on a branch
     no step had reached until this file's other tests' route existed.
     """
-    import ast
-    import pathlib
-
     root = pathlib.Path(__file__).resolve().parents[3] / "vllm"
     offenders = []
     for path in root.rglob("*.py"):
@@ -191,3 +190,76 @@ def test_every_slice_call_names_its_grid_layers():
             ):
                 offenders.append(f"{path.relative_to(root.parent)}:{node.lineno}")
     assert not offenders, f"slice_forward_context called without its grid: {offenders}"
+
+
+WALK_MARKS = (
+    "slice_forward_context(",
+    "aligned_token_slice(",
+    "super_chunk_rows(",
+    "narrow_common_attn_metadata(",
+    "slice_request_rows(",
+)
+
+
+def _names_of(tree: ast.AST) -> tuple[set[str], set[str], bool]:
+    """Names the module binds, names it reads, and whether it star-imports."""
+    import builtins
+
+    bound = set(dir(builtins)) | {
+        "__annotations__",
+        "__builtins__",
+        "__class__",
+        "__doc__",
+        "__file__",
+        "__name__",
+        "__path__",
+    }
+    loaded: set[str] = set()
+    star = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    star = True
+                bound.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                bound.add(node.id)
+            else:
+                loaded.add(node.id)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.Global):
+            bound.update(node.names)
+    return bound, loaded, star
+
+
+def test_a_walk_file_binds_every_name_it_reads():
+    """A helper the walk forgot to import is a crash, not a warning.
+
+    The Engram walk read ``aligned_token_slice`` on three lines the module never
+    imported; the branch could not run until the step's plan reached it, and then
+    the first banded step died on the name.
+    """
+    root = pathlib.Path(__file__).resolve().parents[3] / "vllm"
+    offenders = []
+    checked = 0
+    for path in root.rglob("*.py"):
+        text = path.read_text()
+        if "__pycache__" in path.parts or not any(m in text for m in WALK_MARKS):
+            continue
+        checked += 1
+        bound, loaded, star = _names_of(ast.parse(text, filename=str(path)))
+        missing = sorted(loaded - bound)
+        if star or missing:
+            offenders.append(
+                f"{path.relative_to(root.parent)}"
+                + (" star-import" * star)
+                + (f" reads unbound {missing}" * bool(missing))
+            )
+    assert checked > 20, f"the walk files were not found, only {checked} checked"
+    assert not offenders, f"walk files with names they never bind: {offenders}"

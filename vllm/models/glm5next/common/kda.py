@@ -74,6 +74,7 @@ from vllm.utils.flashinfer import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
