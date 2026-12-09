@@ -31,6 +31,7 @@ import torch
 import numpy as np
 
 from vllm.logger import init_logger
+from vllm.v1.attention.backend import SUPER_CHUNK_REGION_ALIGN_BYTES
 
 logger = init_logger(__name__)
 
@@ -485,7 +486,6 @@ def _token_axis(value: torch.Tensor, key: str, total: int) -> int:
 
 #: Triton specializes on 64-byte-aligned pointers, and a band starts where the
 #: batch packing puts it, not where a kernel's element size wants it.
-_SLICE_ALIGN = 64
 
 #: A copy made here has to outlive the launch, not the call: these models read it
 #: from an aux stream, so a block freed at the call is reused while still in use.
@@ -505,7 +505,7 @@ def aligned_token_slice(value: torch.Tensor, axis: int, lo: int, length: int):
     returns a pointer the kernel accepts. An aligned cut stays a view.
     """
     part = value.narrow(axis, lo, length)
-    if part.data_ptr() % _SLICE_ALIGN == 0:
+    if part.data_ptr() % SUPER_CHUNK_REGION_ALIGN_BYTES == 0:
         return part
     # A leading-axis cut stays contiguous while drifting off the boundary, so ask
     # for the copy directly; a strided cut gets it from `contiguous`.

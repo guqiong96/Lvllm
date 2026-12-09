@@ -223,7 +223,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
         if self.compress_ratio > 1:
             self._compressed_slot_step_rows = max_num_batched_tokens
             self.compressed_slot_mapping_buffer = torch.empty(
-                super_chunk_buffer_rows(max_num_batched_tokens),
+                super_chunk_buffer_rows(max_num_batched_tokens, torch.int64),
                 dtype=torch.int64,
                 device=device,
             )

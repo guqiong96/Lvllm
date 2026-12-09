@@ -406,9 +406,23 @@ class AttentionMetadata:
 T = TypeVar("T", bound=AttentionMetadata)
 
 
-def super_chunk_buffer_rows(step_rows: int) -> int:
-    """Rows a builder buffer needs: the step's, plus room for a slice's."""
-    return 2 * step_rows
+SUPER_CHUNK_REGION_ALIGN_BYTES = 64
+"""The byte floor a compiled kernel accepts for a tensor it is handed: a slice's
+rows may only start on such a row. One value with the plan module's aligned cut
+of a model input, which reaches the same kernels."""
+
+
+def super_chunk_region_stride_rows(element_size: int) -> int:
+    """Rows between two slices' regions: one region start per step row, aligned."""
+    return max(SUPER_CHUNK_REGION_ALIGN_BYTES // max(element_size, 1), 1)
+
+
+def super_chunk_buffer_rows(
+    step_rows: int, element_dtype: torch.dtype = torch.int32
+) -> int:
+    """Rows a builder buffer needs: the step's, plus an aligned slot for every
+    step row a slice could own."""
+    return step_rows * (1 + super_chunk_region_stride_rows(element_dtype.itemsize))
 
 
 @dataclass(slots=True)
@@ -531,18 +545,27 @@ class CommonAttentionMetadata:
             self._num_computed_tokens_cache = self.seq_lens - query_lens
         return self._num_computed_tokens_cache
 
-    def super_chunk_row_offset(self, step_rows: int) -> int:
+    def super_chunk_row_offset(self, buffer: torch.Tensor, step_rows: int) -> int:
         """Where this build's rows start in a buffer every build of the step shares.
 
-        The step is built after its slices, so a slice sits above the step's rows."""
+        The step is built after its slices, so a slice sits above the step's rows,
+        one aligned slot per step row it may own."""
         slice_start = self.super_chunk_slice_start
-        return 0 if slice_start is None else step_rows + int(slice_start)
+        if slice_start is None:
+            return 0
+        stride = super_chunk_region_stride_rows(buffer.element_size())
+        return step_rows + stride * int(slice_start)
 
     def super_chunk_rows(self, buffer: torch.Tensor, step_rows: int) -> torch.Tensor:
-        """This build's own rows of a builder buffer, as a view."""
-        start = self.super_chunk_row_offset(step_rows)
-        end = step_rows if self.super_chunk_slice_start is None else buffer.shape[0]
-        return buffer[start:end]
+        """This build's own rows of a builder buffer, as a view.
+
+        Bounded rather than open-ended: an aligned slot keeps two slices apart,
+        and only the length says how far either one may write."""
+        slice_start = self.super_chunk_slice_start
+        start = self.super_chunk_row_offset(buffer, step_rows)
+        if slice_start is None:
+            return buffer[:step_rows]
+        return buffer[start : start + step_rows - int(slice_start)]
 
     def token_to_req_indices(
         self, buffer: torch.Tensor, step_rows: int

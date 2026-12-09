@@ -130,7 +130,9 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             super_chunk_buffer_rows(step_rows), dtype=torch.int32, device=self.device
         )
         self.slot_mapping_buffer = torch.empty(
-            super_chunk_buffer_rows(step_rows), dtype=torch.int64, device=self.device
+            super_chunk_buffer_rows(step_rows, torch.int64),
+            dtype=torch.int64,
+            device=self.device,
         )
         # Speculative rejection can resume before the chunk's last row, so
         # every PCP rank needs the full ring tail. Ordinary decode only needs

@@ -314,7 +314,7 @@ class MiniMaxM3SparseMetadataBuilder(
         self.page16_slot_mapping_buffer: torch.Tensor | None = None
         if self.use_aiter_sparse_pa:
             self.page16_slot_mapping_buffer = torch.empty(
-                super_chunk_buffer_rows(self._page16_step_rows),
+                super_chunk_buffer_rows(self._page16_step_rows, torch.int64),
                 dtype=torch.int64,
                 device=device,
             )

@@ -861,7 +861,7 @@ class KpoolTailMetadataBuilder(AttentionMetadataBuilder):
         # see CommonAttentionMetadata.super_chunk_rows.
         self._slot_step_rows = _token_budget(vllm_config.scheduler_config)
         self.slot_mapping_buffer = torch.empty(
-            super_chunk_buffer_rows(self._slot_step_rows),
+            super_chunk_buffer_rows(self._slot_step_rows, torch.int64),
             dtype=torch.int64,
             device=device,
         )
@@ -1239,7 +1239,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # slice's rows sit above the step's so the two builds never share one.
         self._indexer_slot_step_rows = token_budget
         self.compressed_slot_mapping_buffer = torch.zeros(
-            (super_chunk_buffer_rows(token_budget),),
+            (super_chunk_buffer_rows(token_budget, torch.int64),),
             dtype=torch.int64,
             device=self.device,
         )

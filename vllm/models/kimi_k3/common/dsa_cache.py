@@ -90,7 +90,7 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             # DCP ranks, so the chunk planner gets the same per-rank budget.
             self._rowshard_dcp_prefill = self._needs_global_row_bounds
         self.slot_mapping_buffer = torch.zeros(
-            super_chunk_buffer_rows(self._indexer_slot_step_rows),
+            super_chunk_buffer_rows(self._indexer_slot_step_rows, torch.int64),
             dtype=torch.int64,
             device=self.device,
         )

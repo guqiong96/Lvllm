@@ -570,10 +570,14 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # bounded by max_tokens because each span holds at least one token.
         if self.max_image_tokens > 0:
             self.left_visible = torch.zeros(
-                2 * max_tokens, dtype=torch.int32, device=self.device
+                super_chunk_buffer_rows(max_tokens),
+                dtype=torch.int32,
+                device=self.device,
             )
             self.right_visible = torch.zeros(
-                2 * max_tokens, dtype=torch.int32, device=self.device
+                super_chunk_buffer_rows(max_tokens),
+                dtype=torch.int32,
+                device=self.device,
             )
             self.span_indptr = torch.zeros(
                 self.vllm_config.scheduler_config.max_num_seqs + 1,
@@ -587,7 +591,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 max_tokens, dtype=torch.int32, device=self.device
             )
         self.is_valid_token = torch.zeros(
-            super_chunk_buffer_rows(max_tokens),
+            super_chunk_buffer_rows(max_tokens, torch.bool),
             dtype=torch.bool,
             device=self.device,
         )
@@ -653,14 +657,13 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # A super-chunk slice's own values go above the step's rows; the fill
         # output is a function of absolute position, so that stays on the step's.
         slice_start = common_attn_metadata.super_chunk_slice_start
-        value_rows = common_attn_metadata.super_chunk_row_offset(self._max_tokens)
         fill_rows = (0 if slice_start is None else slice_start) + num_decode_tokens
         token_to_req_indices = common_attn_metadata.token_to_req_indices(
             self.token_to_req_indices, self._max_tokens
         )
-        is_valid_token = self.is_valid_token[
-            value_rows : value_rows + slot_mapping.shape[0]
-        ]
+        is_valid_token = common_attn_metadata.super_chunk_rows(
+            self.is_valid_token, self._max_tokens
+        )[: slot_mapping.shape[0]]
         torch.ge(slot_mapping, 0, out=is_valid_token)
         if replay_start is None:
             # Graph captures build without it; their dummy batches replay nothing.
@@ -743,7 +746,12 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 seq_lens,
                 query_start_loc,
                 token_to_req_indices,
-                value_rows,
+                common_attn_metadata.super_chunk_rows(
+                    self.left_visible, self._max_tokens
+                ),
+                common_attn_metadata.super_chunk_rows(
+                    self.right_visible, self._max_tokens
+                ),
             )
 
         # Prefill SWA indices live in paged coordinates. `token_offset` lets
@@ -838,7 +846,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         seq_lens: torch.Tensor,
         query_start_loc: torch.Tensor,
         token_to_req_indices: torch.Tensor,
-        token_row: int = 0,
+        left_visible: torch.Tensor,
+        right_visible: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Upload image spans and compute per-token in-image visibility.
 
@@ -860,8 +869,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             self.span_starts[:num_spans].copy_(torch.tensor(starts, dtype=torch.int32))
             self.span_ends[:num_spans].copy_(torch.tensor(ends, dtype=torch.int32))
         _compute_image_visibility_kernel[(num_prefill_tokens,)](
-            self.left_visible[token_row:],
-            self.right_visible[token_row:],
+            left_visible[num_decode_tokens:],
+            right_visible[num_decode_tokens:],
             self.span_indptr,
             self.span_starts,
             self.span_ends,
@@ -872,10 +881,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             token_offset=num_decode_tokens,
         )
         end = num_decode_tokens + num_prefill_tokens
-        return (
-            self.left_visible[token_row : token_row + end],
-            self.right_visible[token_row : token_row + end],
-        )
+        return left_visible[:end], right_visible[:end]
 
     def update_draft_decode_metadata(
         self,
