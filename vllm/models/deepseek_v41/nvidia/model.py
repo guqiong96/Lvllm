@@ -1329,7 +1329,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     band_positions = aligned_token_slice(
                         positions, positions.dim() - 1, token_off, width
                     )
-                    with override_forward_context(slice_forward_context(ctx, index)):
+                    with override_forward_context(
+                        slice_forward_context(ctx, index, [self.engram_swa_prefix])
+                    ):
                         swa = typing.cast(
                             "DeepseekSparseSWAMetadata",
                             get_forward_context().attn_metadata[self.engram_swa_prefix],

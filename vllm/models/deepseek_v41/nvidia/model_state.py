@@ -393,8 +393,6 @@ class DeepseekV41ModelState(DefaultModelState):
         for_capture: bool = False,
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-        # Accepted for interface parity: this state builds one metadata per
-        # group for the whole step, so it never narrows per super-chunk.
         super_chunk_plan: Any | None = None,
     ) -> dict[str, Any]:
         if self._replay is None:
@@ -468,6 +466,9 @@ class DeepseekV41ModelState(DefaultModelState):
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            # Dropping the plan here runs a wide step as one stage, past every
+            # buffer a slice-sized stage is what bounds.
+            super_chunk_plan=super_chunk_plan,
         )
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
