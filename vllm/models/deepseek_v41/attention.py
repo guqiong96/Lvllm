@@ -840,16 +840,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """This layer's per-slice metadata, or None when the step is a plain one.
 
         A super-chunk step hands every attention layer a list of batch metadata
-        (one per inner slice) under its own prefix; the token axis is the
-        concatenation of those slices, so anything that indexes per-token
-        tensors has to walk it in order.
+        (one per inner slice); the token axis is the concatenation of those
+        slices, so anything that indexes per-token tensors has to walk it.
         """
-        own = (
-            ctx.attn_metadata.get(self.prefix)
-            if isinstance(ctx.attn_metadata, dict)
-            else None
-        )
-        return own if isinstance(own, list) else None
+        if not isinstance(ctx.attn_metadata, dict):
+            return None
+        for name in self._super_chunk_grid():
+            own = ctx.attn_metadata.get(name)
+            if isinstance(own, list):
+                return own
+        return None
+
+    def _super_chunk_grid(self) -> list[str]:
+        """The metadata keys that hold this layer's slices, in priority order.
+
+        The Attention name is keyed only on kv-source layers (it owns no cache
+        otherwise); the SWA cache module is keyed on every layer, so a walk or
+        probe that stops at `self.prefix` never sees the step's grid.
+        """
+        return [self.prefix, self.swa_cache_layer.prefix]
 
     def _forward_super_chunk(
         self,
@@ -875,7 +884,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         out = hidden_states.new_empty(hidden_states.shape)
         for index, (lo, hi) in enumerate(ranges):
             with override_forward_context(
-                slice_forward_context(ctx, index, [self.prefix])
+                slice_forward_context(ctx, index, self._super_chunk_grid())
             ):
                 out[lo:hi] = self._forward_single(
                     aligned_token_slice(positions, positions.dim() - 1, lo, hi - lo),
@@ -884,7 +893,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     if llama_4_scaling is not None
                     else None,
                 )
-            offset = hi
         return out
 
     def _forward_single(
@@ -935,7 +943,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             width = own[index].num_actual_tokens
             lo, hi = offset, offset + width
             with override_forward_context(
-                slice_forward_context(ctx, index, [self.prefix])
+                slice_forward_context(ctx, index, self._super_chunk_grid())
             ):
                 self._forward_kv_single(
                     aligned_token_slice(positions, positions.dim() - 1, lo, hi - lo),
