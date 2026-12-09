@@ -99,6 +99,7 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -991,9 +992,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 # The row-sharded indexers' gathers need the same peer access.
                 init_ampere_all_gather(vllm_config)
 
-        # Reserved topk indices buffer for all Indexer layers to reuse.
+        # Reserved topk indices buffer for all Indexer layers to reuse: it takes
+        # one row per token of a step, so it spans the widest step, not the inner one.
         self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            get_forward_token_width(
+                vllm_config.scheduler_config.max_num_batched_tokens
+            ),
             config.index_topk,
             dtype=torch.int32,
         )

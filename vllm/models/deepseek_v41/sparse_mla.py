@@ -198,7 +198,13 @@ class DeepseekV4SparseMLAMetadataBuilder(
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.topk_tokens = self.model_config.hf_config.index_topk
 
-        max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
+        # A super-chunk forward carries max(inner, SUB_M) rows, so every buffer
+        # indexed by a step row must span that width, not the inner width.
+        max_num_batched_tokens = get_forward_token_width(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         # A slice's map sits above the step's: this map is cached on the metadata as a
         # view of these rows, so shared rows are the step built last's answers.
         self._req_id_step_rows = max_num_batched_tokens

@@ -421,9 +421,8 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                     f"query={None if _ql is None else _ql[chunk_start:chunk_end].tolist()[:4]} "
                     f"seq={None if _sl is None else _sl[chunk_start:chunk_end].tolist()[:4]} "
                     f"num_prefill_tokens={num_prefill_tokens} "
-                    f"inner={self.max_num_batched_tokens} "
-                    f"combined_topk={combined_topk} "
-                    f"chunk_rows={self.max_num_batched_tokens}",
+                    f"step_rows={self.max_num_batched_tokens} "
+                    f"combined_topk={combined_topk}",
                     flush=True,
                 )
             # One row per *token* of this chunk, not per inner-sized batch: a

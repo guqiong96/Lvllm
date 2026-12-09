@@ -131,8 +131,12 @@ class DSparkDeepseekV4Model(nn.Module):
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
         self.topk_indices_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            get_forward_token_width(
+                vllm_config.scheduler_config.max_num_batched_tokens
+            ),
             config.index_topk,
             dtype=torch.int32,
         )
