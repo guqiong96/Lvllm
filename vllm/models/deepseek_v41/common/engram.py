@@ -58,6 +58,10 @@ from vllm.model_executor.layers.quantization.utils.fp8_emulate import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    aligned_token_slice,
+    token_axis_bands,
+)
 from vllm.models.deepseek_v41.common.ops.query_quant import (
     can_fuse_query_quant,
     mxfp8_scale_bytes,
@@ -1698,9 +1702,21 @@ class EngramBatch:
 
         DP-sharded tables decide on the group's slot, so every rank agrees.
         """
+        self._fits(hashes.shape[0])
         slot = engram_gathered_num_tokens()
         peer = self.peer_exchange is not None and slot < ENGRAM_A2A_MIN_SLOT
         self._stage(hashes if peer else gather_engram_hashes(hashes), slot, peer)
+
+    def _fits(self, num_rows: int) -> None:
+        """The staging rows are indexed by step row, so a slice of them is never
+        allowed to come up short: a super-chunk step is wider than the scheduler
+        admitted, and a lookup into a short slice writes rows it was not given."""
+        if num_rows > self.packed_rows.shape[0]:
+            raise ValueError(
+                f"a step of {num_rows} rows does not fit the "
+                f"{self.packed_rows.shape[0]} staged rows of the batched Engram "
+                "path; that path sizes its rows by the inner chunk"
+            )
 
     @eager_break_during_capture
     def _stage(self, hashes: torch.Tensor, slot: int, peer: bool) -> None:
@@ -1902,14 +1918,17 @@ class Engram(nn.Module):
         # Wait for this layer's lookup only, not for later layers on the stream.
         torch.cuda.current_stream().wait_event(event)
 
-    def _ready_rows(self, num_tokens: int) -> torch.Tensor:
+    def _ready_rows(self, num_tokens: int, start: int = 0) -> torch.Tensor:
         if self._prefetch_done is not None:
             self._finish_prefetch(self._prefetch_done)
         if self.embed_tokens.dp_size > 1:
+            # The exchange takes the whole staged window at once, so it has no
+            # say in where a band starts.
+            assert start == 0
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
             return _gather_engram_rows(staged, num_tokens)
-        return self.staged_rows[:num_tokens]
+        return self.staged_rows[start : start + num_tokens]
 
     def set_column_gather(self, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
         """All-gather the TP-sharded heads and wkv output with `gather` (a
@@ -1921,9 +1940,14 @@ class Engram(nn.Module):
         self._gather_columns = gather
         self.wkv.gather_output = False
 
-    def embed(self, hash_ids: torch.Tensor) -> torch.Tensor:
-        """Gather heads, returning only local tokens when SP is enabled."""
-        rows = self._ready_rows(hash_ids.shape[0])
+    def embed(self, hash_ids: torch.Tensor, start: int = 0) -> torch.Tensor:
+        """Gather heads, returning only local tokens when SP is enabled.
+
+        `start` is the row `hash_ids[0]` holds within the step: the staged rows
+        are indexed by step row, so a banded forward has to say which window it
+        carries.
+        """
+        rows = self._ready_rows(hash_ids.shape[0], start)
         if self.embed_tokens.tp_size == 1:
             return rows[:, : self.embed_tokens.n_hash_cols]
         if self._gather_columns is not None:
@@ -1958,6 +1982,13 @@ class Engram(nn.Module):
         the gate so those positions pass through untouched."""
         stat_probe_once(f"engram_qw[h{self.layer_hash_index}]", self.q_weight)
         stat_probe_once(f"engram_kw[h{self.layer_hash_index}]", self.k_weight)
+        bands = (
+            token_axis_bands(get_forward_context(), hidden_states.shape[0])
+            if is_forward_context_available()
+            else None
+        )
+        if bands is not None:
+            return self._forward_banded(hidden_states, hash_ids, token_mask, bands)
         if self._batch is not None:
             kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
         else:
@@ -1980,6 +2011,70 @@ class Engram(nn.Module):
                 token_mask = token_mask[start : start + num_kv_tokens]
 
         return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+
+    def _forward_banded(
+        self,
+        hidden_states: torch.Tensor,
+        hash_ids: torch.Tensor,
+        token_mask: torch.Tensor | None,
+        bands: list[tuple[int, int]],
+    ) -> torch.Tensor:
+        """A wide step, band by band: what this stage reads is one token row at a
+        time, so it cuts where the plan cuts instead of sizing its lookup, its
+        `wkv` output and its gated update by the whole step.
+
+        Rows past the plan's end keep the stream they came in on, the same as
+        every walk that slices the step.
+        """
+        if self.use_sequence_parallel:
+            raise NotImplementedError(
+                "sequence parallelism shards the token axis by TP rank, so a band "
+                "of this step is not the same rows on every rank"
+            )
+        if self.embed_tokens.dp_size > 1:
+            raise NotImplementedError(
+                "a DP-shared Engram table exchanges every staged row in one "
+                "collective, which has no band to cut at"
+            )
+        if self._batch is not None:
+            raise NotImplementedError(
+                "the batched WKV input keeps its MXFP8 scales in 128-row tiles, so "
+                "it cannot hand a band the rows it reads"
+            )
+        num_tokens = hidden_states.shape[0]
+        assert token_mask is None or token_mask.shape == (num_tokens,)
+        assert hash_ids.shape[0] == num_tokens
+        output = torch.empty_like(hidden_states)
+        for index, (lo, hi) in enumerate(bands):
+            length = hi - lo
+            embed_out = self.embed(
+                aligned_token_slice(hash_ids, 0, lo, length),
+                start=lo,
+            )
+            if index == 0:
+                stat_probe_once(
+                    f"engram_lookup[h{self.layer_hash_index}]", embed_out
+                )
+            kv = self.wkv(embed_out.flatten(-2))
+            if self._gather_columns is not None:
+                kv = self._gather_columns(kv)
+            if index == 0:
+                stat_probe_once(f"engram_kv[h{self.layer_hash_index}]", kv)
+            output.narrow(0, lo, length).copy_(
+                self._post_wkv(
+                    hidden_states.narrow(0, lo, length),
+                    kv,
+                    None
+                    if token_mask is None
+                    else aligned_token_slice(token_mask, 0, lo, length),
+                    length,
+                )
+            )
+        if (held := bands[-1][1]) < num_tokens:
+            output.narrow(0, held, num_tokens - held).copy_(
+                hidden_states.narrow(0, held, num_tokens - held)
+            )
+        return output
 
     def _post_wkv(
         self,

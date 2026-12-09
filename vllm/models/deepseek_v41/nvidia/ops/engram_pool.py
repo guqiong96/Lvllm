@@ -267,8 +267,17 @@ class PoolEngramBatch(EngramBatch):
         return cls(layers, max_tokens)
 
     def prepare_embeddings(self, hashes: torch.Tensor) -> None:
+        self._fits(hashes.shape[0])
         self._num_tokens = hashes.shape[0]
         self.prefetch.start(hashes[:, self.first : self.first + len(self.layers)])
+
+    def _fits(self, num_rows: int) -> None:
+        if num_rows > self.fp8_values.shape[1]:
+            raise ValueError(
+                f"a step of {num_rows} rows does not fit the "
+                f"{self.fp8_values.shape[1]} staged rows of the pool Engram path; "
+                "that path sizes its rows by the inner chunk"
+            )
 
     def _unpack(self, fetch: EngramFetch, index: int) -> None:
         if not self._num_tokens:

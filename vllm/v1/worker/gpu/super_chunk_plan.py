@@ -25,6 +25,7 @@ backend that consumes the plan.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -38,6 +39,7 @@ logger = init_logger(__name__)
 __all__ = [
     "SuperChunkPlan",
     "slice_row_ranges",
+    "token_axis_bands",
     "compute_token_bounds",
     "plan_from_num_scheduled_tokens",
     "band_bounds",
@@ -211,6 +213,31 @@ def mamba_slice_bounds(plan, common_attn_metadata, kv_cache_spec):
     # Exporting is not lost: the checkpoint builder declines per slice when
     # alignment fails; the state still threads in the request's own slot.
     return plan
+
+
+def token_axis_bands(ctx: Any, total_rows: int) -> list[tuple[int, int]] | None:
+    """The bands of a stage whose work is one token row at a time.
+
+    None for a plain step. A stage that reads no batch metadata still cuts where
+    the plan cuts, so a wide step never sizes a per-token temporary by the whole
+    step: that is how an Engram layer's `wkv` gather reached 600 MiB and killed
+    the worker on DeepSeek-V4.1-Flash / 2x3090 (measured 2026-12-10).
+
+    Rows past the plan's end are padding, left untouched as every other walk
+    leaves them; rows the plan claims beyond what the stage carries is a bug.
+    """
+    plan = getattr(ctx, "super_chunk_plan", None)
+    if plan is None or not plan.active:
+        return None
+    bounds = [(int(lo), int(hi)) for lo, hi in plan]
+    if not bounds or bounds[0][0] != 0 or any(hi <= lo for lo, hi in bounds):
+        raise ValueError(f"the plan does not cut bands from row 0: {bounds}")
+    if bounds[-1][1] > int(total_rows):
+        raise ValueError(
+            f"the plan cuts rows up to {bounds[-1][1]} but this stage carries "
+            f"{int(total_rows)}"
+        )
+    return bounds
 
 
 def slice_row_ranges(widths, total, bounds=None):
