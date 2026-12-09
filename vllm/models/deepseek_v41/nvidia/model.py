@@ -23,8 +23,6 @@ from vllm.forward_context import (
     get_forward_context,
     in_piecewise_cudagraph,
     is_forward_context_available,
-    override_forward_context,
-    slice_forward_context,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
@@ -102,8 +100,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
-from vllm.v1.worker.gpu.super_chunk_view import slice_request_rows
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import (
@@ -1249,70 +1245,67 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
         return IntermediateTensors(tensors)
 
-    def _engram_hashes_for_slices(
+    def _engram_step_hashes(
         self,
         ctx: typing.Any,
-        slices: list,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         lookback_token_ids: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Hash every slice with its own SWA metadata, in token order.
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """The step's n-gram hashes, and the mask of the rows that carry them.
 
-        A slice never straddles a request, so its request rows are the step's rows
-        that overlap it; counting them as the walk goes drifts whenever a step
-        carries a request with no query tokens, which no slice holds.
+        The hash works on absolute positions, so a super-chunk step is hashed the
+        same single way as a plain one, on the step's own SWA metadata; its slice
+        list is not a batch the hash can read.
         """
         assert self.engram_swa_prefix is not None
-        if lookback_token_ids is None and not self.engram_hash.use_slot_cache:
-            raise NotImplementedError(
-                "engram needs `lookback_token_ids` from the model "
-                "runner (the DBO/ubatch wrapper drops model kwargs)"
+        metadata = ctx.attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[dbo_current_ubatch_id()]
+        if not isinstance(metadata, dict):
+            swa_metadata = None
+        elif isinstance(metadata.get(self.engram_swa_prefix), list):
+            swa_metadata = self._engram_step_swa(ctx)
+        else:
+            swa_metadata = metadata.get(self.engram_swa_prefix)
+        if swa_metadata is not None and self.engram_hash.ensure_cache():
+            # Image-span tokens are dead: they break n-grams (hash op
+            # takes True=dead) and their gate is zeroed (gate True=keep).
+            image_mask = image_sentinel_mask(input_ids)
+            if lookback_token_ids is None:
+                raise NotImplementedError(
+                    "engram needs `lookback_token_ids` from the model runner"
+                )
+            return (
+                self.engram_hash(
+                    input_ids,
+                    positions,
+                    swa_metadata.query_start_loc,
+                    image_mask,
+                    lookback_token_ids,
+                    image_sentinel_mask(lookback_token_ids),
+                ),
+                ~image_mask,
             )
+        # DP-sharded lookups are collective and the memory profile has to see
+        # the Engram activations, so a skipped hash still reaches them.
+        return self.engram_hash.dummy_hashes(input_ids)
+
+    def _engram_step_swa(self, ctx: typing.Any) -> "DeepseekSparseSWAMetadata":
+        """The SWA metadata of the whole step, a slice list set aside.
+
+        The n-gram hash works on absolute positions, so it runs once per forward
+        on the step's own metadata; the slice list a super-chunk step carries
+        under this prefix is not a batch it can hash.
+        """
+        assert self.engram_swa_prefix is not None
         step = ctx.super_chunk_parent
         if not step or self.engram_swa_prefix not in step:
             raise ValueError(
                 "a super-chunk step's Engram hash needs the step's SWA "
                 "metadata, and this forward carries none"
             )
-        step_query_starts = step[self.engram_swa_prefix].query_start_loc_cpu
-        parts = []
-        token_off = 0
-        for index, swa in enumerate(slices):
-            width = swa.num_actual_tokens
-            band_input_ids = aligned_token_slice(input_ids, 0, token_off, width)
-            band_positions = aligned_token_slice(
-                positions, positions.dim() - 1, token_off, width
-            )
-            rows = slice_request_rows(step_query_starts, token_off, token_off + width)
-            if lookback_token_ids is None:
-                lookback_slice = input_ids.new_full(
-                    (len(rows), self.engram_hash.lookback_depth), -1
-                )
-            else:
-                lookback_slice = lookback_token_ids[rows]
-            with override_forward_context(
-                slice_forward_context(ctx, index, [self.engram_swa_prefix])
-            ):
-                parts.append(
-                    self.engram_hash(
-                        band_input_ids,
-                        band_positions,
-                        swa.query_start_loc,
-                        image_sentinel_mask(band_input_ids),
-                        lookback_slice,
-                        image_sentinel_mask(lookback_slice),
-                        swa.slot_mapping,
-                        swa.block_table,
-                    )
-                )
-            token_off += width
-        if token_off != input_ids.shape[0]:
-            raise ValueError(
-                f"the step's slices cover {token_off} of the {input_ids.shape[0]} "
-                "tokens this forward carries"
-            )
-        return torch.cat(parts, dim=0), ~image_sentinel_mask(input_ids)
+        return step[self.engram_swa_prefix]
 
     def forward(
         self,
@@ -1367,49 +1360,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             and input_ids is not None
             and is_forward_context_available()
         ):
-            attn_metadata = get_forward_context().attn_metadata
-            if isinstance(attn_metadata, list):
-                attn_metadata = attn_metadata[dbo_current_ubatch_id()]
-            own = (
-                attn_metadata.get(self.engram_swa_prefix)
-                if isinstance(attn_metadata, dict)
-                else None
+            engram_hashes, engram_mask = self._engram_step_hashes(
+                get_forward_context(), input_ids, positions, lookback_token_ids
             )
-            count = len(own) if isinstance(own, list) else None
-            if count is not None:
-                engram_hashes, engram_mask = self._engram_hashes_for_slices(
-                    get_forward_context(),
-                    own,
-                    input_ids,
-                    positions,
-                    lookback_token_ids,
-                )
-            elif isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
-                assert self.engram_swa_prefix is not None
-                swa_metadata = typing.cast(
-                    "DeepseekSparseSWAMetadata", attn_metadata[self.engram_swa_prefix]
-                )
-                # Image-span tokens are dead: they break n-grams (hash op
-                # takes True=dead) and their gate is zeroed (gate True=keep).
-                image_mask = image_sentinel_mask(input_ids)
-                engram_mask = ~image_mask
-                if lookback_token_ids is None:
-                    raise NotImplementedError(
-                        "engram needs `lookback_token_ids` from the model runner"
-                    )
-                engram_hashes = self.engram_hash(
-                    input_ids,
-                    positions,
-                    swa_metadata.query_start_loc,
-                    image_mask,
-                    lookback_token_ids,
-                    image_sentinel_mask(lookback_token_ids),
-                )
-            else:
-                # DP-sharded lookups are collective, so a replica skipping the
-                # hash still has to reach them; the memory profile also has to
-                # see the Engram activations.
-                engram_hashes, engram_mask = self.engram_hash.dummy_hashes(input_ids)
             if engram_hashes is not None:
                 # Gather all Engram rows before entering the decoder layers.
                 # One gather feeds every layer sharing the DP-split table.
