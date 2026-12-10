@@ -28,8 +28,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _wide(rows: int = TOTAL) -> torch.Tensor:
-    return torch.zeros(rows, 16, dtype=torch.bfloat16, device="cuda")
+def _wide(rows: int = TOTAL, cols: int = 16) -> torch.Tensor:
+    return torch.zeros(rows, cols, dtype=torch.bfloat16, device="cuda")
 
 
 class _Plan:
@@ -136,7 +136,7 @@ LAYER_FILES = (
 )
 
 
-def _decoder_layer_body(rel: str) -> list[ast.AST]:
+def _decoder_layer_forward(rel: str) -> ast.FunctionDef:
     path = Path(__file__).resolve().parents[3] / rel
     tree = ast.parse(path.read_text(), filename=rel)
     for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
@@ -144,15 +144,19 @@ def _decoder_layer_body(rel: str) -> list[ast.AST]:
             continue
         for fn in (n for n in cls.body if isinstance(n, ast.FunctionDef)):
             if fn.name == "forward":
-                body = list(fn.body)
-                if (
-                    isinstance(body[0], ast.Expr)
-                    and isinstance(body[0].value, ast.Constant)
-                    and isinstance(body[0].value.value, str)
-                ):
-                    body.pop(0)
-                return body
+                return fn
     raise AssertionError(f"no DecoderLayer.forward in {rel}")
+
+
+def _decoder_layer_body(rel: str) -> list[ast.AST]:
+    body = list(_decoder_layer_forward(rel).body)
+    if (
+        isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body.pop(0)
+    return body
 
 
 @pytest.mark.parametrize("rel", LAYER_FILES)
@@ -215,3 +219,84 @@ def test_site_names_the_layer_that_reports(rel: str):
     )
     site = ast.unparse(call.args[1])
     assert site.startswith("self."), site
+
+
+class _Streams:
+    """A holder, so the census has something to name."""
+
+    def __init__(self, routed: torch.Tensor):
+        self.routed = routed
+
+
+def test_an_attribute_holding_a_wide_block_is_named(sc_lines):
+    holder = _Streams(wide := _wide(cols=32))
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert "_Streams.routed" in lines[0], lines[0]
+    assert f"{list(holder.routed.shape)}" in lines[0], lines[0]
+
+
+def test_an_open_moe_reduction_is_covered_by_its_parts(sc_lines):
+    """A stream handed over un-reduced is the same streams, in a wrapper."""
+    from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
+
+    out = MoEOutput(routed=_wide(cols=48), shared_output=_wide(cols=64))
+    super_chunk_plan.report_banding(TOTAL, SITE, (out,))
+    lines = _census_lines(sc_lines)
+    assert lines and "own=0" in lines[0], lines
+
+
+def test_an_unfinalized_moe_reduction_is_covered_by_its_output(sc_lines):
+    from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+
+    out = UnfinalizedMoEOutput(
+        gemm2_permuted=_wide(cols=80),
+        expert_weights=torch.ones(TOTAL, 8, device="cuda"),
+        expanded_idx_to_permuted_idx=torch.zeros(
+            TOTAL, 8, dtype=torch.int32, device="cuda"
+        ),
+    )
+    super_chunk_plan.report_banding(TOTAL, SITE, (out,))
+    lines = _census_lines(sc_lines)
+    assert lines and "own=0" in lines[0], lines
+
+
+def test_a_cover_entry_that_is_not_a_known_stream_is_an_error(sc_lines):
+    """Silence here would file the layer's own stream as a stage that skipped."""
+    keep = _wide(cols=96); assert keep.numel()
+    with pytest.raises(AssertionError):
+        super_chunk_plan.report_banding(TOTAL, SITE, (("not", "a", "stream"),))
+
+
+@pytest.mark.parametrize("rel", LAYER_FILES)
+def test_the_layer_covers_the_streams_it_hands_over(rel: str):
+    """A whole-step stream the layer received but did not name is filed by the
+    census as one that never saw the plan, and an entry naming nothing but itself
+    covers no stream at all.
+    """
+    forward = _decoder_layer_forward(rel)
+    params = {arg.arg for arg in forward.args.args[1:]}
+    call = next(
+        node
+        for node in ast.walk(ast.Module(body=_decoder_layer_body(rel), type_ignores=[]))
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func).endswith("report_banding")
+    )
+    named = {ast.unparse(entry) for entry in call.args[2].elts}
+    assert named <= params, (sorted(named - params), rel)
+    assert forward.args.args[1].arg in named, (forward.args.args[1].arg, rel)
+
+
+def test_a_block_held_by_a_local_is_named_by_it(sc_lines):
+    """The stack is a holder too: gc does not report a frame's fast locals.
+
+    A stage that stops looping leaves its band in a local, so naming locals is
+    what turns "one wide block" into "the block this frame is holding".
+    """
+    survivor = _wide(cols=112)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert "local:survivor" in lines[0], lines[0]
+    assert f"{list(survivor.shape)}" in lines[0], lines[0]

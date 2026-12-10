@@ -668,7 +668,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         torch.Tensor | None,
     ]:
         report_banding(
-            positions.shape[0], self.sc_site, (residual, pre_mix, post_mix, res_mix)
+            positions.shape[0], self.sc_site, (x, residual, pre_mix, post_mix, res_mix)
         )
         previous_aux: torch.Tensor | None = None
         mhc_stream = self.mhc_stream

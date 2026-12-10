@@ -645,6 +645,81 @@ def band_bounds(plan, rows: int, site: str) -> list[tuple[int, int]] | None:
     return None
 
 
+def stream_tensors(value) -> tuple:
+    """The tensors a handed-over stream names.
+
+    A layer hands its in/out streams over as a tensor or, while the MoE reduction
+    is still open, as the value carrying its parts. The census has to see one set
+    of tensors either way, or an open reduction is filed as a stage that skipped
+    its loop.
+    """
+    from vllm.model_executor.layers.fused_moe.moe_output import (
+        MoEOutput,
+        UnfinalizedMoEOutput,
+    )
+
+    if value is None:
+        return ()
+    if isinstance(value, torch.Tensor):
+        return (value,)
+    if isinstance(value, MoEOutput):
+        return stream_tensors(value.routed) + stream_tensors(value.shared_output)
+    if isinstance(value, UnfinalizedMoEOutput):
+        return (value.gemm2_permuted,)
+    raise AssertionError(f"{type(value).__name__} is not a stream the census knows")
+
+
+def _instance_dict(obj) -> dict | None:
+    try:
+        return vars(obj)
+    except TypeError:
+        return {}
+
+
+def _block_holders(obj, depth: int = 1) -> str:
+    """Name what keeps a wide block alive, so the verdict says who, not just what.
+
+    The stack is read before the heap because a frame's fast locals are not
+    reported to gc, and the block of a step still running is held by one. One
+    container level is followed so a stream kept in a list is named by the thing
+    that owns the list. Only a few names are printed: every holder names one buffer.
+    """
+    import gc
+    import sys
+    import types
+
+    this_module = globals()["__name__"]
+    names: set[str] = set()
+    frame = sys._getframe() if depth else None
+    while frame is not None and len(names) < 4:
+        if frame.f_globals.get("__name__") != this_module:
+            names.update(f"local:{k}" for k, v in frame.f_locals.items() if v is obj)
+        frame = frame.f_back
+    for ref in gc.get_referrers(obj):
+        if isinstance(ref, dict):
+            names.update(f"dict[{k}]" for k, v in ref.items() if v is obj)
+        elif isinstance(ref, types.FrameType):
+            names.add(f"frame:{ref.f_code.co_name}")
+        elif isinstance(ref, (list, tuple)):
+            for index, value in enumerate(ref):
+                if value is not obj:
+                    continue
+                label = f"{type(ref).__name__}[{index}]"
+                if depth:
+                    owner = _block_holders(ref, depth - 1)
+                    if owner != "unheld":
+                        label = f"{owner}.{label}"
+                names.add(label)
+        else:
+            members = _instance_dict(ref) or {}
+            names.update(
+                f"{type(ref).__name__}.{k}" for k, v in members.items() if v is obj
+            )
+    # An owner-qualified name is the answer, so it sorts before a bare index.
+    ordered = sorted(names, key=lambda name: ("." not in name, name))
+    return ",".join(ordered[:4]) or "unheld"
+
+
 def census_over_inner(inner: int, cover=()) -> dict:
     """Group the live CUDA blocks holding more than ``inner`` rows.
 
@@ -660,10 +735,13 @@ def census_over_inner(inner: int, cover=()) -> dict:
     """
     import gc
 
-    live = [t for t in cover if t is not None]
+    live = [t for item in cover for t in stream_tensors(item)]
     cover_ptrs = {t.data_ptr() for t in live}
     cover_storages = {t.untyped_storage().data_ptr() for t in live}
     groups: dict[tuple, int] = {}
+    # Naming a holder costs a heap walk of its own, so the census labels the blocks
+    # the report can show; the rest are still counted, by shape, unlabelled.
+    to_label = 6
     for obj in gc.get_objects():
         if not isinstance(obj, torch.Tensor) or not obj.is_cuda or obj.dim() < 2:
             continue
@@ -673,7 +751,12 @@ def census_over_inner(inner: int, cover=()) -> dict:
             continue
         holder = obj.untyped_storage().data_ptr()
         kind = "shared" if holder in cover_storages else "own"
-        key = (tuple(int(d) for d in obj.shape), str(obj.dtype), kind)
+        if kind == "own":
+            held = _block_holders(obj) if to_label > 0 else "..."
+            to_label -= 1
+        else:
+            held = ""
+        key = (tuple(int(d) for d in obj.shape), str(obj.dtype), kind, held)
         groups[key] = groups.get(key, 0) + 1
     return groups
 
@@ -836,15 +919,15 @@ def report_banding(rows: int, site: str, cover=()) -> None:
     _CENSUS_REPORTED.add(key)
     own: dict[tuple, int] = {}
     shared = 0
-    for (shape, dt, kind), n in groups.items():
+    for (shape, dt, kind, held), n in groups.items():
         if kind == "own":
-            own[(shape, dt)] = own.get((shape, dt), 0) + n
+            own[(shape, dt, held)] = own.get((shape, dt, held), 0) + n
         else:
             shared += n
     ordered = sorted(own.items(), key=lambda kv: -kv[1])[:6]
     table = " ".join(
-        f"{list(shape)}x{n}+{dt.rsplit('.', 1)[-1]}"
-        for (shape, dt), n in ordered)
+        f"{list(shape)}x{n}+{dt.rsplit('.', 1)[-1]}<{held}>"
+        for (shape, dt, held), n in ordered)
     logger.info(
         "[sc-census] first seen at %s rows=%d inner=%d banded=%s own=%d "
         "same-storage=%d%s",

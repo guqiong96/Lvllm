@@ -77,8 +77,14 @@ def test_a_bad_switch_is_an_error_not_a_quiet_default(monkeypatch):
 def test_a_block_wider_than_inner_is_counted():
     wide = [torch.zeros(ROWS, 8, dtype=torch.bfloat16, device="cuda") for _ in (0, 1)]
     groups = census_over_inner(INNER)
-    key = ((ROWS, 8), "torch.bfloat16", "own")
-    assert groups.get(key, 0) >= 2, groups
+    shape = (ROWS, 8)
+    found = {
+        key: n
+        for key, n in groups.items()
+        if key[0] == shape and key[2] == "own"
+    }
+    assert sum(found.values()) >= 2, groups
+    assert any("wide" in key[3] and "list[" in key[3] for key in found), found
     del wide
 
 
@@ -108,12 +114,18 @@ def test_a_slice_of_a_covered_stream_is_not_a_leak():
     band = parent[INNER:]
     assert int(band.shape[0]) > INNER
     groups = census_over_inner(INNER, cover=(parent,))
-    shared = ((int(band.shape[0]), width), "torch.bfloat16", "shared")
-    assert groups.get(shared, 0) >= 1, groups
-    assert not any(k[2] == "own" and k[0] == shared[0] for k in groups), groups
+    shape = (int(band.shape[0]), width)
+
+    def counted(groups, kind):
+        return sum(
+            n for key, n in groups.items() if key[0] == shape and key[2] == kind
+        )
+
+    assert counted(groups, "shared") >= 1, groups
+    assert not counted(groups, "own"), groups
     copy = band.clone()
     groups = census_over_inner(INNER, cover=(parent,))
-    assert groups.get((*shared[:2], "own"), 0) >= 1, groups
+    assert counted(groups, "own") >= 1, groups
     del copy, band, parent
 
 
