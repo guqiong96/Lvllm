@@ -35,6 +35,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import (
     DEAD_ID,
     EngramLayout,
+    _allocate_huge_page_storage,
     _engram_head_shard_weight_loader,
     _engram_select_rows,
 )
@@ -560,7 +561,31 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
             )
         _drop_page_cache_once("allocate")
         # Model initialization may be inside a CUDA device context.
-        weights = (
+        weights = self._allocate_host_table()
+        self._wrap_weight_loader_with_drop()
+        return weights
+
+    def _allocate_host_table(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The host table. `use_thp` takes the exact bytes as huge pages; without
+        it, `pin_memory` rounds the request up to a power of two, so the tables of
+        a node cost ~40% more host memory than their contents and every base page
+        of them faults during the load (measured 2026-12-10, DeepSeek-V4.1-Flash:
+        47.21 GiB per table, 66.00 GiB resident)."""
+        scale_dim = self.dim // self.block_size
+        if self.use_thp:
+            weight_bytes = self.part_num_embeddings * self.dim
+            packed = _allocate_huge_page_storage(
+                weight_bytes + self.part_num_embeddings * scale_dim
+            )
+            if packed is not None:
+                self._packed = packed
+                return (
+                    packed[:weight_bytes]
+                    .view(torch.float8_e4m3fn)
+                    .view(-1, self.dim),
+                    packed[weight_bytes:].view(-1, scale_dim),
+                )
+        return (
             torch.empty(
                 self.part_num_embeddings,
                 self.dim,
@@ -570,14 +595,12 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
             ),
             torch.empty(
                 self.part_num_embeddings,
-                self.dim // self.block_size,
+                scale_dim,
                 dtype=torch.uint8,
                 device="cpu",
                 pin_memory=True,
             ),
         )
-        self._wrap_weight_loader_with_drop()
-        return weights
 
     def _wrap_weight_loader_with_drop(self) -> None:
         """Drop the page cache once (per process) when the host-table fill
@@ -624,19 +647,8 @@ class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
             from vllm.utils.numa_utils import interleaved_host_policy
 
             with interleaved_host_policy():
-                self.weight.data = torch.empty(
-                    self.part_num_embeddings,
-                    self.dim,
-                    dtype=torch.float8_e4m3fn,
-                    device="cpu",
-                    pin_memory=True,
-                )
-                self.weight_scale_inv.data = torch.empty(
-                    self.part_num_embeddings,
-                    self.dim // self.block_size,
-                    dtype=torch.uint8,
-                    device="cpu",
-                    pin_memory=True,
+                self.weight.data, self.weight_scale_inv.data = (
+                    self._allocate_host_table()
                 )
             self._host_table_deferred = False
             self._views = None
