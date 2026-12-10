@@ -103,6 +103,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.gpu.super_chunk_plan import report_banding
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import (
@@ -449,6 +450,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
         self._probe_layer_id = extract_layer_index(prefix)
+        self.sc_site = prefix
 
         self.engram: Engram | None = None
         if engram_layout is not None:
@@ -665,6 +667,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         torch.Tensor,
         torch.Tensor | None,
     ]:
+        report_banding(
+            positions.shape[0], self.sc_site, (residual, pre_mix, post_mix, res_mix)
+        )
         previous_aux: torch.Tensor | None = None
         mhc_stream = self.mhc_stream
         if mhc_stream is not None and (
