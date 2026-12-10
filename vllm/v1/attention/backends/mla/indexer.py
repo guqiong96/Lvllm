@@ -931,6 +931,26 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     return max_model_len * (576 * 2 // 132) * factor
 
 
+def indexer_gather_bound_rows(
+    vllm_config: VllmConfig, profiled_rows: int, compress_ratio: int
+) -> int:
+    """Index keys one prefill chunk can gather on this engine.
+
+    A chunk gathers the whole index context of the requests it holds, so the
+    extent a step can reach is the requests the scheduler admits times the
+    context each carries, over this layer's compress ratio.  The memory profile
+    claimed ``profiled_rows`` instead, which is a workspace-compatibility
+    product and not a gather extent; the scratch it reserves is never handed
+    back.  Run-time gathers size themselves per chunk, so a bound below the
+    extent a step reaches grows the scratch on demand and raises under a capture
+    lock -- it cannot slice short.
+    """
+    reqs = max(1, int(vllm_config.scheduler_config.max_num_seqs))
+    context = max(1, int(vllm_config.model_config.max_model_len))
+    by_step = reqs * context // max(1, int(compress_ratio))
+    return max(1, min(int(profiled_rows), by_step))
+
+
 def dense_logits_rows(max_seqlen_k: int, max_logits_bytes: int | None = None) -> int:
     """Query rows per dense MQA-logits call whose fp32 [rows, max_seqlen_k]
     logits fit max_logits_bytes (default: VLLM_SPARSE_INDEXER_MAX_LOGITS_MB).

@@ -85,6 +85,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
     dense_logits_rows,
+    indexer_gather_bound_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
@@ -1490,6 +1491,11 @@ class SparseAttnIndexer(CustomOp):
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
+        # The profile's gather claim is the extent a step can gather, not the
+        # context-scaled product, which stayed resident for the whole run.
+        self.gather_bound_rows = indexer_gather_bound_rows(
+            vllm_config, max_total_seq_len, compress_ratio
+        )
         self.dcp_direct_topk_max_rows = 0
         if (
             self.dcp_world_size > 1
@@ -1601,7 +1607,7 @@ class SparseAttnIndexer(CustomOp):
             self.topk_tokens,
             self.head_dim,
             self.max_model_len,
-            self.max_total_seq_len,
+            self.gather_bound_rows,
             self.topk_indices_buffer,
             self.skip_k_cache_insert,
             self.use_pcp,
@@ -1661,7 +1667,7 @@ class SparseAttnIndexer(CustomOp):
                 self.topk_tokens,
                 self.head_dim,
                 self.max_model_len,
-                self.max_total_seq_len,
+                self.gather_bound_rows,
                 self.topk_indices_buffer,
                 skip_k_cache_insert=self.skip_k_cache_insert,
                 compress_ratio=self.compress_ratio,

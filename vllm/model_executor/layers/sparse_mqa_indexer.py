@@ -32,6 +32,7 @@ from vllm.utils.deep_gemm import has_deep_gemm_sparse_mqa, mqa_logits_mx_inputs
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerPrefillChunkMetadata,
     dsa_indexer_uses_fp4,
+    indexer_gather_bound_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadata,
@@ -120,11 +121,16 @@ class SparseMQAIndexer(nn.Module):
         self.candidate_blocks = candidate_blocks
         self.candidate_block_size = candidate_block_size
         self.use_fp4_cache = dsa_indexer_uses_fp4(get_current_vllm_config())
+        # Ratio 1 here: this op is not told its compress ratio, and the bound is
+        # an upper bound either way.
+        self.gather_bound_rows = indexer_gather_bound_rows(
+            get_current_vllm_config(), max_total_seq_len, 1
+        )
 
     def _reserve_workspaces(self, device: torch.device) -> None:
         """Profiling run: claim the K-gather workspace and the peak sparse
         logits allocation so the memory estimate covers them."""
-        _prefill_k_workspaces(self.max_total_seq_len, self.head_dim, self.use_fp4_cache)
+        _prefill_k_workspaces(self.gather_bound_rows, self.head_dim, self.use_fp4_cache)
         max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
         torch.empty(max_logits_bytes, dtype=torch.uint8, device=device)
 
@@ -168,7 +174,9 @@ class SparseMQAIndexer(nn.Module):
             sparse_chunks = metadata.sparse_prefill
             assert prefill is not None and sparse_chunks is not None
             k_quant_full, k_scale_full = _prefill_k_workspaces(
-                self.max_total_seq_len, self.head_dim, self.use_fp4_cache
+                max(chunk.max_local_total_seq_lens for chunk in prefill.chunks),
+                self.head_dim,
+                self.use_fp4_cache,
             )
             for chunk, rows in zip(prefill.chunks, sparse_chunks):
                 k_quant, k_scale = _gather_prefill_chunk_k(
