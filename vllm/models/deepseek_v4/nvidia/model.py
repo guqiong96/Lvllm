@@ -76,7 +76,10 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
-from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.common.spec_decode import (
+    needs_mtp_hidden_buffer,
+    stash_mtp_target_hidden_states,
+)
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferMLAAttention,
     DeepseekV4FlashInferSM120Attention,
@@ -1082,8 +1085,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
 
         if self._mtp_hidden_buffer is not None:
-            num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            stash_mtp_target_hidden_states(self._mtp_hidden_buffer, hidden_states)
 
         hidden_states = hc_head_fused_kernel_tilelang(
             hidden_states,

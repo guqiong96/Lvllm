@@ -55,7 +55,10 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
-from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.common.spec_decode import (
+    needs_mtp_hidden_buffer,
+    stash_mtp_target_hidden_states,
+)
 from vllm.models.deepseek_v4.cpu.cpu_sparse import DeepseekV4CPUAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -613,8 +616,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             return IntermediateTensors({"hidden_states": hidden_states})
 
         if self._mtp_hidden_buffer is not None:
-            num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            stash_mtp_target_hidden_states(self._mtp_hidden_buffer, hidden_states)
 
         hidden_states = self.hc_head_op(
             hidden_states,

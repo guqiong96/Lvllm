@@ -74,7 +74,10 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.common.spec_decode import (
+    needs_mtp_hidden_buffer,
+    stash_mtp_target_hidden_states,
+)
 from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4MixtureOfExperts,
     MegaGateRoutingMetadata,
@@ -1203,6 +1206,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         spec_config = vllm_config.speculative_config
         if get_pp_group().is_last_rank and needs_mtp_hidden_buffer(spec_config):
+            # One row per token of a step, like the indexer's buffer: the drafter
+            # reads it by absolute row, and bands write into it, never over it.
             self._mtp_hidden_buffer = torch.empty(
                 get_forward_token_width(
                     vllm_config.scheduler_config.max_num_batched_tokens
@@ -1486,8 +1491,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if self.use_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
                 pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
-            num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            stash_mtp_target_hidden_states(self._mtp_hidden_buffer, hidden_states)
 
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes; v4.1 has no learned hc_head.

@@ -100,7 +100,10 @@ from vllm.models.deepseek_v4.amd.mega_moe import (
 from vllm.models.deepseek_v4.amd.mono_decode import MonoDecodeLayer
 from vllm.models.deepseek_v4.amd.rocm import DeepseekV4ROCMAiterMLAAttention
 from vllm.models.deepseek_v4.amd.silu_and_mul_mxfp8 import silu_and_mul_mxfp8
-from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.common.spec_decode import (
+    needs_mtp_hidden_buffer,
+    stash_mtp_target_hidden_states,
+)
 from vllm.models.deepseek_v4.compressor import dsv4_swa_replay_enabled
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import on_gfx950, on_gfx1250
@@ -1394,13 +1397,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             return IntermediateTensors({"hidden_states": hidden_states})
 
         if self._mtp_hidden_buffer is not None:
-            num_tokens = hidden_states.shape[0]
             # Each DBO ubatch owns a different slice of the batch. Writing
             # from row 0 in both threads would let one ubatch clobber the
             # other's rows in the buffer the MTP drafter reads after the step.
             offset = dbo_current_ubatch_token_offset()
-            self._mtp_hidden_buffer[offset : offset + num_tokens].copy_(
-                hidden_states.flatten(1)
+            stash_mtp_target_hidden_states(
+                self._mtp_hidden_buffer[offset:], hidden_states
             )
 
         hidden_states = self.hc_head_op(

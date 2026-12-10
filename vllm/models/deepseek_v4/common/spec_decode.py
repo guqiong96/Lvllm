@@ -25,6 +25,37 @@ def needs_mtp_hidden_buffer(spec_config: SpeculativeConfig | None) -> bool:
     )
 
 
+def stash_mtp_target_hidden_states(buffer: torch.Tensor | None, rows: torch.Tensor) -> None:
+    """Record a step's pre-hc_head rows for the drafter, one band at a time.
+
+    The buffer holds one row per token of a step and is a persistent allocation
+    on purpose: the drafter gathers by absolute row and a captured draft graph
+    bakes the address, so handing out the step's own tensor would read stale
+    memory. Each band copies a view of the tensor the layers already left, so no
+    second copy of the step appears; rows that overflow the buffer mean a stage
+    wider than the forward that reserves it, which is refused, not widened.
+    """
+    if buffer is None:
+        return
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+    from vllm.v1.worker.gpu.super_chunk_plan import token_axis_bands
+
+    bands = (
+        token_axis_bands(get_forward_context(), rows.shape[0])
+        if is_forward_context_available()
+        else None
+    ) or [(0, rows.shape[0])]
+    for lo, hi in bands:
+        if hi > buffer.shape[0]:
+            raise NotImplementedError(
+                f"The MTP hand-off reaches row {hi} of its {buffer.shape[0]} rows: "
+                "a super-chunk step has to size this by the widest forward it can "
+                "be handed to, and its bands are where that width comes from."
+            )
+        part = rows[lo:hi]
+        buffer[lo:hi].copy_(part if part.ndim == 2 else part.flatten(1))
+
+
 def context_wkv_quant_config(
     quant_config: QuantizationConfig | None, wkv_prefix: str
 ) -> QuantizationConfig | None:

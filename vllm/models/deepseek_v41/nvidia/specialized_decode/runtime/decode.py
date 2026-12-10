@@ -38,6 +38,9 @@ import vllm.envs as envs
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+from vllm.models.deepseek_v4.common.spec_decode import (
+    stash_mtp_target_hidden_states,
+)
 from vllm.model_executor.layers.sparse_mqa_indexer import SparseMQAIndexer
 from vllm.models.deepseek_v41.common.engram import Engram
 from vllm.models.deepseek_v41.common.ops.query_quant import can_fuse_query_quant
@@ -385,8 +388,7 @@ class SpecializedDecode:
         """`DeepseekV4Model.forward` after the layers: the MTP buffer, the
         collapse of the hc streams with the last pre-mix and the final norm."""
         backbone = self.backbone
-        if backbone._mtp_hidden_buffer is not None:
-            backbone._mtp_hidden_buffer[: streams.shape[0]].copy_(streams.flatten(1))
+        stash_mtp_target_hidden_states(backbone._mtp_hidden_buffer, streams)
         hidden_states = backbone.norm(hc_collapse_triton(streams, pre))
         aux_hidden_states = [
             aux[layer_id]

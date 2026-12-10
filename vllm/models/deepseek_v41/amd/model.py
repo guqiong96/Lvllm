@@ -69,7 +69,10 @@ from vllm.models.deepseek_v4.amd.model import (
     DeepseekV4MoE as DeepseekV4MoEBase,
 )
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
-from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.common.spec_decode import (
+    needs_mtp_hidden_buffer,
+    stash_mtp_target_hidden_states,
+)
 from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.models.deepseek_v41.amd.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
@@ -1019,8 +1022,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
 
         if self._mtp_hidden_buffer is not None:
-            num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            stash_mtp_target_hidden_states(self._mtp_hidden_buffer, hidden_states)
 
         # Collapse the hc copies with the pre-mix from the last layer's FFN
         # mixes — the mix the reference applies via
