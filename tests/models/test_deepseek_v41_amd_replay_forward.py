@@ -7,7 +7,7 @@ same boundary as production layer 20, on a 4-layer stand-in. The final
 `mhc_post` and the aux capture at that cut both run on the window rows.
 """
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -67,6 +67,7 @@ class _RocmKvInsert:
             torch.arange(num_tokens + 8, dtype=torch.float32, device=DEVICE), inv_freq
         )
         self.attn = SimpleNamespace(
+            prefix=prefix,
             use_pcp=False,
             kv_mxfp8=self.kv_mxfp8,
             compressor=None,
@@ -102,6 +103,14 @@ class _RocmKvInsert:
             DeepseekV41ROCMAiterMLAAttention.forward_kv
             is DeepseekV4Attention.forward_kv
         )
+        # A layer answers for its own step's slice grid, so the fake borrows the
+        # implementation's lookups instead of claiming a plain step for itself.
+        for name in ("_super_chunk_own", "_super_chunk_grid", "_forward_kv_single"):
+            setattr(
+                self.attn,
+                name,
+                MethodType(getattr(DeepseekV4Attention, name), self.attn),
+            )
         self.last_rows = x.shape[0]
         self.last_positions = positions
         DeepseekV41ROCMAiterMLAAttention.forward_kv(self.attn, positions, x)

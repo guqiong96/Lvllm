@@ -132,6 +132,7 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
     compressor, indexer = Mock(return_value=latent), Mock(owns_k=True)
     rotary = SimpleNamespace(cos_sin_cache=torch.empty(0))
     layer = SimpleNamespace(
+        prefix="attn",
         use_pcp=pcp_size > 1,
         _run_parallel_input_projections=lambda hidden: (hidden, None, None),
         _split_qkv_and_norm=lambda projected: (None, None, kv),
@@ -143,6 +144,17 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
         rotary_emb=rotary,
         indexer_rotary_emb=rotary,
         kv_mxfp8=False,
+    )
+    # A layer finds its step's slice grid itself, so the fake answers with that
+    # lookup rather than claiming a plain step.
+    layer._super_chunk_own = MethodType(
+        attention_module.DeepseekV4Attention._super_chunk_own, layer
+    )
+    layer._super_chunk_grid = MethodType(
+        attention_module.DeepseekV4Attention._super_chunk_grid, layer
+    )
+    layer._forward_kv_single = MethodType(
+        attention_module.DeepseekV4Attention._forward_kv_single, layer
     )
     context = ForwardContext(
         no_compile_layers={},
