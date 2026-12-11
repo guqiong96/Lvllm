@@ -495,16 +495,32 @@ def slice_attn_metadata(ctx, index: int):
 _DECLARED_TOKEN_AXIS = {"positions": {2: -1}}
 
 
+def _token_axis_of(shape) -> int:
+    """The convention alone, with nothing to check it against: a leading
+    length-1 axis is the batch, so tokens sit on dim 1, else dim 0.
+
+    This is the rule; `_token_axis` is the rule checked against a forward. A
+    census that asked ``shape[0]`` instead would read a pre-packed table's batch
+    axis as its rows and never see the tokens it carries.
+    """
+    return 1 if (len(shape) > 1 and shape[0] == 1) else 0
+
+
 def _token_axis(value: torch.Tensor, key: str, total: int) -> int:
-    """The axis ``value`` keeps its tokens on, and that axis must hold this
-    forward's rows. Unlaid-out shapes fall back to the one convention: a
-    leading length-1 axis is the batch, so the tokens follow it.
+    """The axis ``value`` keeps its tokens on, checked against a row count.
+
+    A caller that knows how many rows it handed over should not guess: an axis
+    holding exactly ``total`` entries is the answer, and one match decides. With
+    nothing matching -- or two axes the same length, which says nothing -- the
+    convention in `_token_axis_of` decides and the assertion below reports a
+    layout this file does not know.
     """
     declared = _DECLARED_TOKEN_AXIS.get(key, {}).get(value.ndim)
-    if declared is None:
-        axis = 1 if (value.ndim > 1 and value.shape[0] == 1) else 0
-    else:
+    if declared is not None:
         axis = declared
+    else:
+        matches = [a for a in range(value.dim()) if int(value.shape[a]) == int(total)]
+        axis = matches[0] if len(matches) == 1 else _token_axis_of(value.shape)
     assert value.shape[axis] == total, (
         f"super-chunk: {key} has {value.shape[axis]} rows on token axis {axis} "
         f"of {tuple(value.shape)}; this forward carries {total} tokens"
@@ -562,11 +578,73 @@ def slice_model_inputs(model_inputs: dict, lo: int, hi: int, total: int):
     return out
 
 
+def write_step_rows(dst: torch.Tensor, part: torch.Tensor, lo: int) -> None:
+    """Put ``part``'s rows into ``dst`` at offset ``lo``.
+
+    The write-side counterpart of `aligned_token_slice`, so which band lands
+    where has one home instead of one expression per caller. The destination's
+    axis needs no check: it is the axis holding `step_rows`, and a step with more
+    than one band has more than one row, so the convention cannot mistake it for
+    a batch of one. An overrun is a wrong answer, not a shorter one, so it raises
+    rather than clipping.
+    """
+    axis = _token_axis_of(dst.shape)
+    rows = int(part.shape[axis])
+    assert lo + rows <= int(dst.shape[axis]), (
+        f"super-chunk: {tuple(part.shape)} at offset {lo} overruns "
+        f"{tuple(dst.shape)} on token axis {axis}"
+    )
+    dst.narrow(axis, lo, rows).copy_(part)
+
+
+def step_output_like(part, part_rows: int, step_rows: int):
+    """A destination shaped like ``part`` but holding ``step_rows`` rows.
+
+    The step's output is allocated once, from the first band, and every later
+    band writes into it: joining the bands to concatenate them leaves the step's
+    rows resident twice, which is the piece a long step has no room for. The axis
+    comes from `_token_axis` checked against the band's rows, because a one-row
+    band is a band, not a batch of one, and a guess cannot tell them apart.
+    """
+    if isinstance(part, torch.Tensor):
+        shape = list(part.shape)
+        shape[_token_axis(part, "model_output", part_rows)] = step_rows
+        return torch.empty(
+            shape, dtype=part.dtype, device=part.device, requires_grad=part.requires_grad
+        )
+    if part is None:
+        return None
+    if isinstance(part, tuple):
+        return tuple(step_output_like(p, part_rows, step_rows) for p in part)
+    if isinstance(part, list):
+        return [step_output_like(p, part_rows, step_rows) for p in part]
+    raise TypeError(f"cannot hold a model output of type {type(part).__name__}")
+
+
+def write_step_output(dst, part, lo: int):
+    """Write one band into the step's output; the structural case recurses."""
+    if isinstance(part, torch.Tensor):
+        write_step_rows(dst, part, lo)
+        return dst
+    if part is None:
+        return None
+    if isinstance(part, (tuple, list)):
+        for destination, piece in zip(dst, part):
+            write_step_output(destination, piece, lo)
+        return dst
+    raise TypeError(f"cannot hold a model output of type {type(part).__name__}")
+
+
 def concat_slices(parts):
-    """Join the per-slice model outputs back into one step's output.
+    """Join whole model outputs that are all already in hand.
 
     A model with aux hidden states returns a tuple whose elements are per-layer
-    sequences, so the join is structural; a plain `torch.cat` on it fails.
+    sequences, so the join is structural; a plain `torch.cat` on it fails. The
+    tensor branch keeps its rows on dim 0, which is what a model output is; a
+    step walking its bands does not call this at all -- it writes each band into
+    `step_output_like`, whose axis is checked against the band's rows, and drops
+    the band, because holding every band to join them at the end costs the step's
+    rows twice.
     """
     if len(parts) == 1:
         return parts[0]
@@ -583,7 +661,9 @@ def concat_slices(parts):
 
 
 _BAND_REPORTED: set[tuple[str, str]] = set()
+_BAND_WIDEST: dict[str, int] = {}
 _CENSUS_REPORTED: set[tuple] = set()
+_BIGS_REPORTED: set[tuple] = set()
 _CAPACITY_REPORTED: set[tuple[str, int]] = set()
 _WINDOW_REPORTED: set[tuple[str, tuple[int, int]]] = set()
 _STARVATION_REPORTED: set[tuple[int, tuple]] = set()
@@ -634,7 +714,7 @@ def band_bounds(plan, rows: int, site: str) -> list[tuple[int, int]] | None:
         if super_chunk_loops_disabled(site):
             reason = "loop off"
         else:
-            _report_band(site, f"BAND bands={len(bounds)} rows={rows}")
+            _report_band(site, f"BAND bands={len(bounds)}", rows)
             return bounds
     if not bounds:
         reason = "no plan"
@@ -642,7 +722,7 @@ def band_bounds(plan, rows: int, site: str) -> list[tuple[int, int]] | None:
         reason = "single band"
     elif bounds[-1][1] != int(rows):
         reason = f"plan ends at {bounds[-1][1]} rows, forward has {rows}"
-    _report_band(site, f"FALLBACK {reason}")
+    _report_band(site, f"FALLBACK {reason}", rows)
     return None
 
 
@@ -759,14 +839,47 @@ def step_stream_tensors() -> tuple:
     return tuple(ref() for ref in _STEP_STREAMS if ref() is not None)
 
 
-def census_over_inner(inner: int, cover=()) -> tuple[dict, dict]:
-    """The live blocks holding more than ``inner`` rows, and who holds the extras.
+def _block_bytes(shape, dtype_name: str) -> int:
+    """What a block of this shape and dtype costs, from the shape alone.
 
-    The invariant is that only a step's own streams may be that wide, so the
-    model's declaration and the ``cover`` a layer hands over say what is excused
-    and what is left is a stage that never consumed the plan. Nothing is
-    allocated here on purpose, and the scan is excluded from the holders: a census
-    that reports its own walk as a per-layer leak measures nothing but itself.
+    Rows cannot rank two blocks: the same 1024 rows cost 10 MiB at one stride and
+    1 GiB at another, and a step's room is written in bytes, not rows.
+    """
+    dims = [int(dim) for dim in shape]
+    elements = 1
+    for dim in dims:
+        elements *= dim
+    return elements * getattr(torch, dtype_name.rsplit(".", 1)[-1]).itemsize
+
+
+def _promised_peak_bytes() -> int:
+    """The byte line a step is allowed to need: the promise the KV budget used.
+
+    This is the same call `vram_contract.headroom_bytes` makes, so the census and
+    the pool never quote two different promises for one engine.
+    """
+    from vllm.config import get_current_vllm_config
+    from vllm.utils.vram_contract import declared_peak_bytes
+
+    return declared_peak_bytes(get_current_vllm_config())
+
+
+def census_over_inner(inner: int, promise_bytes: int, cover=()) -> tuple[dict, dict, dict]:
+    """What is live that the plan did not ask for: by rows, and by bytes.
+
+    Two questions, one scan, two verdicts that never borrow each other's count.
+    ``groups`` files the blocks carrying more than ``inner`` rows -- the banding
+    question -- and rows are counted on the token axis, not on dim 0, because a
+    table that packs its batch in front of its tokens is wide in exactly the way
+    the invariant is about. ``bigs`` files the blocks costing more than
+    ``promise_bytes`` -- the budget question, which a row test cannot see: a
+    chunk-state table holds rows/64 entries of a geometric size and OOMs a step
+    whose every row count is legal. ``promise_bytes`` is 0 only where no promise
+    is being quoted, and the report always quotes one.
+
+    Nothing is allocated here on purpose, and the scan is excluded from the
+    holders: a census that reports its own walk as a per-layer leak measures
+    nothing but itself.
 
     A block is filed as ``own`` or ``shared`` against the covered streams by
     *storage*, not by address: a band's slice of the layer's whole-step stream
@@ -781,6 +894,7 @@ def census_over_inner(inner: int, cover=()) -> tuple[dict, dict]:
     cover_storages = {t.untyped_storage().data_ptr() for t in live}
     groups: dict[tuple, int] = {}
     holders: dict[tuple, list[str]] = {}
+    bigs: dict[tuple, int] = {}
     # Naming a holder costs a heap walk of its own, so only the blocks a report
     # can show get named; every block is still counted.
     to_label = 6
@@ -790,20 +904,25 @@ def census_over_inner(inner: int, cover=()) -> tuple[dict, dict]:
             continue
         if obj.dtype not in (torch.bfloat16, torch.float16):
             continue
-        if int(obj.shape[0]) <= int(inner) or obj.data_ptr() in cover_ptrs:
+        if obj.data_ptr() in cover_ptrs:
             continue
-        holder = obj.untyped_storage().data_ptr()
-        kind = "shared" if holder in cover_storages else "own"
-        key = (tuple(int(d) for d in obj.shape), str(obj.dtype), kind)
-        groups[key] = groups.get(key, 0) + 1
-        if kind != "own" or to_label <= 0:
-            continue
-        to_label -= 1
-        named = holders.setdefault(key, [])
-        label = _block_holders(obj, (scanned,))
-        if label not in named:
-            named.append(label)
-    return groups, holders
+        shape = tuple(int(d) for d in obj.shape)
+        key = (shape, str(obj.dtype), "shared" if (
+            obj.untyped_storage().data_ptr() in cover_storages
+        ) else "own")
+        if int(shape[_token_axis_of(shape)]) > int(inner):
+            groups[key] = groups.get(key, 0) + 1
+            if key[2] == "own" and to_label > 0:
+                to_label -= 1
+                named = holders.setdefault(key, [])
+                label = _block_holders(obj, (scanned,))
+                if label not in named:
+                    named.append(label)
+        if key[2] == "own" and promise_bytes and _block_bytes(shape, key[1]) > (
+            promise_bytes
+        ):
+            bigs[key] = bigs.get(key, 0) + 1
+    return groups, holders, bigs
 
 
 def report_row_capacity(name: str, capacity: int, high: int, site: str = "") -> None:
@@ -957,38 +1076,71 @@ def report_banding(rows: int, site: str, cover=()) -> None:
         return
     if int(rows) <= int(plan.inner):
         return
-    groups, holders = census_over_inner(plan.inner, cover)
-    key = (site, tuple(sorted((str(k), v) for k, v in groups.items())))
-    if key in _CENSUS_REPORTED:
+    promise = _promised_peak_bytes()
+    groups, holders, bigs = census_over_inner(plan.inner, promise, cover)
+    wide_key = (site, tuple(sorted((str(k), v) for k, v in groups.items())))
+    if wide_key not in _CENSUS_REPORTED:
+        _CENSUS_REPORTED.add(wide_key)
+        own: dict[tuple, int] = {}
+        shared = 0
+        for (shape, dt, kind), n in groups.items():
+            if kind == "own":
+                own[(shape, dt)] = own.get((shape, dt), 0) + n
+            else:
+                shared += n
+        ordered = sorted(own.items(), key=lambda kv: -kv[1])[:6]
+        table = " ".join(
+            f"{list(shape)}x{n}={_block_bytes(shape, dt) >> 20}MiB"
+            f"+{dt.rsplit('.', 1)[-1]}"
+            f"<{'|'.join(holders.get((shape, dt, 'own'), ('unnamed',))[:2])}>"
+            for (shape, dt), n in ordered
+        )
+        logger.info(
+            "[sc-census] first seen at %s rows=%d inner=%d banded=%s own=%d "
+            "same-storage=%d declared=%d extras=%dMiB%s",
+            site,
+            rows,
+            plan.inner,
+            bounds is not None,
+            sum(own.values()),
+            shared,
+            len(step_stream_tensors()),
+            sum(n * _block_bytes(shape, dt) for (shape, dt), n in own.items()) >> 20,
+            " | " + table if table else "",
+        )
+    big_key = (site, tuple(sorted((str(k), v) for k, v in bigs.items())))
+    if bigs and big_key not in _BIGS_REPORTED:
+        _BIGS_REPORTED.add(big_key)
+        # A row count cannot rank two blocks, so this is the other half of the
+        # verdict: what is live costs more than the step was promised room for.
+        logger.warning(
+            "[sc-census] %s holds %s, over the %dMiB this engine promised a step"
+            " -- the rows are legal, the bytes are not",
+            site,
+            " ".join(
+                f"{list(shape)}x{n}={_block_bytes(shape, dt) >> 20}MiB"
+                f"+{dt.rsplit('.', 1)[-1]}"
+                for (shape, dt, _kind), n in sorted(
+                    bigs.items(),
+                    key=lambda kv: -kv[1] * _block_bytes(kv[0][0], kv[0][1]),
+                )[:4]
+            ),
+            promise >> 20,
+        )
+
+
+def _report_band(site: str, verdict: str, rows: int = 0) -> None:
+    """Say how one stage is banded, without spending the sentence on a small step.
+
+    A once-per-site line is used up by the first warmup shape, after which the
+    step that needed proving and the step that skipped banding are both silent.
+    So a verdict is said once, and an already-said verdict is said again when the
+    step is wider than any this site has spoken about: that is the step whose
+    footprint nothing was measured with.
+    """
+    key = (site, verdict)
+    if key in _BAND_REPORTED and int(rows) <= _BAND_WIDEST.get(site, 0):
         return
-    _CENSUS_REPORTED.add(key)
-    own: dict[tuple, int] = {}
-    shared = 0
-    for (shape, dt, kind), n in groups.items():
-        if kind == "own":
-            own[(shape, dt)] = own.get((shape, dt), 0) + n
-        else:
-            shared += n
-    ordered = sorted(own.items(), key=lambda kv: -kv[1])[:6]
-    table = " ".join(
-        f"{list(shape)}x{n}+{dt.rsplit('.', 1)[-1]}"
-        f"<{'|'.join(holders.get((shape, dt, 'own'), ('unnamed',))[:2])}>"
-        for (shape, dt), n in ordered)
-    logger.info(
-        "[sc-census] first seen at %s rows=%d inner=%d banded=%s own=%d "
-        "same-storage=%d declared=%d%s",
-        site,
-        rows,
-        plan.inner,
-        bounds is not None,
-        sum(own.values()),
-        shared,
-        len(step_stream_tensors()),
-        " | " + table if table else "",
-    )
-
-
-def _report_band(site: str, verdict: str) -> None:
-    if (site, verdict) not in _BAND_REPORTED:
-        _BAND_REPORTED.add((site, verdict))
-        logger.info("[sc-band] site=%s %s", site, verdict)
+    _BAND_REPORTED.add(key)
+    _BAND_WIDEST[site] = max(_BAND_WIDEST.get(site, 0), int(rows))
+    logger.info("[sc-band] site=%s rows=%d %s", site, rows, verdict)

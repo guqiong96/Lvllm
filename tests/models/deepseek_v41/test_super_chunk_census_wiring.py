@@ -21,6 +21,8 @@ from vllm.v1.worker.gpu import super_chunk_plan
 INNER = 1024
 TOTAL = 4096
 SITE = "model.layers.2.attn"
+# The byte verdict needs a promise, and the census quotes the one the pool used.
+PROMISE = 1 << 30  # 1 GiB, the dsv41 arm's declared peak
 
 # The census only files CUDA blocks, so this is a CUDA test by construction.
 pytestmark = pytest.mark.skipif(
@@ -47,8 +49,11 @@ class _Ctx:
 @pytest.fixture(autouse=True)
 def _fresh_reports(monkeypatch):
     monkeypatch.setattr(super_chunk_plan, "_CENSUS_REPORTED", set())
+    monkeypatch.setattr(super_chunk_plan, "_BIGS_REPORTED", set())
     monkeypatch.setattr(super_chunk_plan, "_BAND_REPORTED", set())
+    monkeypatch.setattr(super_chunk_plan, "_BAND_WIDEST", {})
     monkeypatch.setattr(super_chunk_plan, "_STEP_STREAMS", ())
+    monkeypatch.setattr(super_chunk_plan, "_promised_peak_bytes", lambda: PROMISE)
     monkeypatch.setattr("vllm.utils.lk_moe_env.super_chunk_census_enabled", lambda: True)
     monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: _Ctx(_Plan()))
 
@@ -437,3 +442,123 @@ def test_a_stream_that_outlived_its_step_is_not_declared(sc_lines):
     assert "declared=1" in lines[0], lines[0]
     assert f"{list(leaked.shape)}" in lines[0], lines[0]
     assert leaked.numel() and current.numel()
+
+
+def test_a_block_whose_rows_are_not_on_dim_zero_is_still_a_violation(sc_lines):
+    """A packed batch axis is not a reason for a stage to skip its loop.
+
+    Asking shape[0] reads such a table's batch length as its rows, so a stage
+    holding the whole step's tokens one axis in stays invisible while violating
+    the same invariant the report exists to catch.
+    """
+    keep = torch.zeros(1, TOTAL, 16, dtype=torch.bfloat16, device="cuda")
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert "own=1" in lines[0], lines[0]
+    assert f"{list(keep.shape)}" in lines[0], lines[0]
+    assert keep.numel()
+
+
+def test_the_census_says_what_the_extra_rows_cost(sc_lines):
+    """Rows rank nothing: the same rows cost bytes depending on the stride.
+
+    A ledger comparing this line against a budget needs the bytes in the line,
+    not a shape a reader has to multiply.
+    """
+    wide = _wide(rows=TOTAL, cols=1024)
+    expected = wide.numel() * wide.element_size() >> 20
+    assert expected > 0
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert f"extras={expected}MiB" in lines[0], lines[0]
+    assert f"={expected}MiB+bfloat16" in lines[0], lines[0]
+    assert wide.numel()
+
+
+def test_a_legal_row_count_that_costs_more_than_the_promise_says_so(
+    sc_lines, monkeypatch
+):
+    """The other half of the verdict: bytes, where every row count is legal.
+
+    This is the shape of OOM a row census cannot see -- a table holding few rows
+    of a large geometric size. It must be named by its cost against the promise
+    the KV budget was sized with, or the step dies with the instrument silent.
+    """
+    monkeypatch.setattr(super_chunk_plan, "_promised_peak_bytes", lambda: 1 << 20)
+    table = _wide(rows=INNER, cols=1024)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert any("rows are legal" in m for m in lines), lines
+    assert any("2MiB" in m for m in lines), lines
+    assert lines[0].startswith("[sc-census] first seen"), lines
+    assert "own=0" in lines[0], lines[0]
+    assert table.numel()
+
+
+def test_a_costly_table_under_a_roomy_promise_stays_silent(sc_lines):
+    """The control: the byte verdict is a comparison, not a list of allocations."""
+    table = _wide(rows=INNER, cols=1024)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    assert all("rows are legal" not in m for m in _census_lines(sc_lines)), sc_lines
+    assert table.numel()
+
+
+def test_the_census_quotes_the_promise_the_pool_was_sized_with():
+    """One promise per engine: the census and the pool must not quote two.
+
+    headroom_bytes takes this same number from declared_peak_bytes; a second
+    derivation is how a step gets two budgets and the ledger two explanations.
+    """
+    source = ast.parse(
+        Path(super_chunk_plan.__file__).read_text(), filename="super_chunk_plan.py"
+    )
+    body = next(
+        node
+        for node in source.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_promised_peak_bytes"
+    )
+    called = {ast.unparse(c.func).rsplit(".", 1)[-1] for c in ast.walk(body) if isinstance(c, ast.Call)}
+    assert {"declared_peak_bytes", "get_current_vllm_config"} <= called, called
+
+
+def test_a_wider_step_than_any_this_site_said_is_said_again(sc_lines):
+    """A verdict is not allowed to be used up by a shape nobody is measuring.
+
+    The boot-time warmup is the narrowest step that will ever run. Once it has
+    spent the line, a 32768-row step that also skipped banding is silent, and the
+    log then reads as if banding had never been asked for at that width.
+    """
+    super_chunk_plan.band_bounds(None, 64, SITE)
+    assert len(_band_lines(sc_lines)) == 1, _band_lines(sc_lines)
+    super_chunk_plan.band_bounds(None, 64, SITE)
+    assert len(_band_lines(sc_lines)) == 1, _band_lines(sc_lines)
+    super_chunk_plan.band_bounds(None, 32768, SITE)
+    lines = _band_lines(sc_lines)
+    assert len(lines) == 2, lines
+    assert "rows=32768" in lines[1], lines[1]
+    assert "no plan" in lines[1], lines[1]
+    # The record is the widest ever said, so a narrow step after it is silent.
+    super_chunk_plan.band_bounds(None, 128, SITE)
+    assert len(_band_lines(sc_lines)) == 2, _band_lines(sc_lines)
+    # And a different verdict at a narrow width does not lower it: the wide step
+    # is still the one nothing was measured with.
+    super_chunk_plan.band_bounds(_Plan(128), 128, SITE)
+    assert len(_band_lines(sc_lines)) == 3, _band_lines(sc_lines)
+    super_chunk_plan.band_bounds(None, 4096, SITE)
+    assert len(_band_lines(sc_lines)) == 3, _band_lines(sc_lines)
+
+
+def test_a_banded_step_reports_the_width_it_was_banded_at(sc_lines):
+    """The other half: a step that fits says so with the number it fit at."""
+    plan = _Plan(4096)
+    super_chunk_plan.band_bounds(plan, 4096, SITE)
+    lines = _band_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert f"site={SITE}" in lines[0] and "rows=4096" in lines[0], lines[0]
+    assert "bands=" in lines[0], lines[0]
+    super_chunk_plan.band_bounds(_Plan(8192), 8192, SITE)
+    lines = _band_lines(sc_lines)
+    assert len(lines) == 2, lines
+    assert "rows=8192" in lines[1], lines[1]
