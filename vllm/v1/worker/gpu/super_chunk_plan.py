@@ -925,6 +925,25 @@ def census_over_inner(inner: int, promise_bytes: int, cover=()) -> tuple[dict, d
     return groups, holders, bigs
 
 
+def report_site_width(site: str, rows: int, inner: int, rounds: int) -> None:
+    """Say at one site whether the step's rows arrived or stopped at a slice.
+
+    A component that walks the step in rounds is not banded by the plan, so the
+    banding verdict of the layer does not describe it; and a component that is not
+    walked at all has a width too. Either way the boot-time footprint was not
+    measured with a step wider than any seen before, which is why this is said at
+    a record width and not once per process.
+    """
+    if inner > 0:
+        _report_band(
+            site,
+            f"ROUNDS rounds={int(rounds)} inner={int(inner)}"
+            if rounds > 1
+            else f"ONE PASS inner={int(inner)}",
+            rows,
+        )
+
+
 def report_row_capacity(name: str, capacity: int, high: int, site: str = "") -> None:
     """Report once that a per-token buffer was asked to hold more rows than it has.
 

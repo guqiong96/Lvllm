@@ -22,6 +22,7 @@ from vllm.forward_context import (
 )
 from vllm.v1.worker.gpu.super_chunk_plan import (
     aligned_token_slice,
+    report_site_width,
     step_output_like,
     write_step_output,
 )
@@ -266,8 +267,15 @@ def _run_resident_moe_impl(
     inner = runner.routed_experts.moe_batch_size
     num_tokens = hidden_states.size(0)
     if inner <= 0 or num_tokens <= inner:
+        report_site_width(runner.routed_experts.layer_name, num_tokens, inner, 1)
         return run(hidden_states, **kwargs)
-
+    # Said before the walk, so a step that dies partway still said its width.
+    report_site_width(
+        runner.routed_experts.layer_name,
+        num_tokens,
+        inner,
+        (num_tokens + inner - 1) // inner,
+    )
     stepped = None
     for lo in range(0, num_tokens, inner):
         hi = min(lo + inner, num_tokens)

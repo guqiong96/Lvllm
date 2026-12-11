@@ -16,22 +16,25 @@ per-slice callable that *does* mix rows and requires the answers to differ,
 otherwise "sliced equals one-shot" would prove nothing.
 """
 
+import contextlib
 import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     _run_resident_moe_impl,
 )
+from vllm.v1.worker.gpu import super_chunk_plan
 
 INNER = 4
 ROWS = 3 * INNER + 3  # 15: three full slices and a remainder
 
 
 class Fake:
-    """Only the attribute the helper reads."""
+    """Only the attributes the helper reads."""
 
     class routed_experts:
         moe_batch_size = INNER
+        layer_name = "model.layers.7.mlp.experts"
 
 
 def run(runner, width=ROWS, mix_rows=False, ret=None):
@@ -93,6 +96,7 @@ def test_a_row_round_is_byte_identical_to_one_call(width, inner):
     class Runner:
         class routed_experts:
             moe_batch_size = inner
+            layer_name = "model.layers.0.mlp.experts"
 
     hidden = (torch.arange(width * 4) % 17).view(width, 4).to(torch.bfloat16)
     seen = []
@@ -131,6 +135,7 @@ def test_the_walked_moe_holds_its_output_once():
     class Runner:
         class routed_experts:
             moe_batch_size = 4
+            layer_name = "model.layers.1.mlp.experts"
 
     hidden = torch.arange(11, dtype=torch.float32).unsqueeze(1)
     parts = []
@@ -140,3 +145,85 @@ def test_the_walked_moe_holds_its_output_once():
     # The rounds were written into a buffer of the step's own, not borrowed.
     destinations = {part.untyped_storage().data_ptr() for part in parts}
     assert out.untyped_storage().data_ptr() not in destinations, destinations
+
+
+@contextlib.contextmanager
+def _sc_lines():
+    """Messages the banding instrument emitted (its logger does not propagate)."""
+    import logging
+
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = _Capture()
+    super_chunk_plan.logger.addHandler(handler)
+    level = super_chunk_plan.logger.level
+    super_chunk_plan.logger.setLevel(logging.INFO)
+    try:
+        yield records
+    finally:
+        super_chunk_plan.logger.removeHandler(handler)
+        super_chunk_plan.logger.setLevel(level)
+
+
+def _fresh(monkeypatch):
+    monkeypatch.setattr(super_chunk_plan, "_BAND_REPORTED", set())
+    monkeypatch.setattr(super_chunk_plan, "_BAND_WIDEST", {})
+
+
+def _band(records):
+    return [m for m in records if "[sc-band]" in m]
+
+
+def test_the_moe_site_says_the_rounds_it_walked(monkeypatch):
+    """The layer's banding line does not describe this walk, so it says its own.
+
+    Whether SUB_M rows reached the experts or stopped at an inner-wide slice is a
+    fact about this site; reading it off another component's number is how the
+    log came to say "bands=9" while the MoE ran the whole step.
+    """
+    _fresh(monkeypatch)
+    with _sc_lines() as records:
+        run(Fake())
+    lines = _band(records)
+    assert len(lines) == 1, lines
+    assert "site=model.layers.7.mlp.experts" in lines[0], lines[0]
+    assert f"rows={ROWS}" in lines[0], lines[0]
+    assert "ROUNDS rounds=4 inner=4" in lines[0], lines[0]
+
+
+def test_a_step_the_walk_already_fits_says_so_once(monkeypatch):
+    """Bounded and not-bounded-yet must not look the same in the log."""
+    _fresh(monkeypatch)
+    with _sc_lines() as records:
+        run(Fake(), width=INNER)
+    lines = _band(records)
+    assert len(lines) == 1 and "ONE PASS inner=4" in lines[0], lines
+    with _sc_lines() as again:
+        run(Fake(), width=INNER)
+    assert _band(again) == [], again
+    with _sc_lines() as records2:
+        run(Fake(), width=4 * INNER + 3)
+    lines = _band(records2)
+    assert len(lines) == 1 and f"rows={4 * INNER + 3}" in lines[0], lines
+
+
+def test_an_inner_of_zero_quotes_no_width(monkeypatch):
+    """No inner is not an inner of zero: there is nothing to compare rows to."""
+    _fresh(monkeypatch)
+
+    class Runner:
+        class routed_experts:
+            moe_batch_size = 0
+            layer_name = "model.layers.2.mlp.experts"
+
+    with _sc_lines() as records:
+        _run_resident_moe_impl(
+            Runner(), lambda x: x * 2.0, torch.arange(9).unsqueeze(1).float()
+        )
+    assert _band(records) == [], _band(records)
