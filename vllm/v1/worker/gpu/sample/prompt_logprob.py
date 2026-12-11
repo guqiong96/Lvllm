@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from vllm.config.model import LogprobsMode
+from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -19,28 +20,61 @@ from vllm.v1.worker.gpu.sample.logprob import (
     compute_topk_scores,
 )
 
+logger = init_logger(__name__)
+
 CHUNK_SIZE = 1024
-# Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
-# for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
-TOPK_MAX_ELEMENTS = 64 << 20
+# Bytes of rows x vocab logits one chunk may hold, for the chunk rows and for a
+# torch.topk call alike (~5.5 GiB at 1024 rows of a 152k vocab in bf16).
+TOPK_MAX_BYTES = 128 << 20
 
 
 def prompt_logprob_chunk_rows(
-    vocab_size: int | None, max_rows: int = CHUNK_SIZE
+    vocab_size: int | None,
+    logits_dtype: torch.dtype,
+    max_rows: int = CHUNK_SIZE,
 ) -> int:
     """Rows per logits chunk for prompt logprobs.
 
     The chunk materializes ``rows x vocab`` logits (the all-gather output and
     the top-k workspace both scale with it), so the row count is bounded by the
-    element budget as well as by the engine's chunk size. 1024 rows at
-    qwen3.6's 248,320-token vocabulary is 486 MiB -- measured 2026-11-11 on
-    2x5060 Ti, that single buffer was the whole reason a prompt-logprobs
-    request OOM'd while plain requests served fine. Bundling the rows to
-    ``TOPK_MAX_ELEMENTS`` keeps the same work at 128 MiB.
+    byte budget as well as by the engine's chunk size. 1024 rows at qwen3.6's
+    248,320-token vocabulary is 486 MiB in bf16 -- measured 2026-11-11 on 2x5060
+    Ti, that single buffer was the whole reason a prompt-logprobs request OOM'd
+    while plain requests served fine. The element size comes from the dtype the
+    head really writes, because the same elements cost twice the bytes in fp32.
     """
     if not vocab_size or vocab_size <= 0:
         return max(1, max_rows)
-    return max(1, min(max_rows, TOPK_MAX_ELEMENTS // vocab_size))
+    budget = TOPK_MAX_BYTES // (vocab_size * logits_dtype.itemsize)
+    return max(1, min(max_rows, budget))
+
+
+_BUDGET_REPORTED: set[tuple] = set()
+
+
+def note_logits_budget(logits: torch.Tensor, rows: int) -> None:
+    """Say once when a chunk costs more than the budget its rows were capped with.
+
+    The cap is derived from a configured dtype; the gathered tensor knows its own.
+    An fp32 head or a caller that left chunk_rows at CHUNK_SIZE both widen this
+    buffer past the promise, and nothing else in the engine sees it.
+    """
+    over = int(rows) * int(logits.shape[-1]) * logits.element_size()
+    if over <= TOPK_MAX_BYTES:
+        return
+    key = (str(logits.dtype), int(rows), int(logits.shape[-1]))
+    if key in _BUDGET_REPORTED:
+        return
+    _BUDGET_REPORTED.add(key)
+    logger.warning(
+        "[plp-budget] the rows are capped, the bytes are not: %d x %d vocab x %dB "
+        "= %.0f MiB over the %.0f MiB budget",
+        int(rows),
+        int(logits.shape[-1]),
+        logits.element_size(),
+        over / 2**20,
+        TOPK_MAX_BYTES / 2**20,
+    )
 
 
 @dataclass(slots=True)
@@ -55,14 +89,25 @@ class PromptLogprobsWorker:
         self,
         max_num_reqs: int,
         device: torch.device,
+        *,
         logprobs_mode: LogprobsMode = "raw_logprobs",
-        vocab_size: int | None = None,
+        vocab_size: int | None,
+        logits_dtype: torch.dtype,
     ):
         self.max_num_reqs = max_num_reqs
         self.device = device
         self.logprobs_mode = logprobs_mode
         # Rows per logits chunk; see prompt_logprob_chunk_rows().
-        self.chunk_rows = prompt_logprob_chunk_rows(vocab_size)
+        self.chunk_rows = prompt_logprob_chunk_rows(vocab_size, logits_dtype)
+        if vocab_size:
+            # This buffer is not live at the census, so nothing else says it.
+            logger.info(
+                "[plp-budget] vocab=%d dtype=%s rows=%d buffer=%.0f MiB",
+                vocab_size,
+                logits_dtype,
+                self.chunk_rows,
+                self.chunk_rows * vocab_size * logits_dtype.itemsize / 2**20,
+            )
 
         self.uses_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=bool)
         self.num_prompt_logprobs = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -132,6 +177,7 @@ class PromptLogprobsWorker:
             for a in range(lo, hi, self.chunk_rows):
                 b = min(a + self.chunk_rows, hi)
                 logits = logits_fn(hidden_states[base + a : base + b])
+                note_logits_budget(logits, logits.shape[0])
                 ids = req.token_ids[a - start : b - start]
                 req.scores[a - start : b - start] = (
                     logits.gather(-1, ids)
@@ -363,6 +409,7 @@ def compute_prompt_logprobs_with_chunking(
         end_idx = start_idx + chunk_rows
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
+        note_logits_budget(prompt_logits, prompt_logits.shape[0])
         if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
             # Prompt logprobs never go through the sampler, so the sampler-side
             # probe cannot see them: this is where a long prompt's rows land.
@@ -386,7 +433,10 @@ def compute_prompt_logprobs_with_chunking(
             if num_prompt_logprobs == -1
             else num_prompt_logprobs
         )
-        rows_per_topk = max(1, TOPK_MAX_ELEMENTS // (requested_num + 1))
+        rows_per_topk = max(
+            1,
+            TOPK_MAX_BYTES // ((requested_num + 1) * prompt_logits.element_size()),
+        )
         for block_start in range(0, prompt_logits.shape[0], rows_per_topk):
             logits = prompt_logits[block_start : block_start + rows_per_topk]
             num_logits = len(logits)

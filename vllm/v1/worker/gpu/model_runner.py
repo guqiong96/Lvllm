@@ -750,6 +750,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.device,
                 logprobs_mode=self.model_config.logprobs_mode,
                 vocab_size=self.vocab_size,
+                logits_dtype=self.model_config.head_dtype,
             )
             self.structured_outputs_worker = StructuredOutputsWorker(
                 max_num_logits=self.max_num_reqs * self.decode_query_len,

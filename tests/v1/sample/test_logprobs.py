@@ -1637,9 +1637,6 @@ def test_chunked_prompt_logprobs_match_unchunked(
         compute_prompt_logprobs_with_chunking,
     )
 
-    if split_topk:
-        # Blocks of 100 rows at full vocab, straddling the chunk boundaries.
-        monkeypatch.setattr(prompt_logprob, "TOPK_MAX_ELEMENTS", 100 * 513)
     device = torch.device(current_platform.device_type)
     vocab_size = 512
     num_tokens = 2 * CHUNK_SIZE + 3
@@ -1648,6 +1645,13 @@ def test_chunked_prompt_logprobs_match_unchunked(
     logits = torch.rand(num_tokens, vocab_size, device=device).argsort(dim=-1)
     logits = logits.float() / vocab_size
     prompt_token_ids = torch.randint(vocab_size, (num_tokens,), device=device)
+    if split_topk:
+        # Blocks of 100 rows at full vocab, straddling the chunk boundaries.
+        monkeypatch.setattr(
+            prompt_logprob,
+            "TOPK_MAX_BYTES",
+            100 * (vocab_size + 1) * logits.element_size(),
+        )
 
     token_ids, logprobs, ranks = compute_prompt_logprobs_with_chunking(
         prompt_token_ids,
