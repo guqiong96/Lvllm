@@ -20,7 +20,11 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
-from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    aligned_token_slice,
+    step_output_like,
+    write_step_output,
+)
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -264,7 +268,7 @@ def _run_resident_moe_impl(
     if inner <= 0 or num_tokens <= inner:
         return run(hidden_states, **kwargs)
 
-    outs = []
+    stepped = None
     for lo in range(0, num_tokens, inner):
         hi = min(lo + inner, num_tokens)
         sliced = {
@@ -287,8 +291,13 @@ def _run_resident_moe_impl(
                 f"({num_tokens} rows over {inner}-row slices); deferred "
                 "finalize cannot be concatenated across slices"
             )
-        outs.append(part)
-    return torch.cat(outs, dim=0)
+        if stepped is None:
+            # The step's rows once: keeping every slice to concatenate them at the
+            # end is the second copy this walk exists to avoid.
+            stepped = step_output_like(part, hi - lo, num_tokens)
+        write_step_output(stepped, part, lo)
+        part = None
+    return stepped
 
 
 class MoERunner(MoERunnerInterface):

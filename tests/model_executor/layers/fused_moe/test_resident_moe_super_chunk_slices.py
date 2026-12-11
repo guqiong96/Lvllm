@@ -16,6 +16,7 @@ per-slice callable that *does* mix rows and requires the answers to differ,
 otherwise "sliced equals one-shot" would prove nothing.
 """
 
+import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
@@ -76,3 +77,66 @@ def test_deferred_output_is_refused_instead_of_concatenated():
         assert "deferred finalize" in str(exc), exc
     else:
         raise AssertionError("a non-tensor MoE output was concatenated")
+
+
+@pytest.mark.parametrize("width,inner", [(15, 4), (9, 8), (5, 4), (7, 1)])
+def test_a_row_round_is_byte_identical_to_one_call(width, inner):
+    """The MoE's cut is a capacity cut: any width must give the same bits.
+
+    The scan side of the plan is the opposite kind of cut, legal only on the
+    kernel's own chunk grid. Row rounds are free exactly because nothing here
+    recurses across rows, so the equivalence is the check that this layer has not
+    grown a second recurrence -- and a one-row round is included because a tail
+    slice is a band, not a batch of one.
+    """
+
+    class Runner:
+        class routed_experts:
+            moe_batch_size = inner
+
+    hidden = (torch.arange(width * 4) % 17).view(width, 4).to(torch.bfloat16)
+    seen = []
+
+    def run_fn(x):
+        seen.append(x.shape[0])
+        return x * 3.0
+
+    out = _run_resident_moe_impl(Runner(), run_fn, hidden)
+    assert torch.equal(out, hidden * 3.0)
+    assert sum(seen) == width and max(seen) <= inner, seen
+    # The control: a callable that mixes rows must disagree, or the equivalence
+    # above would be measuring nothing.
+    mixed = _run_resident_moe_impl(
+        Runner(), lambda x: x * 3.0 - x.float().mean(0, keepdim=True), hidden
+    )
+    assert not torch.equal(mixed, hidden.float() * 3.0 - hidden.float().mean(0, keepdim=True))
+
+
+def test_the_walked_moe_holds_its_output_once():
+    """Concatenating the rounds costs the step's rows twice -- twice over.
+
+    This walk exists to stop a wide call sizing the layer's scratch from SUB_M
+    rows; accumulating every round and joining it at the end would hand back a
+    copy of the step's output on top of the rounds themselves.
+    """
+    import inspect
+
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    source = inspect.getsource(moe_runner._run_resident_moe_impl)
+    assert "write_step_output(stepped, part, lo)" in source
+    assert "torch.cat(" not in source
+    assert "outs.append" not in source
+
+    class Runner:
+        class routed_experts:
+            moe_batch_size = 4
+
+    hidden = torch.arange(11, dtype=torch.float32).unsqueeze(1)
+    parts = []
+    out = _run_resident_moe_impl(Runner(), lambda x: parts.append(x * 2.0) or x * 2.0, hidden)
+    assert len(parts) == 3, parts
+    assert torch.equal(out, hidden * 2.0)
+    # The rounds were written into a buffer of the step's own, not borrowed.
+    destinations = {part.untyped_storage().data_ptr() for part in parts}
+    assert out.untyped_storage().data_ptr() not in destinations, destinations
