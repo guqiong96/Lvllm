@@ -91,7 +91,11 @@ from vllm.utils.deep_gemm import bf16_mega_gate
 from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.gpu.super_chunk_plan import report_banding, trace_nonfinite
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    declare_step_streams,
+    report_banding,
+    trace_nonfinite,
+)
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
@@ -1013,6 +1017,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
+
+        declare_step_streams(hidden_states, inputs_embeds)
 
         if self.use_native_mega_moe:
             input_ids = input_ids.to(torch.int64)

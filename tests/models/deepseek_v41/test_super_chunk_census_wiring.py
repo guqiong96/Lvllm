@@ -48,6 +48,7 @@ class _Ctx:
 def _fresh_reports(monkeypatch):
     monkeypatch.setattr(super_chunk_plan, "_CENSUS_REPORTED", set())
     monkeypatch.setattr(super_chunk_plan, "_BAND_REPORTED", set())
+    monkeypatch.setattr(super_chunk_plan, "_STEP_STREAMS", ())
     monkeypatch.setattr("vllm.utils.lk_moe_env.super_chunk_census_enabled", lambda: True)
     monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: _Ctx(_Plan()))
 
@@ -130,7 +131,7 @@ def test_a_disabled_loop_is_reported_as_unbanded(sc_lines, monkeypatch):
     assert "loop off" in _band_lines(sc_lines)[0]
 
 
-LAYER_FILES = (
+LAYER_FILES = MODEL_FILES = (
     "vllm/models/deepseek_v4/nvidia/model.py",
     "vllm/models/deepseek_v41/nvidia/model.py",
 )
@@ -349,3 +350,90 @@ def test_an_excluded_container_is_not_named_even_when_it_has_a_name(sc_lines):
     skipped = super_chunk_plan._block_holders(block, skip=(registry,))
     assert "registry" not in skipped, skipped
     assert block.numel()
+
+
+def test_a_declared_step_stream_is_not_a_violation(sc_lines):
+    """What the model owns is not a stage that skipped its loop.
+
+    The declaration is the only thing that lets the census tell the step's own
+    hidden stream apart from a wide allocation no one asked for.
+    """
+    step_stream = _wide(cols=208)
+    super_chunk_plan.declare_step_streams(step_stream)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert "own=0" in lines[0], lines[0]
+    assert "declared=1" in lines[0], lines[0]
+    assert "|" not in lines[0], lines[0]
+    assert step_stream.numel()
+
+
+def test_an_undeclared_wide_stream_is_still_a_violation(sc_lines):
+    """The control for the declaration: excusing has to be something said."""
+    keep = _wide(cols=224)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert "own=1" in lines[0], lines[0]
+    assert "declared=0" in lines[0], lines[0]
+    assert keep.numel()
+
+
+def test_a_declaration_does_not_keep_a_step_alive(sc_lines):
+    """A census entry must not be a reason for a step's rows to stay mapped."""
+    import gc
+    import weakref
+
+    step_stream = _wide(cols=240)
+    gone = weakref.ref(step_stream)
+    super_chunk_plan.declare_step_streams(step_stream)
+    del step_stream
+    gc.collect()
+    assert gone() is None
+    keep = _wide(cols=224)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert lines and "declared=0" in lines[0], lines
+    assert keep.numel()
+
+
+@pytest.mark.parametrize("rel", MODEL_FILES)
+def test_the_model_declares_the_streams_it_owns(rel: str):
+    """A layer cannot name what it was never handed, so the model has to say it."""
+    path = Path(__file__).resolve().parents[3] / rel
+    tree = ast.parse(path.read_text(), filename=rel)
+    calls = [
+        ast.unparse(node.func).rsplit(".", 1)[-1]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+    ]
+    assert "declare_step_streams" in calls, rel
+
+
+def test_two_names_for_one_stream_are_declared_once(sc_lines):
+    """`hidden_states = inputs_embeds` is one stream, not two excuses."""
+    block = _wide(cols=256)
+    super_chunk_plan.declare_step_streams(block, block)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert lines and "declared=1" in lines[0], lines
+    assert block.numel()
+
+
+def test_a_stream_that_outlived_its_step_is_not_declared(sc_lines):
+    """A declaration describes one step, so a survivor stays an accusation.
+
+    A wide block the last step left behind is the leak this instrument exists to
+    find; carrying its declaration forward would excuse it at every later step.
+    """
+    leaked = _wide(cols=272)
+    super_chunk_plan.declare_step_streams(leaked)
+    current = _wide(cols=288)
+    super_chunk_plan.declare_step_streams(current)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert "declared=1" in lines[0], lines[0]
+    assert f"{list(leaked.shape)}" in lines[0], lines[0]
+    assert leaked.numel() and current.numel()

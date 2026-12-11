@@ -103,7 +103,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.lk_moe_env import get_forward_token_width
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.gpu.super_chunk_plan import report_banding
+from vllm.v1.worker.gpu.super_chunk_plan import declare_step_streams, report_banding
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import (
@@ -1357,6 +1357,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         from ..common.ops.stat_probe import stat_probe_once as _sp
 
         _sp("embed_out", hidden_states)
+        declare_step_streams(hidden_states, inputs_embeds)
 
         if self.use_native_mega_moe:
             input_ids = input_ids.to(torch.int64)

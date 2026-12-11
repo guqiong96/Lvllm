@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+import weakref
 
 import torch
 
@@ -728,14 +729,44 @@ def _block_holders(obj, skip=(), depth: int = 1) -> str:
     return "|".join(ordered[:4]) or "unheld"
 
 
+_STEP_STREAMS: tuple = ()
+
+
+def declare_step_streams(*values) -> None:
+    """Say which streams THIS step may hold at its full width: the one place that says it.
+
+    The census can only excuse what it is told, and a layer cannot name what it
+    was never handed, so the model that owns the loop states its own streams. A
+    declaration replaces the last one because it describes one step: excusing a
+    stream that outlived its step is how a leak stops being visible. The
+    references are weak because a census entry must not keep a step's rows alive.
+    """
+    global _STEP_STREAMS
+    refs: list = []
+    seen: set[int] = set()
+    for value in values:
+        for stream in stream_tensors(value):
+            storage = stream.untyped_storage().data_ptr()
+            if storage in seen:
+                continue
+            seen.add(storage)
+            refs.append(weakref.ref(stream))
+    _STEP_STREAMS = tuple(refs)
+
+
+def step_stream_tensors() -> tuple:
+    """The declared streams still alive: a step that ended declares nothing."""
+    return tuple(ref() for ref in _STEP_STREAMS if ref() is not None)
+
+
 def census_over_inner(inner: int, cover=()) -> tuple[dict, dict]:
     """The live blocks holding more than ``inner`` rows, and who holds the extras.
 
-    The invariant is that only a layer's own in/out streams may be that wide, so
-    ``cover`` names those and what is left is a stage that never consumed the
-    plan. Nothing is allocated here on purpose, and the scan is excluded from the
-    holders: a census that reports its own walk as a per-layer leak measures
-    nothing but itself.
+    The invariant is that only a step's own streams may be that wide, so the
+    model's declaration and the ``cover`` a layer hands over say what is excused
+    and what is left is a stage that never consumed the plan. Nothing is
+    allocated here on purpose, and the scan is excluded from the holders: a census
+    that reports its own walk as a per-layer leak measures nothing but itself.
 
     A block is filed as ``own`` or ``shared`` against the covered streams by
     *storage*, not by address: a band's slice of the layer's whole-step stream
@@ -745,6 +776,7 @@ def census_over_inner(inner: int, cover=()) -> tuple[dict, dict]:
     import gc
 
     live = [t for item in cover for t in stream_tensors(item)]
+    live += step_stream_tensors()
     cover_ptrs = {t.data_ptr() for t in live}
     cover_storages = {t.untyped_storage().data_ptr() for t in live}
     groups: dict[tuple, int] = {}
@@ -944,9 +976,16 @@ def report_banding(rows: int, site: str, cover=()) -> None:
         for (shape, dt), n in ordered)
     logger.info(
         "[sc-census] first seen at %s rows=%d inner=%d banded=%s own=%d "
-        "same-storage=%d%s",
-        site, rows, plan.inner, bounds is not None, sum(own.values()), shared,
-        " | " + table if table else "")
+        "same-storage=%d declared=%d%s",
+        site,
+        rows,
+        plan.inner,
+        bounds is not None,
+        sum(own.values()),
+        shared,
+        len(step_stream_tensors()),
+        " | " + table if table else "",
+    )
 
 
 def _report_band(site: str, verdict: str) -> None:
