@@ -347,9 +347,10 @@ from vllm.v1.worker.gpu.super_chunk_plan import (
     SuperChunkBundle,
     aligned_token_slice,
     begin_band_step,
-    concat_slices,
     slice_attn_metadata,
     slice_model_inputs,
+    step_output_like,
+    write_step_output,
 )
 
 
@@ -2577,8 +2578,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
                     total = input_batch.num_tokens_after_padding
                     outer_ctx = get_forward_context()
-                    parts = []
-                    for i, (lo, hi) in enumerate(super_chunk_plan):
+                    bands = list(super_chunk_plan)
+                    rows = sum(hi - lo for lo, hi in bands)
+                    stepped = None
+                    for i, (lo, hi) in enumerate(bands):
                         with set_forward_context(
                             slice_attn_metadata(outer_ctx, i),
                             self.vllm_config,
@@ -2602,12 +2605,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             ),
                             skip_compiled=skip_compiled,
                         ):
-                            parts.append(
-                                self.model(
-                                    **slice_model_inputs(model_inputs, lo, hi, total)
-                                )
+                            part = self.model(
+                                **slice_model_inputs(model_inputs, lo, hi, total)
                             )
-                    model_output = concat_slices(parts)
+                        if stepped is None:
+                            # The step's rows once: the first band says the shape,
+                            # every later band writes into it and is released.
+                            stepped = (
+                                part
+                                if len(bands) == 1
+                                else step_output_like(part, hi - lo, rows)
+                            )
+                        if stepped is not part:
+                            write_step_output(stepped, part, lo)
+                            part = None
+                    model_output = stepped
                 elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
                     # The PIECEWISE graph (compiled PW or breakable cudagraph)
                     # is chosen inside run_pw_graph, once the manager exists.

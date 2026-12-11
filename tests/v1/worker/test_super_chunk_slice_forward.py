@@ -236,3 +236,93 @@ def test_a_walk_that_drops_a_slice_is_caught_by_the_join():
     ]
     joined = concat_slices(outs)
     assert joined.shape != wide.shape
+
+
+def _tile(wide, plan):
+    """The walked step written the way the runner writes it: one buffer, per band."""
+    from vllm.v1.worker.gpu.super_chunk_plan import (
+        step_output_like,
+        write_step_output,
+    )
+
+    stepped = None
+    rows = sum(hi - lo for lo, hi in plan)
+    for lo, hi in plan:
+        part = wide[lo:hi]
+        if stepped is None:
+            stepped = step_output_like(part, hi - lo, rows)
+        write_step_output(stepped, part, lo)
+    return stepped
+
+
+@pytest.mark.parametrize("total,inner", [(8, 3), (8, 4), (9, 1), (7, 8)])
+def test_bands_tiled_into_one_buffer_are_the_step_row_for_row(total, inner):
+    """Where each band lands has one home, and it is the plan's own offset.
+
+    Joining the bands at the end keeps the step's rows resident twice, which is
+    the piece a long step has no room for; writing each band where the plan says
+    it belongs is the same answer at one copy.
+    """
+    plan = plan_from_num_scheduled_tokens([total], inner, cut_align=1)
+    wide = torch.arange(total * 4).view(total, 4)
+    stepped = _tile(wide, plan)
+    assert torch.equal(stepped, wide)
+    assert stepped.shape == wide.shape
+
+
+def test_a_row_written_at_another_offset_is_a_different_result():
+    """Must fail: tiling that ignores its offset is not a re-cut."""
+    from vllm.v1.worker.gpu.super_chunk_plan import (
+        step_output_like,
+        write_step_rows,
+    )
+
+    wide = torch.arange(8 * 4).view(8, 4)
+    stepped = step_output_like(wide[:4], 4, 8)
+    write_step_rows(stepped, wide[4:], 0)
+    assert not torch.equal(stepped, wide)
+    with pytest.raises(AssertionError):
+        write_step_rows(stepped, wide[4:], 6)
+
+
+def test_a_packed_band_is_tiled_on_its_token_axis():
+    """A packed band keeps its tokens off dim 0, and the tiling follows it.
+
+    The axis here is decided against the band's own rows, which is why a packed
+    output and a one-row band cannot both be answered by asking shape[0].
+    """
+    from vllm.v1.worker.gpu.super_chunk_plan import (
+        step_output_like,
+        write_step_output,
+    )
+
+    bands = [(0, 2), (2, 7), (7, 8)]
+    wide = torch.arange(8 * 4).view(1, 8, 4)
+    stepped = None
+    for lo, hi in bands:
+        part = wide.narrow(1, lo, hi - lo)
+        if stepped is None:
+            stepped = step_output_like(part, hi - lo, 8)
+        write_step_output(stepped, part, lo)
+    assert stepped.shape == (1, 8, 4), stepped.shape
+    assert torch.equal(stepped, wide)
+    one_row = torch.zeros(1, 4)
+    assert step_output_like(one_row, 1, 6).shape == (6, 4)
+
+
+def test_the_walked_step_holds_its_output_once():
+    """The profile walk may not accumulate bands to join them later.
+
+    The peak this walk produces is what the KV pool is sized from, so a second
+    copy of the step's output here is a copy serving never makes.
+    """
+    import inspect
+
+    from vllm import envs
+    from vllm.v1.worker.gpu import model_runner
+
+    assert not hasattr(envs, "LK_SUPER_CHUNK_JOIN_BANDS")
+    source = inspect.getsource(model_runner.GPUModelRunner.execute_model)
+    assert "write_step_output(stepped, part, lo)" in source
+    assert "parts.append" not in source
+    assert "concat_slices(" not in source
