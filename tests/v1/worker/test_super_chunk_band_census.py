@@ -76,22 +76,22 @@ def test_a_bad_switch_is_an_error_not_a_quiet_default(monkeypatch):
 @requires_cuda
 def test_a_block_wider_than_inner_is_counted():
     wide = [torch.zeros(ROWS, 8, dtype=torch.bfloat16, device="cuda") for _ in (0, 1)]
-    groups = census_over_inner(INNER)
+    groups, holders = census_over_inner(INNER)
     shape = (ROWS, 8)
     found = {
-        key: n
-        for key, n in groups.items()
-        if key[0] == shape and key[2] == "own"
+        key: n for key, n in groups.items() if key[0] == shape and key[2] == "own"
     }
     assert sum(found.values()) >= 2, groups
-    assert any("wide" in key[3] and "list[" in key[3] for key in found), found
+    named = [label for key in found for label in holders.get(key, ())]
+    assert any("local:wide" in label and "list[" in label for label in named), named
+    assert not any(label.startswith("list[") for label in named), named
     del wide
 
 
 @requires_cuda
 def test_blocks_within_inner_are_not_counted():
     narrow = torch.zeros(INNER, 8, dtype=torch.bfloat16, device="cuda")
-    groups = census_over_inner(INNER)
+    groups, _ = census_over_inner(INNER)
     assert not [k for k in groups if k[0][0] == INNER and k[0][1] == 8]
     del narrow
 
@@ -99,7 +99,7 @@ def test_blocks_within_inner_are_not_counted():
 @requires_cuda
 def test_the_streams_a_layer_may_hold_are_excluded():
     wide = torch.zeros(ROWS, 8, dtype=torch.bfloat16, device="cuda")
-    groups = census_over_inner(INNER, cover=(wide, None))
+    groups, _ = census_over_inner(INNER, cover=(wide, None))
     assert not [k for k in groups if k[:2] == ((ROWS, 8), "torch.bfloat16")]
     del wide
 
@@ -113,7 +113,7 @@ def test_a_slice_of_a_covered_stream_is_not_a_leak():
     parent = torch.zeros(2 * ROWS, width, dtype=torch.bfloat16, device="cuda")
     band = parent[INNER:]
     assert int(band.shape[0]) > INNER
-    groups = census_over_inner(INNER, cover=(parent,))
+    groups, _ = census_over_inner(INNER, cover=(parent,))
     shape = (int(band.shape[0]), width)
 
     def counted(groups, kind):
@@ -124,7 +124,7 @@ def test_a_slice_of_a_covered_stream_is_not_a_leak():
     assert counted(groups, "shared") >= 1, groups
     assert not counted(groups, "own"), groups
     copy = band.clone()
-    groups = census_over_inner(INNER, cover=(parent,))
+    groups, _ = census_over_inner(INNER, cover=(parent,))
     assert counted(groups, "own") >= 1, groups
     del copy, band, parent
 

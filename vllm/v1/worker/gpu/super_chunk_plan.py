@@ -676,57 +676,66 @@ def _instance_dict(obj) -> dict | None:
         return {}
 
 
-def _block_holders(obj, depth: int = 1) -> str:
+def _block_holders(obj, skip=(), depth: int = 1) -> str:
     """Name what keeps a wide block alive, so the verdict says who, not just what.
 
     The stack is read before the heap because a frame's fast locals are not
-    reported to gc, and the block of a step still running is held by one. One
-    container level is followed so a stream kept in a list is named by the thing
-    that owns the list. Only a few names are printed: every holder names one buffer.
+    reported to gc, and the block of a step still running is held by one. A
+    container is named through whatever holds the container, because an index in
+    an anonymous list identifies nothing, and ``skip`` names the census's own
+    scans: a list that references every block is the instrument, not a holder.
     """
     import gc
     import sys
     import types
 
     this_module = globals()["__name__"]
+    skip_ids = {id(item) for item in skip}
     names: set[str] = set()
-    frame = sys._getframe() if depth else None
+    frame = sys._getframe()
     while frame is not None and len(names) < 4:
         if frame.f_globals.get("__name__") != this_module:
             names.update(f"local:{k}" for k, v in frame.f_locals.items() if v is obj)
         frame = frame.f_back
     for ref in gc.get_referrers(obj):
+        if id(ref) in skip_ids:
+            continue
         if isinstance(ref, dict):
             names.update(f"dict[{k}]" for k, v in ref.items() if v is obj)
         elif isinstance(ref, types.FrameType):
             names.add(f"frame:{ref.f_code.co_name}")
         elif isinstance(ref, (list, tuple)):
-            for index, value in enumerate(ref):
-                if value is not obj:
-                    continue
-                label = f"{type(ref).__name__}[{index}]"
-                if depth:
-                    owner = _block_holders(ref, depth - 1)
-                    if owner != "unheld":
-                        label = f"{owner}.{label}"
-                names.add(label)
+            if depth:
+                # A bare index in an anonymous container identifies nothing, so a
+                # container only counts as a holder once its own holder has a name.
+                owner = _block_holders(ref, skip, depth - 1)
+                names.update(
+                    f"{owner}.{type(ref).__name__}[{index}]"
+                    for index, value in enumerate(ref)
+                    if value is obj
+                    and owner != "unheld"
+                    and not owner.startswith("dict[")
+                )
         else:
             members = _instance_dict(ref) or {}
             names.update(
                 f"{type(ref).__name__}.{k}" for k, v in members.items() if v is obj
             )
+    # A frame's cached f_locals dict names what its local of that name names.
+    names -= {f"dict[{k}]" for k in (n[6:] for n in names if n.startswith("local:"))}
     # An owner-qualified name is the answer, so it sorts before a bare index.
     ordered = sorted(names, key=lambda name: ("." not in name, name))
-    return ",".join(ordered[:4]) or "unheld"
+    return "|".join(ordered[:4]) or "unheld"
 
 
-def census_over_inner(inner: int, cover=()) -> dict:
-    """Group the live CUDA blocks holding more than ``inner`` rows.
+def census_over_inner(inner: int, cover=()) -> tuple[dict, dict]:
+    """The live blocks holding more than ``inner`` rows, and who holds the extras.
 
     The invariant is that only a layer's own in/out streams may be that wide, so
     ``cover`` names those and what is left is a stage that never consumed the
-    plan. Nothing is allocated here on purpose: a census that allocates reports
-    its own temporaries as a per-layer leak.
+    plan. Nothing is allocated here on purpose, and the scan is excluded from the
+    holders: a census that reports its own walk as a per-layer leak measures
+    nothing but itself.
 
     A block is filed as ``own`` or ``shared`` against the covered streams by
     *storage*, not by address: a band's slice of the layer's whole-step stream
@@ -739,10 +748,12 @@ def census_over_inner(inner: int, cover=()) -> dict:
     cover_ptrs = {t.data_ptr() for t in live}
     cover_storages = {t.untyped_storage().data_ptr() for t in live}
     groups: dict[tuple, int] = {}
-    # Naming a holder costs a heap walk of its own, so the census labels the blocks
-    # the report can show; the rest are still counted, by shape, unlabelled.
+    holders: dict[tuple, list[str]] = {}
+    # Naming a holder costs a heap walk of its own, so only the blocks a report
+    # can show get named; every block is still counted.
     to_label = 6
-    for obj in gc.get_objects():
+    scanned = gc.get_objects()
+    for obj in scanned:
         if not isinstance(obj, torch.Tensor) or not obj.is_cuda or obj.dim() < 2:
             continue
         if obj.dtype not in (torch.bfloat16, torch.float16):
@@ -751,14 +762,16 @@ def census_over_inner(inner: int, cover=()) -> dict:
             continue
         holder = obj.untyped_storage().data_ptr()
         kind = "shared" if holder in cover_storages else "own"
-        if kind == "own":
-            held = _block_holders(obj) if to_label > 0 else "..."
-            to_label -= 1
-        else:
-            held = ""
-        key = (tuple(int(d) for d in obj.shape), str(obj.dtype), kind, held)
+        key = (tuple(int(d) for d in obj.shape), str(obj.dtype), kind)
         groups[key] = groups.get(key, 0) + 1
-    return groups
+        if kind != "own" or to_label <= 0:
+            continue
+        to_label -= 1
+        named = holders.setdefault(key, [])
+        label = _block_holders(obj, (scanned,))
+        if label not in named:
+            named.append(label)
+    return groups, holders
 
 
 def report_row_capacity(name: str, capacity: int, high: int, site: str = "") -> None:
@@ -912,22 +925,23 @@ def report_banding(rows: int, site: str, cover=()) -> None:
         return
     if int(rows) <= int(plan.inner):
         return
-    groups = census_over_inner(plan.inner, cover)
+    groups, holders = census_over_inner(plan.inner, cover)
     key = (site, tuple(sorted((str(k), v) for k, v in groups.items())))
     if key in _CENSUS_REPORTED:
         return
     _CENSUS_REPORTED.add(key)
     own: dict[tuple, int] = {}
     shared = 0
-    for (shape, dt, kind, held), n in groups.items():
+    for (shape, dt, kind), n in groups.items():
         if kind == "own":
-            own[(shape, dt, held)] = own.get((shape, dt, held), 0) + n
+            own[(shape, dt)] = own.get((shape, dt), 0) + n
         else:
             shared += n
     ordered = sorted(own.items(), key=lambda kv: -kv[1])[:6]
     table = " ".join(
-        f"{list(shape)}x{n}+{dt.rsplit('.', 1)[-1]}<{held}>"
-        for (shape, dt, held), n in ordered)
+        f"{list(shape)}x{n}+{dt.rsplit('.', 1)[-1]}"
+        f"<{'|'.join(holders.get((shape, dt, 'own'), ('unnamed',))[:2])}>"
+        for (shape, dt), n in ordered)
     logger.info(
         "[sc-census] first seen at %s rows=%d inner=%d banded=%s own=%d "
         "same-storage=%d%s",

@@ -300,3 +300,52 @@ def test_a_block_held_by_a_local_is_named_by_it(sc_lines):
     assert len(lines) == 1, lines
     assert "local:survivor" in lines[0], lines[0]
     assert f"{list(survivor.shape)}" in lines[0], lines[0]
+
+
+def test_the_census_scan_is_not_reported_as_a_holder(sc_lines):
+    """The scan references every block, so it must never be the answer.
+
+    Naming that list is what turned a per-layer verdict into hundreds of lines of
+    indices, and it makes the instrument measure itself.
+    """
+    keep = _wide(cols=128)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    table = lines[0].split(" | ", 1)[1]
+    assert "local:keep" in table, table
+    assert not any(
+        part.split("<", 1)[1].startswith("list[")
+        for part in table.split()
+        if "<" in part
+    ), table
+
+
+def test_a_holder_is_not_part_of_what_has_already_been_reported(sc_lines):
+    """The same block at the same layer is one finding, whoever holds it now.
+
+    Deduplicating on the holder turns one leak into a line per frame that happens
+    to be running, and the report stops being a list of findings.
+    """
+    keeper = _Streams(_wide(cols=144))
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    also = keeper.routed
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert also.numel() and keeper.routed.numel()
+
+
+def test_an_excluded_container_is_not_named_even_when_it_has_a_name(sc_lines):
+    """Naming a holder is skipped exactly for the containers the census hands back.
+
+    The scan references every block, and a rule that only drops anonymous lists
+    would still blame the scan the moment its list got a name.
+    """
+    block = _wide(cols=160)
+    registry = [block]
+    named = super_chunk_plan._block_holders(block)
+    assert "local:registry.list[0]" in named, named
+    skipped = super_chunk_plan._block_holders(block, skip=(registry,))
+    assert "registry" not in skipped, skipped
+    assert block.numel()
