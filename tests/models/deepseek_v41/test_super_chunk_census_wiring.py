@@ -302,18 +302,22 @@ def test_the_layer_covers_the_streams_it_hands_over(rel: str):
     assert forward.args.args[1].arg in named, (forward.args.args[1].arg, rel)
 
 
-def test_a_block_held_by_a_local_is_named_by_it(sc_lines):
-    """The stack is a holder too: gc does not report a frame's fast locals.
+def test_a_block_only_a_running_frame_holds_is_reported_unheld(sc_lines):
+    """Naming a frame's local would pin the block, so the line says what the heap knows.
 
-    A stage that stops looping leaves its band in a local, so naming locals is
-    what turns "one wide block" into "the block this frame is holding".
+    Reading frame locals returns a dict the frame keeps, and the block being
+    counted would then outlive the step it was counted in. The control is the same
+    kind of block filed in a dict, where the heap really does know the name.
     """
     survivor = _wide(cols=112)
     super_chunk_plan.report_banding(TOTAL, SITE, ())
     lines = _census_lines(sc_lines)
     assert len(lines) == 1, lines
-    assert "local:survivor" in lines[0], lines[0]
+    assert "<unheld>" in lines[0], lines[0]
     assert f"{list(survivor.shape)}" in lines[0], lines[0]
+    named = {"in_the_table": _wide(cols=113)}
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    assert "dict[in_the_table]" in _census_lines(sc_lines)[-1], _census_lines(sc_lines)[-1]
 
 
 def test_the_census_scan_is_not_reported_as_a_holder(sc_lines):
@@ -322,12 +326,12 @@ def test_the_census_scan_is_not_reported_as_a_holder(sc_lines):
     Naming that list is what turned a per-layer verdict into hundreds of lines of
     indices, and it makes the instrument measure itself.
     """
-    keep = _wide(cols=128)
+    keep = {"keep": _wide(cols=128)}
     super_chunk_plan.report_banding(TOTAL, SITE, ())
     lines = _census_lines(sc_lines)
     assert len(lines) == 1, lines
     table = lines[0].split(" | ", 1)[1]
-    assert "local:keep" in table, table
+    assert "dict[keep]" in table, table
     assert not any(
         part.split("<", 1)[1].startswith("list[")
         for part in table.split()
@@ -357,11 +361,11 @@ def test_an_excluded_container_is_not_named_even_when_it_has_a_name(sc_lines):
     would still blame the scan the moment its list got a name.
     """
     block = _wide(cols=160)
-    registry = [block]
+    registry = {"blocks": block}
     named = super_chunk_plan._block_holders(block)
-    assert "local:registry.list[0]" in named, named
+    assert "dict[blocks]" in named, named
     skipped = super_chunk_plan._block_holders(block, skip=(registry,))
-    assert "registry" not in skipped, skipped
+    assert "blocks" not in skipped, skipped
     assert block.numel()
 
 

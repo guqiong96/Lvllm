@@ -84,9 +84,39 @@ def test_a_block_wider_than_inner_is_counted():
     }
     assert sum(found.values()) >= 2, groups
     named = [label for key in found for label in holders.get(key, ())]
-    assert any("local:wide" in label and "list[" in label for label in named), named
     assert not any(label.startswith("list[") for label in named), named
+    # The list is a running frame's local, and reading frame locals would hold the
+    # block for the rest of the step, so only the heap's own names are reported.
+    assert all(label in ("unheld",) or "." in label or label.startswith("dict[")
+               for label in named), named
+    in_a_dict = {"wide_rows": torch.zeros(ROWS, 9, dtype=torch.bfloat16,
+                                          device="cuda")}
+    _groups, named_holders, _bigs = census_over_inner(INNER, PROMISE)
+    assert any(
+        "dict[wide_rows]" in label
+        for key, labels in named_holders.items()
+        if key[0] == (ROWS, 9)
+        for label in labels
+    ), named_holders
+    del wide, in_a_dict
+
+
+@requires_cuda
+def test_the_census_lets_the_step_put_the_block_back():
+    """The census must count the wide block and must not be what holds it.
+
+    Counting is the control for holding: a census blind to wide blocks would also
+    be free of references, and the pass would mean nothing.
+    """
+    import gc
+
+    before = torch.cuda.memory_allocated()
+    wide = torch.zeros(ROWS, 32, dtype=torch.bfloat16, device="cuda")
+    groups, _holders, _bigs = census_over_inner(INNER, PROMISE)
+    assert groups.get((tuple(wide.shape), str(wide.dtype), "own"), 0) >= 1, groups
     del wide
+    gc.collect()
+    assert torch.cuda.memory_allocated() == before
 
 
 @requires_cuda

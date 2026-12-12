@@ -909,14 +909,18 @@ class Worker(WorkerBase):
         self.total_consumed = profile_result.total_consumed
         # One profiled step cannot show a buffer whose size a byte budget sets by
         # context length, so headroom is the larger of the step and the promise.
-        self.declared_peak_bytes = vram_contract.declared_peak_bytes(self.vllm_config)
+        # The step streams the model declared are part of that promise: the
+        # profile forward runs one band, so the rows a step may hold never ran.
+        self.declared_peak_bytes = vram_contract.declared_peak_bytes(
+            self.vllm_config, step_streams=super_chunk_plan.step_stream_peak_bytes()
+        )
         # The census needs this number inside a forward, where no config context
         # is set; it reads the value, it does not derive it again.
         super_chunk_plan.set_promised_peak_bytes(self.declared_peak_bytes)
         self.card_peak_bytes = vram_ledger.step_peak_bytes()
         self.headroom_bytes = vram_contract.headroom_bytes(
             profile_result.transient_peak_headroom,
-            self.vllm_config,
+            self.declared_peak_bytes,
             self.card_peak_bytes,
         )
         self.peak_activation_memory = self.headroom_bytes + cudagraph_memory_estimate

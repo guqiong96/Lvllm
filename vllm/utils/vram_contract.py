@@ -4,8 +4,9 @@
 
 A profile run measures one step at one width and one short sequence, so a buffer
 whose rows are traded against context length by a byte budget never appears in
-the measured peak.  This module reads the budgets the kernels themselves enforce
-and states the peak they imply; headroom is the larger of the two.
+the measured peak.  This module reads the budgets the kernels themselves enforce and
+takes the step streams the worker measured from the model's own declaration;
+headroom is the larger of the two.
 """
 
 from vllm import envs
@@ -29,31 +30,39 @@ def indexer_logits_bytes(
     return max(prefill, min(decode, step_rows)) * (2 if fp32_copy else 1)
 
 
-def declared_peak_bytes(vllm_config: VllmConfig) -> int:
+def declared_peak_bytes(vllm_config: VllmConfig, *, step_streams: int) -> int:
     """The context-scaled transient this configuration can ask the card for.
 
     `max_model_len` is read as the model's own length: auto-fit can only shorten
     it, so sizing the peak here is an upper bound and needs no iteration.
+
+    `step_streams` is the whole-step width the profile forward could not show:
+    what the model's own declared step streams cost at the rows a step can have.
+    It is measured, not budgeted, so a model that declares nothing contributes 0
+    here and is not excused by a guess.
     """
     parallel = vllm_config.parallel_config
     returns_fp32 = (
         vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
         or parallel.decode_context_parallel_size != 1
     )
-    return indexer_logits_bytes(
-        vllm_config.model_config.max_model_len,
-        vllm_config.scheduler_config.max_num_seqs,
-        fp32_copy=returns_fp32,
+    return max(
+        step_streams,
+        indexer_logits_bytes(
+            vllm_config.model_config.max_model_len,
+            vllm_config.scheduler_config.max_num_seqs,
+            fp32_copy=returns_fp32,
+        ),
     )
 
 
-def headroom_bytes(
-    observed: int, vllm_config: VllmConfig, card_peak: int = 0
-) -> int:
+def headroom_bytes(observed: int, declared: int, card_peak: int = 0) -> int:
     """What a step may need: the largest of the step's two peaks and the promise.
 
     ``observed`` is torch's transient peak; ``card_peak`` is the step's drop in
     free memory, which also charges raw cudaMallocs and pool mappings torch
-    never sees.
+    never sees. ``declared`` is the worker's one ``declared_peak_bytes`` reading:
+    asking twice would let the headroom and the promise the census quotes drift
+    apart within one memory report.
     """
-    return max(observed, card_peak, declared_peak_bytes(vllm_config))
+    return max(observed, card_peak, declared)

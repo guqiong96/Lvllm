@@ -236,7 +236,9 @@ def test_a_longer_context_never_asks_for_less_headroom(monkeypatch):
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
     sizes = [
-        vram_contract.declared_peak_bytes(_config(length=length, reqs=512))
+        vram_contract.declared_peak_bytes(
+            _config(length=length, reqs=512), step_streams=0
+        )
         for length in (1024, 32768, 262144, 1048576)
     ]
     assert sizes == sorted(sizes)
@@ -244,16 +246,18 @@ def test_a_longer_context_never_asks_for_less_headroom(monkeypatch):
     assert sizes[-1] == 2048 * MIB * 2, "the decode budget is the ceiling"
     # Two requests at a long context never fill the decode budget: rows bound it.
     assert vram_contract.declared_peak_bytes(
-        _config(length=1048576, reqs=2)
+        _config(length=1048576, reqs=2), step_streams=0
     ) == 512 * MIB * 2
 
 
 def test_the_fp32_read_is_the_only_reason_for_a_second_buffer(monkeypatch):
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
-    double = vram_contract.declared_peak_bytes(_config(length=262144, backend="auto"))
+    double = vram_contract.declared_peak_bytes(
+        _config(length=262144, backend="auto"), step_streams=0
+    )
     single = vram_contract.declared_peak_bytes(
-        _config(length=262144, backend="deep_select", dcp=1)
+        _config(length=262144, backend="deep_select", dcp=1), step_streams=0
     )
     assert double == 2 * single
 
@@ -262,7 +266,9 @@ def test_the_contract_reads_the_budgets_the_kernels_enforce(monkeypatch):
     """Setting the kernels' own budgets must move the contract, or it is a guess."""
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "128")
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "256")
-    shown = vram_contract.declared_peak_bytes(_config(length=1024, reqs=2))
+    shown = vram_contract.declared_peak_bytes(
+        _config(length=1024, reqs=2), step_streams=0
+    )
     assert shown == 128 * MIB * 2
 
 
@@ -270,9 +276,9 @@ def test_headroom_is_the_larger_of_the_step_and_the_promise(monkeypatch):
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
     config = _config(length=262144)
-    promised = vram_contract.declared_peak_bytes(config)
-    assert vram_contract.headroom_bytes(4 * promised, config) == 4 * promised
-    assert vram_contract.headroom_bytes(promised // 4, config) == promised
+    promised = vram_contract.declared_peak_bytes(config, step_streams=0)
+    assert vram_contract.headroom_bytes(4 * promised, promised) == 4 * promised
+    assert vram_contract.headroom_bytes(promised // 4, promised) == promised
 
 
 def test_the_suggestion_and_the_allocation_quote_the_same_sum():
@@ -385,9 +391,9 @@ def test_the_measured_boot_accounts_reproduce_under_the_margin():
 def test_the_card_peak_joins_the_headroom_max(monkeypatch):
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
-    config = _config(length=1024)
-    assert vram_contract.headroom_bytes(GIB, config, 4 * GIB) == 4 * GIB
-    assert vram_contract.headroom_bytes(6 * GIB, config, 4 * GIB) == 6 * GIB
+    declared = vram_contract.declared_peak_bytes(_config(length=1024), step_streams=0)
+    assert vram_contract.headroom_bytes(GIB, declared, 4 * GIB) == 4 * GIB
+    assert vram_contract.headroom_bytes(6 * GIB, declared, 4 * GIB) == 6 * GIB
 
 
 def test_only_windowed_phases_record_the_card_peak(ledger_on, monkeypatch):

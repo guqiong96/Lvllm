@@ -758,33 +758,23 @@ def _instance_dict(obj) -> dict | None:
 
 
 def _block_holders(obj, skip=(), depth: int = 1) -> str:
-    """Name what keeps a wide block alive, so the verdict says who, not just what.
+    """Name what keeps a wide block alive, as far as the heap can say it.
 
-    The stack is read before the heap because a frame's fast locals are not
-    reported to gc, and the block of a step still running is held by one. A
-    container is named through whatever holds the container, because an index in
-    an anonymous list identifies nothing, and ``skip`` names the census's own
-    scans: a list that references every block is the instrument, not a holder.
+    A frame's locals are never read here: reading them returns a dict the frame
+    keeps, and the block then outlives the forward that named it, so the census
+    would hold the rows it is counting. What only a running frame holds is
+    therefore ``unheld``, and a stream the model handed over is named by its own
+    declaration. ``skip`` names the census's own scans.
     """
     import gc
-    import sys
-    import types
 
-    this_module = globals()["__name__"]
     skip_ids = {id(item) for item in skip}
     names: set[str] = set()
-    frame = sys._getframe()
-    while frame is not None and len(names) < 4:
-        if frame.f_globals.get("__name__") != this_module:
-            names.update(f"local:{k}" for k, v in frame.f_locals.items() if v is obj)
-        frame = frame.f_back
     for ref in gc.get_referrers(obj):
         if id(ref) in skip_ids:
             continue
         if isinstance(ref, dict):
             names.update(f"dict[{k}]" for k, v in ref.items() if v is obj)
-        elif isinstance(ref, types.FrameType):
-            names.add(f"frame:{ref.f_code.co_name}")
         elif isinstance(ref, (list, tuple)):
             if depth:
                 # A bare index in an anonymous container identifies nothing, so a
@@ -802,8 +792,6 @@ def _block_holders(obj, skip=(), depth: int = 1) -> str:
             names.update(
                 f"{type(ref).__name__}.{k}" for k, v in members.items() if v is obj
             )
-    # A frame's cached f_locals dict names what its local of that name names.
-    names -= {f"dict[{k}]" for k in (n[6:] for n in names if n.startswith("local:"))}
     # An owner-qualified name is the answer, so it sorts before a bare index.
     ordered = sorted(names, key=lambda name: ("." not in name, name))
     return "|".join(ordered[:4]) or "unheld"
@@ -837,6 +825,40 @@ def declare_step_streams(*values) -> None:
 def step_stream_tensors() -> tuple:
     """The declared streams still alive: a step that ended declares nothing."""
     return tuple(ref() for ref in _STEP_STREAMS if ref() is not None)
+
+
+def step_stream_peak_bytes() -> int:
+    """What the declared streams cost at the rows a step can have, in bytes.
+
+    A stream is declared at whatever width the forward that declared it ran at,
+    and the profile forward runs one band, so the profile peak never shows them:
+    the KV budget was made from a step that held fewer rows than the scheduler is
+    allowed to admit. The cost of a step is therefore a stream's bytes per token
+    row times the rows a step can have, and the rows come from the same leaf the
+    scheduler reads.
+
+    Only a tensor that owns the storage it names is counted. A view into a wider
+    buffer has no per-row cost this could read -- its bytes do not move with its
+    rows -- and stating a second derivation for it is how a budget gets a number
+    nothing allocates.
+    """
+    from vllm.utils.lk_moe_env import get_super_chunk_size
+
+    step_rows = int(get_super_chunk_size())
+    total = 0
+    seen: set[int] = set()
+    for stream in step_stream_tensors():
+        storage = stream.untyped_storage()
+        if storage.data_ptr() in seen:
+            continue
+        seen.add(storage.data_ptr())
+        rows = int(stream.shape[_token_axis_of(tuple(int(d) for d in stream.shape))])
+        if rows <= 0:
+            continue
+        if storage.nbytes() != stream.numel() * stream.element_size():
+            continue
+        total += storage.nbytes() // rows * step_rows
+    return total
 
 
 def _block_bytes(shape, dtype_name: str) -> int:

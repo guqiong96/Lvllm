@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The step's own streams are part of the promise the KV budget is made from.
+
+The profile forward runs one band, so a stream the model holds at whole-step
+width is never alive while the peak is measured, and the KV budget is then made
+from a step narrower than the scheduler admits: the first wide step pays for the
+difference with an allocation failure whose stack names whatever happens to ask
+for memory next. The fix has to be a number, so these tests pin the number and,
+because a measurement that always reads zero would look identical, they pin the
+cases where it must NOT count: a view into a wider buffer has no cost per row,
+and a step that declared nothing has no streams.
+
+Each test also needs the instrument to be able to see a wide block at all, so
+the census is run over a block the test allocates and then over nothing: a
+census that could not count it would certify any budget.
+"""
+
+import gc
+
+import pytest
+import torch
+
+from vllm.utils import vram_contract
+from vllm.v1.worker.gpu import super_chunk_plan
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="streams and blocks are CUDA memory")
+
+STEP_ROWS = 32768
+BAND_ROWS = 1024
+WIDTH = 2048
+BF16_BYTES_PER_ROW = WIDTH * 2
+
+
+@pytest.fixture(autouse=True)
+def step_width(monkeypatch):
+    """A step of STEP_ROWS rows, read the way every reader reads it."""
+    from vllm.utils import lk_moe_env
+
+    monkeypatch.setenv("LK_MOE_HYBRID_ENABLED", "1")
+    monkeypatch.setenv("LK_GPU_PREFILL_MIN_TOKENS", str(BAND_ROWS))
+    monkeypatch.setenv("LK_GPU_PREFILL_SUB_M", str(STEP_ROWS))
+    assert lk_moe_env.get_super_chunk_size() == STEP_ROWS, (
+        "the step width did not arrive through its one leaf"
+    )
+    super_chunk_plan.declare_step_streams()
+    yield
+    super_chunk_plan.declare_step_streams()
+
+
+def stream(rows: int = BAND_ROWS) -> torch.Tensor:
+    return torch.zeros(rows, WIDTH, dtype=torch.bfloat16, device="cuda")
+
+
+@requires_cuda
+def test_a_declared_stream_is_paid_for_at_the_rows_a_step_can_have():
+    """The measurement, and the zero it replaces: nothing declared is nothing paid."""
+    assert super_chunk_plan.step_stream_peak_bytes() == 0
+    kept = (stream(), stream())
+    super_chunk_plan.declare_step_streams(*kept)
+    assert super_chunk_plan.step_stream_peak_bytes() == (
+        2 * STEP_ROWS * BF16_BYTES_PER_ROW
+    )
+
+
+@requires_cuda
+def test_a_stream_of_the_step_rows_is_paid_for_once_at_its_own_size():
+    """Extrapolating what is already a whole step must not multiply it again."""
+    kept = stream(STEP_ROWS)
+    super_chunk_plan.declare_step_streams(kept)
+    assert super_chunk_plan.step_stream_peak_bytes() == (
+        STEP_ROWS * BF16_BYTES_PER_ROW
+    )
+
+
+@requires_cuda
+def test_a_view_into_a_wider_buffer_costs_nothing_because_it_has_no_rows_of_its_own():
+    """The guard, with the control that shows the guard is the one deciding.
+
+    A band's slice names bytes its parent already pays for. Reading its row count
+    as a cost per row would charge the same storage at the step's width on top of
+    the parent's own price, so a correct stage would be budgeted twice over.
+    """
+    parent = stream(4 * BAND_ROWS)
+    super_chunk_plan.declare_step_streams(parent[:BAND_ROWS])
+    assert super_chunk_plan.step_stream_peak_bytes() == 0
+    super_chunk_plan.declare_step_streams(parent)
+    assert super_chunk_plan.step_stream_peak_bytes() > 0
+
+
+@requires_cuda
+def test_a_step_that_ended_declares_nothing_and_so_asks_for_nothing():
+    kept = [stream(), stream()]
+    super_chunk_plan.declare_step_streams(*kept)
+    assert super_chunk_plan.step_stream_peak_bytes() > 0
+    del kept
+    gc.collect()
+    assert super_chunk_plan.step_stream_peak_bytes() == 0
+
+
+def test_the_contract_pays_the_larger_term_not_both(monkeypatch):
+    """The KV budget grows by the streams the indexer did not already cover.
+
+    Summing the two terms would charge the same peak twice and take the tokens
+    away from KV for nothing.
+    """
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    config = _config(length=262144)
+    indexer = vram_contract.declared_peak_bytes(config, step_streams=0)
+    assert vram_contract.declared_peak_bytes(
+        config, step_streams=indexer // 2
+    ) == indexer
+    over = 4 * indexer
+    assert vram_contract.declared_peak_bytes(config, step_streams=over) == over
+    assert vram_contract.headroom_bytes(indexer // 2, over) == over
+
+
+def _config(length: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=length),
+        scheduler_config=SimpleNamespace(max_num_seqs=512),
+        kernel_config=SimpleNamespace(sparse_indexer_topk_backend="deep_select"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
