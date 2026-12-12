@@ -54,7 +54,10 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import expert_coverage
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.warmup.warmup_text import warmup_input_ids
+from vllm.tokenizers import cached_get_tokenizer
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
 )
@@ -1098,6 +1101,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        input_ids: torch.Tensor | None = None,
         num_active_loras: int | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -1192,6 +1196,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     context_len=context_len,
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     randomize_inputs=randomize_inputs,
+                    read_ids=input_ids,
                 )
             finally:
                 if is_profile:
@@ -1354,14 +1359,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.scheduler_config.max_num_batched_tokens,
             self.max_num_reqs,
         )
-        vram_ledger.phase_begin("profile:forward")
-        hidden_states, sample_hidden_states = self._dummy_run(
+        read_ids = warmup_input_ids(
+            cached_get_tokenizer(self.model_config.tokenizer),
+            self.vocab_size,
             self.max_num_tokens,
-            skip_attn=True,
-            is_profile=True,
-            randomize_inputs=randomize_inputs,
         )
+        vram_ledger.phase_begin("profile:forward")
+        expert_coverage.begin()
+        try:
+            hidden_states, sample_hidden_states = self._dummy_run(
+                self.max_num_tokens,
+                skip_attn=True,
+                is_profile=True,
+                randomize_inputs=randomize_inputs,
+                input_ids=read_ids,
+            )
+        finally:
+            visited = expert_coverage.end()
         vram_ledger.phase_end("profile:forward")
+        self._report_expert_coverage(visited, read_ids.numel())
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
         if self.is_last_pp_rank:
@@ -1392,6 +1408,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         if self.pooling_runner is not None:
             self.pooling_runner.release_late_interaction_query_cache(query_keys)
+
+    def _report_expert_coverage(self, visited: dict, tokens: int) -> None:
+        """Say whether the step that set the budget visited every expert.
+
+        An expert that received no token added nothing to the measured peak, so a
+        shortfall means the KV budget came from a narrower step than the scheduler
+        admits; the line states the fact rather than reassuring about it.
+        """
+        if not visited:
+            logger.info(
+                "[kv-diag] profile step read %d tokens and no routed MoE layer", tokens
+            )
+            return
+        short = {n: v for n, v in visited.items() if v[0] < v[1]}
+        worst = min(visited.items(), key=lambda kv: kv[1][0])
+        message = (
+            f"[kv-diag] profile step read {tokens} real tokens: experts touched "
+            f"{sum(v[0] for v in visited.values())}"
+            f"/{sum(v[1] for v in visited.values())} over {len(visited)} routed layers"
+            f" (worst {worst[0]} at {worst[1][0]}/{worst[1][1]})"
+        )
+        if short:
+            logger.warning(
+                "%s -- %d routed layer(s) left experts cold, e.g. %s: their grouped "
+                "buffers are NOT in the measured peak",
+                message,
+                len(short),
+                sorted(short)[0],
+            )
+        else:
+            logger.info(message)
 
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
@@ -2180,6 +2227,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        read_ids: torch.Tensor | None = None,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         # A band copy is only referenced by kernel launches, so its step, not its
         # call, is what has to keep the block out of the allocator's way.
@@ -2322,7 +2370,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # so MoE memory is measured and MoE kernels are exercised.
                 is_padding=not is_profile,
             )
-            if randomize_inputs:
+            if randomize_inputs and read_ids is not None:
+                raise ValueError("a dummy run reads real ids or random ones, not both")
+            if read_ids is not None:
+                # Ids decide which experts a step visits, so the step whose peak
+                # becomes the KV budget reads text, not a buffer left at zero.
+                rows = min(input_batch.input_ids.numel(), read_ids.numel())
+                input_batch.input_ids[:rows].copy_(
+                    read_ids[:rows].to(input_batch.input_ids.dtype)
+                )
+            elif randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
             if self.pcp_manager is not None:
@@ -2437,7 +2494,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # model reads these instead of input_ids, so embed the random ids.
                 inputs_embeds = self.model_state.dummy_inputs_embeds(
                     input_batch.num_tokens_after_padding,
-                    input_ids if randomize_inputs else None,
+                    input_ids if (randomize_inputs or read_ids is not None) else None,
                 )
             else:
                 scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs

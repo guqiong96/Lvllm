@@ -61,6 +61,7 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
 )
+from vllm.model_executor.layers.fused_moe import expert_coverage
 from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
@@ -764,6 +765,9 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
         local_topk_ids = self.routed_experts.global_to_local_expert_ids(topk_ids) if self.routed_experts.use_ep else topk_ids
+        expert_coverage.note(
+            self.layer_name, topk_ids, self.routed_experts.global_num_experts
+        )
  
         if self.routed_experts.quant_method.is_monolithic:
             if self.routed_experts.is_gpu_resident_layer:
