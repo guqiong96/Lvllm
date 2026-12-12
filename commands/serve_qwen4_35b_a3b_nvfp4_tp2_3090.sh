@@ -4,6 +4,8 @@
 # Flags are the vLLM spellings of the sglang reference knobs; budgets are
 # copied verbatim. pin --max-model-len: -1 will not fit, >max_pos rejected.
 
+# LK_GPU_RESIDENT_MOE_LAYERS addresses the MTP draft too: vLLM numbers layers
+# continuously, so this model's single draft layer is 40, after main 0-39.
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen4_35b_a3b_nvfp4_tp2_3090.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -26,7 +28,7 @@ LK_GPU_PREFILL_SUB_M=65536 \
 LK_GPU_PREFILL_D_SLOTS=16384 \
 LK_NUMA_INTERLEAVE=1 \
 LK_POWER_SAVING=1 \
-LK_GPU_RESIDENT_MOE_LAYERS="" \
+LK_GPU_RESIDENT_MOE_LAYERS="40" \
 LK_POOL_SLOTS=128 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
@@ -46,4 +48,5 @@ vllm serve ~/Models/Qwen4-35B-A3B-NVFP4 \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "mode": "VLLM_COMPILE"}' \
   --dtype bfloat16 \
   --tool-call-parser qwen3_xml \
-  --reasoning-parser qwen3
+  --reasoning-parser qwen3 \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
