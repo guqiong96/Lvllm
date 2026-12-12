@@ -32,6 +32,10 @@ SPEND = re.compile(
     r" => kv=(?P<kv>-?[\d.]+)"
 )
 BUDGET = re.compile(r"budget=(?P<budget>[\d.]+)")
+GAP = re.compile(
+    r"a step peaked ([\d.]+) and the declarations name ([\d.]+):"
+    r" ([\d.]+) of a step is charged"
+)
 
 
 def _config(*, length=262144, reqs=2, backend="auto", dcp=1):
@@ -193,6 +197,43 @@ def test_a_declaration_larger_than_the_step_costs_kv_exactly(ledger_on, capsys):
     assert before - after == pytest.approx(3.0, abs=0.01)
 
 
+def test_a_step_that_peaks_above_the_declarations_names_the_gap(
+    ledger_on, capsys, walks
+):
+    """The gap is a term of the account: paid for, and said out loud by size."""
+    out = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=4 * GIB,
+        headroom=3 * GIB,
+        declared=GIB,
+    )
+    peaked, named, gap = (float(v) for v in GAP.search(out).groups())
+    assert (peaked, named, gap) == (3.0, 1.0, 2.0)
+    assert walks == ["unnamed-step-peak:0"], "the gap must name who holds it"
+
+
+def test_a_boot_that_declared_every_term_says_nothing_extra(
+    ledger_on, capsys, walks
+):
+    """The healthy case stays silent: a step the declarations already cover."""
+    out = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=4 * GIB,
+        headroom=GIB,
+        declared=3 * GIB,
+    )
+    assert not GAP.search(out)
+    assert not walks, "a fully declared step must not pay for a gc walk"
+
+
 def test_headroom_below_the_terms_it_takes_the_larger_of_is_a_bug(ledger_on, capsys):
     with pytest.raises(AssertionError):
         ledger_on.boot(
@@ -279,6 +320,20 @@ def test_headroom_is_the_larger_of_the_step_and_the_promise(monkeypatch):
     promised = vram_contract.declared_peak_bytes(config, step_streams=0)
     assert vram_contract.headroom_bytes(4 * promised, promised) == 4 * promised
     assert vram_contract.headroom_bytes(promised // 4, promised) == promised
+
+
+def test_streams_and_logits_a_step_holds_at_once_are_added(monkeypatch):
+    """The step's rows and the indexer's logits are alive together, so both cost.
+
+    Comparing them let a step that holds both spend the smaller term twice.
+    """
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
+    logits = vram_contract.declared_peak_bytes(_config(), step_streams=0)
+    both = vram_contract.declared_peak_bytes(_config(), step_streams=MIB)
+    assert both - logits == MIB, "the promise took the larger family instead of both"
+    twice = vram_contract.declared_peak_bytes(_config(), step_streams=2 * MIB)
+    assert twice - both == MIB, "a stream that arrives later must cost its own bytes"
 
 
 def test_the_suggestion_and_the_allocation_quote_the_same_sum():

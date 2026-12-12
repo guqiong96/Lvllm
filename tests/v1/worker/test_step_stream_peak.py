@@ -99,11 +99,9 @@ def test_a_step_that_ended_declares_nothing_and_so_asks_for_nothing():
     assert super_chunk_plan.step_stream_peak_bytes() == 0
 
 
-def test_the_contract_pays_the_larger_term_not_both(monkeypatch):
-    """The KV budget grows by the streams the indexer did not already cover.
-
-    Summing the two terms would charge the same peak twice and take the tokens
-    away from KV for nothing.
+def test_the_contract_pays_both_terms_a_step_holds_at_once(monkeypatch):
+    """The step's rows stay live while the indexer allocates its logits inside
+    them (qsa_indexer.py:647), so a step that has both pays for both.
     """
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
@@ -111,9 +109,11 @@ def test_the_contract_pays_the_larger_term_not_both(monkeypatch):
     indexer = vram_contract.declared_peak_bytes(config, step_streams=0)
     assert vram_contract.declared_peak_bytes(
         config, step_streams=indexer // 2
-    ) == indexer
+    ) == indexer + indexer // 2
     over = 4 * indexer
-    assert vram_contract.declared_peak_bytes(config, step_streams=over) == over
+    assert vram_contract.declared_peak_bytes(config, step_streams=over) == (
+        over + indexer
+    )
     assert vram_contract.headroom_bytes(indexer // 2, over) == over
 
 

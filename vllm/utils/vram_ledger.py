@@ -155,6 +155,15 @@ def boot(
             flush=True,
         )
         owners(runner, label=f"undeclared:{rank}")
+    if observed_headroom > declared_headroom:
+        print(
+            f"[vram] boot r{rank}: a step peaked {_gib(observed_headroom)} and the "
+            f"declarations name {_gib(declared_headroom)}: "
+            f"{_gib(observed_headroom - declared_headroom)} of a step is charged to "
+            f"no shape this boot can read",
+            flush=True,
+        )
+        owners(runner, label=f"unnamed-step-peak:{rank}")
     print(
         f"[vram] boot r{rank}: tail(only reserve)={_gib(tail)} "
         f"free_now={_gib(free_now)}; a step needing more than tail OOMs",

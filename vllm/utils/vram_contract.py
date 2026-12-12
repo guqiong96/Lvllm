@@ -31,7 +31,7 @@ def indexer_logits_bytes(
 
 
 def declared_peak_bytes(vllm_config: VllmConfig, *, step_streams: int) -> int:
-    """The context-scaled transient this configuration can ask the card for.
+    """The context-scaled transients one admitted step holds AT ONCE, added.
 
     `max_model_len` is read as the model's own length: auto-fit can only shorten
     it, so sizing the peak here is an upper bound and needs no iteration.
@@ -39,20 +39,19 @@ def declared_peak_bytes(vllm_config: VllmConfig, *, step_streams: int) -> int:
     `step_streams` is the whole-step width the profile forward could not show:
     what the model's own declared step streams cost at the rows a step can have.
     It is measured, not budgeted, so a model that declares nothing contributes 0
-    here and is not excused by a guess.
+    here and is not excused by a guess. It is ADDED to the logits, not compared
+    with it: the step's rows sit in the model loop while the indexer's logits sit
+    beside them, so a step that holds both needs both.
     """
     parallel = vllm_config.parallel_config
     returns_fp32 = (
         vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
         or parallel.decode_context_parallel_size != 1
     )
-    return max(
-        step_streams,
-        indexer_logits_bytes(
-            vllm_config.model_config.max_model_len,
-            vllm_config.scheduler_config.max_num_seqs,
-            fp32_copy=returns_fp32,
-        ),
+    return step_streams + indexer_logits_bytes(
+        vllm_config.model_config.max_model_len,
+        vllm_config.scheduler_config.max_num_seqs,
+        fp32_copy=returns_fp32,
     )
 
 
@@ -64,5 +63,9 @@ def headroom_bytes(observed: int, declared: int, card_peak: int = 0) -> int:
     never sees. ``declared`` is the worker's one ``declared_peak_bytes`` reading:
     asking twice would let the headroom and the promise the census quotes drift
     apart within one memory report.
+
+    These three are channels reporting on ONE step, so the largest of them is
+    the honest reading; coexisting buffers are added where they are named, in
+    ``declared_peak_bytes``, never by adding channels.
     """
     return max(observed, card_peak, declared)
