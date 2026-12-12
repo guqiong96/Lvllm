@@ -610,6 +610,9 @@ def measure_kv_cache_bytes(
 ) -> int:
     """Bytes the KV cache may occupy given the memory measured after warmup.
 
+    This is the COMMITTED ceiling, and it is printed as `submittable`; the
+    ledger's `kv_mapped` is the MAPPED one and is not derived here.
+
     Everything resident except the committed KV prefix is needed by the engine;
     the cache gets the rest of the budget, capped by the device headroom (free
     memory plus the committed prefix) less a margin floor held against growth
@@ -624,7 +627,7 @@ def measure_kv_cache_bytes(
     available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
     logger.info(
         "[kv-diag] init_free=%s non_kv=%s headroom=%s margin=%s peak=%s "
-        "reserve_growth=%s available=%s GiB",
+        "reserve_growth=%s submittable=%s GiB",
         format_gib(init_free_memory),
         format_gib(non_kv_used),
         format_gib(headroom),

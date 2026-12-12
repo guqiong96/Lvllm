@@ -8,6 +8,7 @@ count twice and print a negative cache, so nothing here accepts a derived term.
 """
 
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ SPEND = re.compile(
     r"headroom=(?P<headroom>[\d.]+) \(observed=(?P<observed>[\d.]+)"
     r" card=(?P<card>[\d.]+) declared=(?P<declared>[\d.]+)\)"
     r" graphs=(?P<graphs>[\d.]+) paid=(?P<paid>[\d.]+)"
-    r" => kv=(?P<kv>-?[\d.]+)"
+    r" => kv_mapped=(?P<kv>-?[\d.]+)"
 )
 BUDGET = re.compile(r"budget=(?P<budget>[\d.]+)")
 GAP = re.compile(
@@ -216,6 +217,34 @@ def test_a_step_that_peaks_above_the_declarations_names_the_gap(
     peaked, named, gap = (float(v) for v in GAP.search(out).groups())
     assert (peaked, named, gap) == (3.0, 1.0, 2.0)
     assert walks == ["unnamed-step-peak:0"], "the gap must name who holds it"
+
+
+def test_the_two_kv_figures_say_which_one_they_are(ledger_on, capsys):
+    """Two numbers both called KV is how one gets read as the other.
+
+    The boot prints the MAPPED ceiling the budget spares; the pool prints what
+    may be COMMITTED, which is the smaller figure the advertised length obeys.
+    """
+    out = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=4 * GIB,
+        headroom=GIB,
+    )
+    assert "=> kv_mapped=" in out, out
+    pool = (
+        Path(vram_ledger.__file__).parents[1]
+        / "v1"
+        / "worker"
+        / "extensible_kv_cache.py"
+    ).read_text()
+    assert "submittable=%s" in pool, "the pool's committed ceiling must name itself"
+    assert "reserve_growth=%s available=" not in pool, (
+        "an unlabelled available= is a third figure for one quantity"
+    )
 
 
 def test_a_boot_that_declared_every_term_says_nothing_extra(

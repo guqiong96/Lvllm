@@ -112,7 +112,8 @@ def boot(
     live_now: float,
     runner: object = None,
 ) -> None:
-    """One instant, one subtracted term, KV left as what the budget spares.
+    """One instant, one subtracted term: the KV figure printed is the MAPPED
+    ceiling the budget spares; what may be COMMITTED is the pool's line to say.
 
     Every term is read, none is solved for: ``resident`` is the card's own
     free-memory delta and contains the rest, so KV cannot drift negative because
@@ -136,7 +137,7 @@ def boot(
         f" card={_gib(card_peak_bytes)}"
         f" declared={_gib(declared_headroom)})"
         f" graphs={_gib(cudagraphs)} paid={_gib(paid)}"
-        f" => kv={_gib(budget - paid)}",
+        f" => kv_mapped={_gib(budget - paid)}",
         flush=True,
     )
     assert (
