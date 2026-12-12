@@ -533,6 +533,41 @@ def _qsa_prepare_kernel(
                     tl.store(tail + 2, pos_w.to(tl.int64), mask=valid_slot)
 
 
+def main_preprocess_q_heads(
+    main_qkv_width: int, num_main_kv_heads: int, main_head_dim: int
+) -> int:
+    """The main attention's Q heads inside the packed Q/K/V/gate projection.
+
+    One home for this division: the allocation below and the memory profiler's
+    charge for it must not become two expressions of the same geometry.
+    """
+    q_heads = main_qkv_width // (2 * main_head_dim) - num_main_kv_heads
+    if q_heads <= 0:
+        raise ValueError(f"a {main_qkv_width}-wide packed qkv holds no Q heads")
+    return q_heads
+
+
+def main_preprocess_bytes(
+    rows: int,
+    main_qkv_width: int,
+    num_main_kv_heads: int,
+    main_head_dim: int,
+    main_kv_cache_dtype: torch.dtype,
+    main_nvfp4: bool,
+    gate_dtype: torch.dtype,
+) -> int:
+    """What the two whole-step streams below cost at `rows`, in bytes.
+
+    A step that skips attention never allocates them, so the memory profiler
+    charges this instead of measuring it; everything else stays here.
+    """
+    q_heads = main_preprocess_q_heads(
+        main_qkv_width, num_main_kv_heads, main_head_dim
+    )
+    q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache_dtype
+    return rows * q_heads * main_head_dim * (gate_dtype.itemsize + q_dtype.itemsize)
+
+
 def qsa_prepare(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -573,7 +608,9 @@ def qsa_prepare(
     num_tokens = q.shape[0]
     main_head_dim = main_q_norm_weight.numel()
     num_main_kv_heads = main_kv_cache.shape[2]
-    num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
+    num_main_q_heads = main_preprocess_q_heads(
+        main_qkv.shape[1], num_main_kv_heads, main_head_dim
+    )
     main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
     main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
     main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)

@@ -82,6 +82,7 @@ from .ops.qsa_flashinfer import (
     qsa_sparse_paged_prefill,
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
+from .ops.qsa_prepare import main_preprocess_bytes
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
@@ -1120,6 +1121,54 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             ),
         )
 
+    def _profiling_step_bytes(self, output: torch.Tensor, qkv: torch.Tensor) -> int:
+        """What a step of this width costs the card, for the memory profiler.
+
+        A step that skips attention runs neither the indexer's scratch nor the
+        prepare stage, so the KV budget would be made from a step cheaper than
+        any the scheduler admits; these buffers are charged here instead.
+        """
+        logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+        cfg = get_current_vllm_config_or_none()
+        if cfg is not None:
+            spec = cfg.speculative_config
+            num_spec = spec.num_speculative_tokens if spec is not None else 0
+            decode_tokens = min(
+                cfg.scheduler_config.max_num_seqs * (num_spec + 1),
+                cfg.scheduler_config.max_num_batched_tokens,
+            )
+            block_size = cfg.cache_config.block_size
+            columns = cdiv(cfg.model_config.max_model_len, block_size) * cdiv(
+                block_size, self.indexer.compress_ratio
+            )
+            logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+            if self.flashinfer_qsa_supported:
+                logits_bytes += get_workspace_size(
+                    cfg.scheduler_config.max_num_batched_tokens,
+                    cfg.scheduler_config.max_num_seqs,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    block_size,
+                    cdiv(cfg.model_config.max_model_len, block_size) * block_size,
+                    self.indexer.compress_ratio,
+                    self.block_topk,
+                    self.kv_cache_torch_dtype,
+                    output.device,
+                )
+        # The prepare stage's two whole-step streams: the last term added here
+        # is the one the skipped attention would otherwise hide.
+        logits_bytes += main_preprocess_bytes(
+            output.shape[0],
+            qkv.shape[1],
+            self.num_kv_heads,
+            self.head_dim,
+            self.kv_cache_torch_dtype,
+            self.kv_cache_dtype == "nvfp4",
+            qkv.dtype,
+        )
+        return logits_bytes
+
     @eager_break_during_capture
     def _run_qsa(
         self,
@@ -1137,41 +1186,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # inside the indexer launch.
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict):
-            # Profiling/dummy run: the indexer allocates its selection scratch
-            # on demand, so touch its peak here for the memory profiler (as
-            # sparse_attn_indexer does): the prefill logits budget or the
-            # worst-case decode logits [decode tokens, compressed columns],
-            # plus the top-k workspace.
-            logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-            cfg = get_current_vllm_config_or_none()
-            if cfg is not None:
-                spec = cfg.speculative_config
-                num_spec = spec.num_speculative_tokens if spec is not None else 0
-                decode_tokens = min(
-                    cfg.scheduler_config.max_num_seqs * (num_spec + 1),
-                    cfg.scheduler_config.max_num_batched_tokens,
-                )
-                block_size = cfg.cache_config.block_size
-                columns = cdiv(cfg.model_config.max_model_len, block_size) * cdiv(
-                    block_size, self.indexer.compress_ratio
-                )
-                logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
-                if self.flashinfer_qsa_supported:
-                    logits_bytes += get_workspace_size(
-                        cfg.scheduler_config.max_num_batched_tokens,
-                        cfg.scheduler_config.max_num_seqs,
-                        self.num_heads,
-                        self.num_kv_heads,
-                        self.head_dim,
-                        block_size,
-                        cdiv(cfg.model_config.max_model_len, block_size) * block_size,
-                        self.indexer.compress_ratio,
-                        self.block_topk,
-                        self.kv_cache_torch_dtype,
-                        output.device,
-                    )
             _ = torch.empty(
-                logits_bytes + _TOPK_WORKSPACE_BYTES,
+                self._profiling_step_bytes(output, qkv) + _TOPK_WORKSPACE_BYTES,
                 dtype=torch.uint8,
                 device=output.device,
             )
