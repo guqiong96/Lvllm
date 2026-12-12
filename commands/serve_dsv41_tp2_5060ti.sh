@@ -15,7 +15,6 @@
 # holds it, and record the deviation.
 
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_dsv41_tp2_5060ti.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"

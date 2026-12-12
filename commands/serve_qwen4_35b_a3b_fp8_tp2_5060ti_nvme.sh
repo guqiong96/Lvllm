@@ -15,7 +15,6 @@
 # which instance owns it. 8072 here because 8070 is held on this box.
 
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -39,7 +38,6 @@ LK_GPU_PREFILL_D_SLOTS=16384 \
 LK_NUMA_INTERLEAVE=1 \
 LK_POWER_SAVING=1 \
 LK_GPU_RESIDENT_MOE_LAYERS="" \
-LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
 LK_POOL_SLOTS=16 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \

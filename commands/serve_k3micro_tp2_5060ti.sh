@@ -10,7 +10,6 @@
 # Unmapped: SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND, SGLANG_SKIP_P2P_CHECK,
 # the two "auto" parsers, --disable-shared-experts-fusion and --warmups.
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_k3micro_tp2_5060ti.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -21,7 +20,7 @@ else
 fi
 
 # site-packages carries its own lk_moe, so say which one this engine got.
-/home/guqiong/.conda/envs/Lvllm/bin/python -c "import lk_moe; print('[launch] lk_moe:', lk_moe.__file__); print('[launch] so:', sorted({f.split()[-1] for f in open('/proc/self/maps') if '_lk_moe_C' in f}))" >> "$LOG" 2>&1
+python -c "import lk_moe; print('[launch] lk_moe:', lk_moe.__file__); print('[launch] so:', sorted({f.split()[-1] for f in open('/proc/self/maps') if '_lk_moe_C' in f}))" >> "$LOG" 2>&1
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 CUDA_VISIBLE_DEVICES=1,2 \

@@ -4,7 +4,6 @@
 # Flags are the vLLM spellings of the sglang reference knobs; budgets are
 # copied verbatim. --max-model-len -1 auto-fits context to allocatable KV.
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_dsv41_tp4.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -26,12 +25,11 @@ LK_GPU_PREFILL_WAVE_EXPERTS=64 \
 LK_NUMA_INTERLEAVE=1 \
 LK_POWER_SAVING=1 \
 LK_GPU_RESIDENT_MOE_LAYERS="" \
-LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
 LK_POOL_SLOTS=16 \
 LK_POOL_NO_STAGE=0 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
-/home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Models/DeepSeek-V4.1-Flash-1017 \
+vllm serve ~/Models/DeepSeek-V4.1-Flash-1017 \
   --served-model-name DeepSeek-V4.1-Flash-1017 \
   --host 0.0.0.0 \
   --port 8070 \

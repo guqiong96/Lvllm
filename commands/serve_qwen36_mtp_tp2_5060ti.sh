@@ -12,7 +12,6 @@
 # literal 8070 is the 3090 pair's. Record any override.
 
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen36_mtp_tp2_5060ti.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"

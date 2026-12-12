@@ -12,7 +12,6 @@
 # holds it, and record the deviation.
 
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_0731_dspark_tp2_5060ti.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -37,7 +36,6 @@ LK_GPU_PREFILL_WAVE_EXPERTS=128 \
 LK_NUMA_INTERLEAVE=1 \
 LK_POWER_SAVING=1 \
 LK_GPU_RESIDENT_MOE_LAYERS="" \
-LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
 LK_POOL_SLOTS=12 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \

@@ -12,7 +12,6 @@
 # 2952790016 B = 2.75 GiB per GPU held 166,562 tokens on this card pair; the
 # 262144-token context the plain mirror asks for needs 3.98 GiB and does not fit.
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_mtp_tp2_5060ti_nvme.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -23,7 +22,7 @@ else
 fi
 
 # site-packages carries its own lk_moe, so say which one this engine got.
-/home/guqiong/.conda/envs/Lvllm/bin/python -c "import lk_moe; print('[launch] lk_moe:', lk_moe.__file__); print('[launch] so:', sorted({f.split()[-1] for f in open('/proc/self/maps') if '_lk_moe_C' in f}))" >> "$LOG" 2>&1
+python -c "import lk_moe; print('[launch] lk_moe:', lk_moe.__file__); print('[launch] so:', sorted({f.split()[-1] for f in open('/proc/self/maps') if '_lk_moe_C' in f}))" >> "$LOG" 2>&1
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 CUDA_VISIBLE_DEVICES=1,2 \
@@ -39,7 +38,6 @@ LK_GPU_PREFILL_D_SLOTS=16384 \
 LK_NUMA_INTERLEAVE=1 \
 LK_POWER_SAVING=1 \
 LK_GPU_RESIDENT_MOE_LAYERS="" \
-LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
 LK_POOL_SLOTS=16 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \

@@ -4,7 +4,6 @@
 # Flags are the vLLM spellings of the sglang reference knobs; budgets are
 # copied verbatim. --max-model-len=-1 auto-fits; never booted on 3090.
 
-export PATH="/home/guqiong/.conda/envs/Lvllm/bin:$PATH"
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen36_mtp_tp2_3090.log
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -15,7 +14,7 @@ else
 fi
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
-CUDA_VISIBLE_DEVICES=GPU-4701d9c6-8f03-9546-5a4d-deba1de12d52,GPU-09d9860e-6f64-fca8-c635-ad1b2b30cfb7 \
+CUDA_VISIBLE_DEVICES=0,3 \
 LK_MOE_HYBRID_ENABLED=1 \
 LK_THREADS=48 \
 OMP_NUM_THREADS=1 \
@@ -28,11 +27,10 @@ LK_GPU_PREFILL_D_SLOTS=16384 \
 LK_NUMA_INTERLEAVE=1 \
 LK_POWER_SAVING=1 \
 LK_GPU_RESIDENT_MOE_LAYERS=0-1,33-34 \
-LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
 LK_POOL_SLOTS=128 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
-/home/guqiong/.conda/envs/Lvllm/bin/vllm serve ~/Models/Qwen3.6-35B-A3B-NVFP4 \
+vllm serve ~/Models/Qwen3.6-35B-A3B-NVFP4 \
   --served-model-name Qwen3.6-35B-A3B-NVFP4 \
   --host 0.0.0.0 \
   --port "${PORT:-8070}" \
