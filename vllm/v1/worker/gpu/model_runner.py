@@ -147,6 +147,7 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
+    mark_prefill_rows,
     InputBatch,
     InputBuffers,
     combine_sampled_and_draft_tokens,
@@ -2382,6 +2383,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             elif randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
+            mark_prefill_rows(input_batch, self.decode_query_len)
             if self.pcp_manager is not None:
                 input_batch = self.pcp_manager.prepare_inputs_for_capture_or_profile(
                     input_batch

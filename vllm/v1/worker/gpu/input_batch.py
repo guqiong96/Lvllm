@@ -245,6 +245,26 @@ class InputBatch:
         )
 
 
+def mark_prefill_rows(input_batch: InputBatch, decode_query_len: int) -> None:
+    """Label a dummy batch by the rows it carries, not as a decode step.
+
+    Left labelled decode, a wide step misses every allocation a served prefill makes.
+    """
+    prefilling = input_batch.num_scheduled_tokens > decode_query_len
+    if not prefilling.any():
+        return
+    # Write both sides of computed < prefill_len, so a mixed batch cannot
+    # contradict the relation the field documents.
+    scheduled = input_batch.num_scheduled_tokens
+    input_batch.prefill_len_np = scheduled.astype(np.int32, copy=True)
+    input_batch.num_computed_prefill_tokens_np = np.where(
+        prefilling, 0, scheduled
+    ).astype(np.int32)
+    input_batch.is_prefilling_np = prefilling
+    input_batch.has_prefill = True
+    input_batch.decode_graph_eligible = False
+
+
 def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
@@ -272,6 +292,13 @@ def set_dummy_context(
     input_batch.seq_lens_cpu_upper_bound[:num_reqs] += context_len
     input_batch.num_computed_tokens_np.fill(context_len)
     input_batch.num_computed_prefill_tokens_np.fill(context_len)
+    # The prompt grows with the context it continues, or the fill above would
+    # turn a prefill step back into a decode step.
+    input_batch.prefill_len_np[:num_reqs] = np.where(
+        input_batch.is_prefilling_np[:num_reqs],
+        input_batch.prefill_len_np[:num_reqs] + context_len,
+        context_len,
+    ).astype(input_batch.prefill_len_np.dtype, copy=False)
     local_pos = np.arange(input_batch.num_tokens, dtype=np.int64) - np.repeat(
         input_batch.query_start_loc_np[:num_reqs], input_batch.num_scheduled_tokens
     )
