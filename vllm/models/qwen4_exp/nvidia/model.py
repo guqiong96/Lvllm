@@ -88,6 +88,10 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    declare_step_streams,
+    report_banding,
+)
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import (
@@ -291,6 +295,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
         self.layer_idx = extract_layer_index(prefix)
+        self.sc_site = prefix
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
@@ -384,6 +389,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+        report_banding(
+            hidden_states.shape[0], self.sc_site, (hidden_states, prev_injection)
+        )
         if (
             input_ids is not None
             and hidden_states.shape[0] != input_ids.numel()
@@ -704,6 +712,8 @@ class Qwen4ExpModel(nn.Module):
             if intermediate_tensors is None:
                 raise ValueError("pipeline stage requires intermediate tensors")
             hidden_states = intermediate_tensors["hidden_states"]
+
+        declare_step_streams(hidden_states, inputs_embeds)
 
         full_num_tokens = positions.shape[-1]
         if (

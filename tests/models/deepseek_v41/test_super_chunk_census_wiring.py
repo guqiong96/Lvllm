@@ -146,6 +146,7 @@ def test_a_disabled_loop_is_reported_as_unbanded(sc_lines, monkeypatch):
 LAYER_FILES = MODEL_FILES = (
     "vllm/models/deepseek_v4/nvidia/model.py",
     "vllm/models/deepseek_v41/nvidia/model.py",
+    "vllm/models/qwen4_exp/nvidia/model.py",
 )
 
 
