@@ -526,7 +526,12 @@ def test_the_census_quotes_the_promise_the_pool_was_sized_with():
     """
     worker = (VLLM_DIR / "v1" / "worker" / "gpu_worker.py").read_text()
     assert re.search(
-        r"self\.declared_peak_bytes\s*=\s*vram_contract\.declared_peak_bytes\(", worker
+        r"self\.declared_terms\s*=\s*vram_contract\.declared_terms\(", worker
+    ), worker
+    assert re.search(
+        r"self\.declared_peak_bytes\s*=\s*sum\(\s*value for _, value in"
+        r" self\.declared_terms\s*\)",
+        worker,
     ), worker
     assert re.search(
         r"super_chunk_plan\.set_promised_peak_bytes\(self\.declared_peak_bytes\)",

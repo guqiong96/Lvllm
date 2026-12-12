@@ -104,6 +104,7 @@ def boot(
     observed_headroom: int,
     card_peak_bytes: int,
     declared_headroom: int,
+    declared_terms: tuple = (),
     cudagraphs: int,
     tail: int,
     free_now: int,
@@ -142,6 +143,17 @@ def boot(
         transient_headroom >= observed_headroom
         and transient_headroom >= declared_headroom
     ), "headroom must not be below either term it takes the larger of"
+    if declared_terms:
+        assert sum(value for _, value in declared_terms) == declared_headroom, (
+            "the promise and the list of terms it is summed from disagree"
+        )
+        print(
+            f"[vram] boot r{rank}: declared = "
+            + " + ".join(
+                f"{name} {_gib(value)}" for name, value in sorted(declared_terms)
+            ),
+            flush=True,
+        )
     if paid > budget:
         print(
             f"[vram] boot r{rank}: the budget pays for nothing: non-KV terms "

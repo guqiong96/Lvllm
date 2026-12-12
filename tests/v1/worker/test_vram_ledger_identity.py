@@ -84,6 +84,7 @@ def _boot(
     declared=None,
     card_peak=None,
     growth_beyond_weights=0,
+    declared_terms=None,
 ):
     """One boot, with headroom combined the way the worker combines it."""
     promised = GIB if declared is None else declared
@@ -100,6 +101,7 @@ def _boot(
         observed_headroom=headroom,
         card_peak_bytes=card,
         declared_headroom=promised,
+        declared_terms=declared_terms if declared_terms is not None else (),
         cudagraphs=0,
         tail=0,
         free_now=0,
@@ -232,6 +234,37 @@ def test_a_boot_that_declared_every_term_says_nothing_extra(
     )
     assert not GAP.search(out)
     assert not walks, "a fully declared step must not pay for a gc walk"
+
+
+def test_the_promise_prints_the_terms_it_is_summed_from(ledger_on, capsys):
+    """A promise nobody can decompose can be quietly too big and look healthy."""
+    out = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=4 * GIB,
+        headroom=GIB,
+        declared=2 * GIB,
+        declared_terms=(("held:32768x10240", 3 * GIB // 2), ("indexer_logits", GIB // 2)),
+    )
+    assert "declared = held:32768x10240 1.50 + indexer_logits 0.50" in out
+
+
+def test_a_promise_that_disagrees_with_its_own_terms_is_a_bug(ledger_on, capsys):
+    with pytest.raises(AssertionError):
+        _boot(
+            ledger_on,
+            capsys,
+            budget=14 * GIB,
+            resident=8 * GIB,
+            weights=4 * GIB,
+            external=4 * GIB,
+            headroom=GIB,
+            declared=3 * GIB,
+            declared_terms=(("held:32768x10240", GIB), ("indexer_logits", GIB)),
+        )
 
 
 def test_headroom_below_the_terms_it_takes_the_larger_of_is_a_bug(ledger_on, capsys):

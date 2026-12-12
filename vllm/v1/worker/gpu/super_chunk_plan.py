@@ -798,7 +798,7 @@ def _block_holders(obj, skip=(), depth: int = 1) -> str:
 
 
 _STEP_STREAMS: tuple = ()
-_STEP_STREAM_BYTES_PER_ROW: tuple = ()
+_STEP_STREAM_HELD: tuple = ()
 _STEP_STREAM_COSTS: dict = {}
 
 
@@ -828,7 +828,7 @@ def declare_step_streams(*values) -> None:
     a step may need. Costs named by :func:`declare_step_stream_bytes` are left
     alone here -- they state geometry, not what one step happened to hold.
     """
-    global _STEP_STREAMS, _STEP_STREAM_BYTES_PER_ROW
+    global _STEP_STREAMS, _STEP_STREAM_HELD
     refs: list = []
     costs: list = []
     seen: set[int] = set()
@@ -839,9 +839,15 @@ def declare_step_streams(*values) -> None:
                 continue
             seen.add(storage)
             refs.append(weakref.ref(stream))
-            costs.append(_stream_bytes_per_row(stream))
+            costs.append(
+                (
+                    _stream_bytes_per_row(stream),
+                    "x".join(str(int(d)) for d in stream.shape)
+                    + f" {stream.dtype}",
+                )
+            )
     _STEP_STREAMS = tuple(refs)
-    _STEP_STREAM_BYTES_PER_ROW = tuple(costs)
+    _STEP_STREAM_HELD = tuple(costs)
 
 
 def _stream_bytes_per_row(stream) -> int:
@@ -863,6 +869,22 @@ def step_stream_tensors() -> tuple:
     return tuple(ref() for ref in _STEP_STREAMS if ref() is not None)
 
 
+def step_stream_terms() -> tuple[tuple[str, int], ...]:
+    """The whole-step streams as named bytes, the one list the promise is made of.
+
+    A report that recomputed the total would be a second derivation of it, so
+    the total below is this list summed and nothing else adds to it.
+    """
+    from vllm.utils.lk_moe_env import get_super_chunk_size
+
+    step_rows = int(get_super_chunk_size())
+    held = [
+        (f"held:{label}", cost * step_rows) for cost, label in _STEP_STREAM_HELD
+    ]
+    named = [(name, fn(step_rows)) for name, fn in _STEP_STREAM_COSTS.items()]
+    return tuple(held) + tuple(named)
+
+
 def step_stream_peak_bytes() -> int:
     """What the declared streams cost at the rows a step can have, in bytes.
 
@@ -879,11 +901,7 @@ def step_stream_peak_bytes() -> int:
     held right now is a different question, and the census asks it of the
     references.
     """
-    from vllm.utils.lk_moe_env import get_super_chunk_size
-
-    step_rows = int(get_super_chunk_size())
-    total = sum(cost * step_rows for cost in _STEP_STREAM_BYTES_PER_ROW)
-    return total + sum(fn(step_rows) for fn in _STEP_STREAM_COSTS.values())
+    return sum(value for _, value in step_stream_terms())
 
 
 def _block_bytes(shape, dtype_name: str) -> int:

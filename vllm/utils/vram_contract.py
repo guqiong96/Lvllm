@@ -30,28 +30,41 @@ def indexer_logits_bytes(
     return max(prefill, min(decode, step_rows)) * (2 if fp32_copy else 1)
 
 
-def declared_peak_bytes(vllm_config: VllmConfig, *, step_streams: int) -> int:
-    """The context-scaled transients one admitted step holds AT ONCE, added.
+def declared_terms(
+    vllm_config: VllmConfig, *, step_streams: tuple[tuple[str, int], ...] = ()
+) -> tuple[tuple[str, int], ...]:
+    """The named bytes one admitted step holds at once. The one list of them.
 
     `max_model_len` is read as the model's own length: auto-fit can only shorten
-    it, so sizing the peak here is an upper bound and needs no iteration.
-
-    `step_streams` is the whole-step width the profile forward could not show:
-    what the model's own declared step streams cost at the rows a step can have.
-    It is measured, not budgeted, so a model that declares nothing contributes 0
-    here and is not excused by a guess. It is ADDED to the logits, not compared
-    with it: the step's rows sit in the model loop while the indexer's logits sit
-    beside them, so a step that holds both needs both.
+    it, so sizing the peak here is an upper bound and needs no iteration. The
+    terms are added because they are alive together: the step's rows sit in the
+    model loop while the indexer's logits sit beside them, and a stream a
+    component allocates inside itself is named by `declare_step_stream_bytes`.
     """
     parallel = vllm_config.parallel_config
     returns_fp32 = (
         vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
         or parallel.decode_context_parallel_size != 1
     )
-    return step_streams + indexer_logits_bytes(
-        vllm_config.model_config.max_model_len,
-        vllm_config.scheduler_config.max_num_seqs,
-        fp32_copy=returns_fp32,
+    return (
+        (
+            "indexer_logits",
+            indexer_logits_bytes(
+                vllm_config.model_config.max_model_len,
+                vllm_config.scheduler_config.max_num_seqs,
+                fp32_copy=returns_fp32,
+            ),
+        ),
+    ) + step_streams
+
+
+def declared_peak_bytes(vllm_config: VllmConfig, *, step_streams: int) -> int:
+    """The same promise as one number, summed by the one function that lists it."""
+    return sum(
+        value
+        for _, value in declared_terms(
+            vllm_config, step_streams=(("step_streams", step_streams),)
+        )
     )
 
 

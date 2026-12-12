@@ -140,6 +140,30 @@ def test_a_stream_allocated_inside_a_component_is_paid_once_per_step_not_per_lay
     ), "a named cost and a held stream are different buffers and both cost"
 
 
+@requires_cuda
+def test_a_held_stream_is_named_by_the_shape_that_costs():
+    """The name must carry the geometry, or the term it names cannot be checked."""
+    kept = stream()
+    super_chunk_plan.declare_step_streams(kept)
+    terms = dict(super_chunk_plan.step_stream_terms())
+    assert list(terms) == [f"held:{BAND_ROWS}x{WIDTH} {torch.bfloat16}"]
+    assert terms[f"held:{BAND_ROWS}x{WIDTH} {torch.bfloat16}"] == (
+        STEP_ROWS * BF16_BYTES_PER_ROW
+    )
+
+
+def test_the_terms_the_promise_prints_are_the_ones_it_sums():
+    """A report that derived its own numbers is how a promise hides a term."""
+    super_chunk_plan.declare_step_stream_bytes(
+        "component.stage", lambda rows: rows * (WIDTH * 2)
+    )
+    terms = dict(super_chunk_plan.step_stream_terms())
+    assert sum(terms.values()) == super_chunk_plan.step_stream_peak_bytes()
+    assert terms["component.stage"] == STEP_ROWS * WIDTH * 2
+    assert list(terms) == ["component.stage"], "an unnamed term cannot be found"
+    super_chunk_plan._STEP_STREAM_COSTS.clear()
+
+
 def test_the_contract_pays_both_terms_a_step_holds_at_once(monkeypatch):
     """The step's rows stay live while the indexer allocates its logits inside
     them (qsa_indexer.py:647), so a step that has both pays for both.
