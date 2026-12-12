@@ -8,8 +8,7 @@
 # KV tier; LK_GPU_PREFILL_QUANT is the one precision knob.
 
 #
-# PORT defaults to this box's 5060 Ti port (8072), not the reference's 8070: the
-# literal 8070 is the 3090 pair's. Record any override.
+# PORT defaults to 8070, the port this host serves. Record any override.
 
 
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen36_mtp_tp2_5060ti.log
@@ -41,7 +40,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Models/Qwen3.6-35B-A3B-NVFP4 \
   --served-model-name Qwen3.6-35B-A3B-NVFP4 \
   --host 0.0.0.0 \
-  --port "${PORT:-8072}" \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \

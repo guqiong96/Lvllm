@@ -42,7 +42,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Models/Gemma-4-26B-A4B-NVFP4 \
   --served-model-name Gemma-4-26B-A4B-NVFP4 \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \

@@ -43,7 +43,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Downloads/models/k3_micro4 \
   --served-model-name Kimi-K3-micro \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \

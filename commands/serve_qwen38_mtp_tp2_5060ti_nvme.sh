@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
 # qwen38_mtp_tp2_5060ti_nvme — lvllm mirror of launch/sglang_serve_qwen38_mtp_tp2_5060ti_nvme.sh.
 #
-# --max-model-len=-1 auto-fits: KV 167,689 tokens, fitted 166,400 context, gate ppl 10.980.
+# --max-model-len=-1 auto-fits the context to the KV the utilization leaves.
 #
 # PLE rows are served from the checkpoint shards here, so the reference's NVMe
 # budget knobs have nothing to size; the reference spills a raw table file.
-#
-# KV is pinned in bytes, not by a fraction: --kv-cache-memory-bytes replaces
-# --gpu-memory-utilization, which vLLM ignores once the byte count is given.
-#
-# 2952790016 B = 2.75 GiB per GPU held 166,562 tokens on this card pair; the
-# 262144-token context the plain mirror asks for needs 3.98 GiB and does not fit.
 
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_mtp_tp2_5060ti_nvme.log
 mkdir -p /tmp/opencode/serve_logs
@@ -44,13 +38,13 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --served-model-name Qwen3.8-Flash-Next-NVFP4 \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
   --max-model-len=-1 \
-  --kv-cache-memory-bytes 2952790016 \
+  --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "mode": "VLLM_COMPILE"}' \

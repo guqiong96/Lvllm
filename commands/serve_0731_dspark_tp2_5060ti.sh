@@ -42,7 +42,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Downloads/DeepSeek-V4-Flash-0731 \
   --served-model-name DeepSeek-V4-Flash-0731 \
   --host 0.0.0.0 \
-  --port "${PORT:-8072}" \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \

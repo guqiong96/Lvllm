@@ -11,8 +11,8 @@
 # only with the PLE windowed pass -- without it a wide step OOMs at 0.95.
 
 #
-# The port is a literal, not an env-with-default: an overridable port hides
-# which instance owns it. 8072 here because 8070 is held on this box.
+# One service listens on this host, so every recipe defaults to 8070 and
+# PORT= names the instance that overrides it.
 
 
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_tp2_5060ti.log
@@ -44,7 +44,7 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --served-model-name Qwen3.8-Flash-Next-NVFP4 \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \

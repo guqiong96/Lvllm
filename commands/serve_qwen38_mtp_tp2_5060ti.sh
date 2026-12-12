@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # qwen38_mtp_tp2_5060ti — lvllm mirror of launch/sglang_serve_qwen38_mtp_tp2_5060ti.sh (lsglang 1.7.5).
 #
-# --max-model-len=-1 auto-fits: KV 167,689 tokens, fitted 166,400 context, gate ppl 11.055.
+# --max-model-len=-1 auto-fits the context to the KV the utilization leaves.
 #
 # Flags and budgets mirror the sglang reference, except util: vLLM counts
 # activations inside the budget; same number = less KV. Size, don't copy.
@@ -13,8 +13,8 @@
 # line leaves 2.83 GiB, so the context is 160000 and util no longer sizes KV.
 
 #
-# The port is a literal, not an env-with-default: an overridable port hides
-# which instance owns it. 8072 here because 8070 is held on this box.
+# One service listens on this host, so every recipe defaults to 8070 and
+# PORT= names the instance that overrides it.
 
 
 LOG=/tmp/opencode/serve_logs/lvllm_serve_qwen38_mtp_tp2_5060ti.log
@@ -46,13 +46,12 @@ FLASHINFER_DISABLE_VERSION_CHECK=1 \
 vllm serve ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
   --served-model-name Qwen3.8-Flash-Next-NVFP4 \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port "${PORT:-8070}" \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-num-seqs 2 \
   --max-num-batched-tokens 1024 \
   --max-model-len=-1 \
-  --kv-cache-memory-bytes 2952790016 \
   --gpu-memory-utilization 0.95 \
   --enable-prefix-caching \
   --enable-chunked-prefill \
