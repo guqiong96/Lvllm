@@ -24,7 +24,10 @@ from vllm.forward_context import (
     override_forward_context,
     slice_forward_context,
 )
-from vllm.v1.worker.gpu.super_chunk_plan import aligned_token_slice
+from vllm.v1.worker.gpu.super_chunk_plan import (
+    aligned_token_slice,
+    declare_step_stream_bytes,
+)
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -1156,16 +1159,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     self.kv_cache_torch_dtype,
                     output.device,
                 )
-        # The prepare stage's two whole-step streams: the last term added here
-        # is the one the skipped attention would otherwise hide.
-        logits_bytes += main_preprocess_bytes(
-            output.shape[0],
+        # Registering the same expression for the promise is what stops this
+        # being a touch the census cannot excuse.
+        geometry = (
             qkv.shape[1],
             self.num_kv_heads,
             self.head_dim,
             self.kv_cache_torch_dtype,
             self.kv_cache_dtype == "nvfp4",
             qkv.dtype,
+        )
+        logits_bytes += main_preprocess_bytes(output.shape[0], *geometry)
+        declare_step_stream_bytes(
+            "qwen4_exp.qsa_prepare", lambda rows: main_preprocess_bytes(rows, *geometry)
         )
         return logits_bytes
 

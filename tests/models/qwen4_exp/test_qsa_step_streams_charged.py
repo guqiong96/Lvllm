@@ -159,6 +159,28 @@ def test_the_charge_the_profiler_is_handed_includes_the_streams():
     )
 
 
+def test_the_same_charge_is_a_declaration_the_promise_reads():
+    """A touch teaches the profiler one step; the promise must last past it."""
+    from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpQSAAttention
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    rows = 4096
+    q_heads, kv_heads, head_dim = Q_HEADS // TP, KV_HEADS // TP, HEAD_DIM
+    qkv = torch.empty(rows, _packed_qkv_width(q_heads, kv_heads, head_dim)).to(
+        torch.bfloat16
+    )
+    output = torch.empty(rows, q_heads, head_dim).to(torch.bfloat16)
+    layer = _Layer(q_heads, kv_heads, head_dim, torch.float8_e4m3fn)
+    super_chunk_plan._STEP_STREAM_COSTS.clear()
+    charged = Qwen4ExpQSAAttention._profiling_step_bytes(layer, output, qkv)
+    costs = super_chunk_plan._STEP_STREAM_COSTS
+    assert list(costs) == ["qwen4_exp.qsa_prepare"], "the charge never declared itself"
+    assert costs["qwen4_exp.qsa_prepare"](rows) == charged - (
+        envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 2**20
+    ), "the declared cost and the charged one are two expressions now"
+    super_chunk_plan._STEP_STREAM_COSTS.clear()
+
+
 def test_the_profiling_touch_adds_the_streams_to_the_touched_total():
     """Otherwise the buffer that OOMed a served step is invisible again."""
     tree = ast.parse(_source("vllm/models/qwen4_exp/nvidia/qsa.py"))

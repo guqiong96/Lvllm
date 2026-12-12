@@ -45,8 +45,10 @@ def step_width(monkeypatch):
         "the step width did not arrive through its one leaf"
     )
     super_chunk_plan.declare_step_streams()
+    super_chunk_plan._STEP_STREAM_COSTS.clear()
     yield
     super_chunk_plan.declare_step_streams()
+    super_chunk_plan._STEP_STREAM_COSTS.clear()
 
 
 def stream(rows: int = BAND_ROWS) -> torch.Tensor:
@@ -110,6 +112,32 @@ def test_the_promise_survives_the_step_the_excuse_does_not():
     assert super_chunk_plan.step_stream_tensors() == (), (
         "a stream that outlived its step must still be invisible to the census"
     )
+
+
+@requires_cuda
+def test_a_stream_allocated_inside_a_component_is_paid_once_per_step_not_per_layer():
+    """61 layers running one component must not make its streams cost 61 times.
+
+    A component that allocates and frees inside its own call is never in the
+    argument list of `declare_step_streams`, so it names its cost instead. The
+    name is what keeps a step's stream the cost of one stream.
+    """
+    bytes_per_row = WIDTH * 2
+    super_chunk_plan.declare_step_stream_bytes(
+        "layer.component", lambda rows: rows * bytes_per_row
+    )
+    one = super_chunk_plan.step_stream_peak_bytes()
+    assert one == STEP_ROWS * bytes_per_row
+    for _ in range(61):
+        super_chunk_plan.declare_step_stream_bytes(
+            "layer.component", lambda rows: rows * bytes_per_row
+        )
+    assert super_chunk_plan.step_stream_peak_bytes() == one
+    kept = stream()
+    super_chunk_plan.declare_step_streams(kept)
+    assert super_chunk_plan.step_stream_peak_bytes() == (
+        one + STEP_ROWS * bytes_per_row
+    ), "a named cost and a held stream are different buffers and both cost"
 
 
 def test_the_contract_pays_both_terms_a_step_holds_at_once(monkeypatch):

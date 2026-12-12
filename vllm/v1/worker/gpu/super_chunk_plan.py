@@ -799,6 +799,19 @@ def _block_holders(obj, skip=(), depth: int = 1) -> str:
 
 _STEP_STREAMS: tuple = ()
 _STEP_STREAM_BYTES_PER_ROW: tuple = ()
+_STEP_STREAM_COSTS: dict = {}
+
+
+def declare_step_stream_bytes(name: str, cost) -> None:
+    """Add a whole-step stream a component allocates inside itself.
+
+    `declare_step_streams` can only name what the loop is holding, and a buffer a
+    layer allocates and frees within its own call is never in that argument list,
+    so this is the only place the promise can learn its cost. One entry per NAME:
+    the streams belong to a step, not to a layer, and one step runs the component
+    once per layer. The name is the owner-qualified one the census prints.
+    """
+    _STEP_STREAM_COSTS[name] = cost
 
 
 def declare_step_streams(*values) -> None:
@@ -812,7 +825,8 @@ def declare_step_streams(*values) -> None:
 
     The cost per row is read HERE, while the tensor is alive, and the promise is
     made from that record: reading it later would let the collector decide what
-    a step may need.
+    a step may need. Costs named by :func:`declare_step_stream_bytes` are left
+    alone here -- they state geometry, not what one step happened to hold.
     """
     global _STEP_STREAMS, _STEP_STREAM_BYTES_PER_ROW
     refs: list = []
@@ -868,7 +882,8 @@ def step_stream_peak_bytes() -> int:
     from vllm.utils.lk_moe_env import get_super_chunk_size
 
     step_rows = int(get_super_chunk_size())
-    return sum(cost * step_rows for cost in _STEP_STREAM_BYTES_PER_ROW)
+    total = sum(cost * step_rows for cost in _STEP_STREAM_BYTES_PER_ROW)
+    return total + sum(fn(step_rows) for fn in _STEP_STREAM_COSTS.values())
 
 
 def _block_bytes(shape, dtype_name: str) -> int:
