@@ -798,6 +798,7 @@ def _block_holders(obj, skip=(), depth: int = 1) -> str:
 
 
 _STEP_STREAMS: tuple = ()
+_STEP_STREAM_BYTES_PER_ROW: tuple = ()
 
 
 def declare_step_streams(*values) -> None:
@@ -808,9 +809,14 @@ def declare_step_streams(*values) -> None:
     declaration replaces the last one because it describes one step: excusing a
     stream that outlived its step is how a leak stops being visible. The
     references are weak because a census entry must not keep a step's rows alive.
+
+    The cost per row is read HERE, while the tensor is alive, and the promise is
+    made from that record: reading it later would let the collector decide what
+    a step may need.
     """
-    global _STEP_STREAMS
+    global _STEP_STREAMS, _STEP_STREAM_BYTES_PER_ROW
     refs: list = []
+    costs: list = []
     seen: set[int] = set()
     for value in values:
         for stream in stream_tensors(value):
@@ -819,11 +825,27 @@ def declare_step_streams(*values) -> None:
                 continue
             seen.add(storage)
             refs.append(weakref.ref(stream))
+            costs.append(_stream_bytes_per_row(stream))
     _STEP_STREAMS = tuple(refs)
+    _STEP_STREAM_BYTES_PER_ROW = tuple(costs)
+
+
+def _stream_bytes_per_row(stream) -> int:
+    """What one token row of this stream costs, or 0 if it has no rows of its own.
+
+    Only a tensor that owns the storage it names has a cost per row: a view into
+    a wider buffer does not grow when its rows grow, and stating a second
+    derivation for it is how a budget gets a number nothing allocates.
+    """
+    storage = stream.untyped_storage()
+    if storage.nbytes() != stream.numel() * stream.element_size():
+        return 0
+    rows = int(stream.shape[_token_axis_of(tuple(int(d) for d in stream.shape))])
+    return storage.nbytes() // rows if rows > 0 else 0
 
 
 def step_stream_tensors() -> tuple:
-    """The declared streams still alive: a step that ended declares nothing."""
+    """The declared streams still alive: a step that ended excuses nothing."""
     return tuple(ref() for ref in _STEP_STREAMS if ref() is not None)
 
 
@@ -837,28 +859,16 @@ def step_stream_peak_bytes() -> int:
     row times the rows a step can have, and the rows come from the same leaf the
     scheduler reads.
 
-    Only a tensor that owns the storage it names is counted. A view into a wider
-    buffer has no per-row cost this could read -- its bytes do not move with its
-    rows -- and stating a second derivation for it is how a budget gets a number
-    nothing allocates.
+    Every declared stream is counted, alive or not: this is the promise the KV
+    budget is made from, and a promise that vanished with the tensors that
+    carried it would size the pool by the collector's timing. Whether a stream is
+    held right now is a different question, and the census asks it of the
+    references.
     """
     from vllm.utils.lk_moe_env import get_super_chunk_size
 
     step_rows = int(get_super_chunk_size())
-    total = 0
-    seen: set[int] = set()
-    for stream in step_stream_tensors():
-        storage = stream.untyped_storage()
-        if storage.data_ptr() in seen:
-            continue
-        seen.add(storage.data_ptr())
-        rows = int(stream.shape[_token_axis_of(tuple(int(d) for d in stream.shape))])
-        if rows <= 0:
-            continue
-        if storage.nbytes() != stream.numel() * stream.element_size():
-            continue
-        total += storage.nbytes() // rows * step_rows
-    return total
+    return sum(cost * step_rows for cost in _STEP_STREAM_BYTES_PER_ROW)
 
 
 def _block_bytes(shape, dtype_name: str) -> int:

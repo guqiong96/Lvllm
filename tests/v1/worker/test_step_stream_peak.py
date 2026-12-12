@@ -90,13 +90,26 @@ def test_a_view_into_a_wider_buffer_costs_nothing_because_it_has_no_rows_of_its_
 
 
 @requires_cuda
-def test_a_step_that_ended_declares_nothing_and_so_asks_for_nothing():
+def test_the_promise_survives_the_step_the_excuse_does_not():
+    """The collector must not rewrite the budget, and a leak must stay visible.
+
+    The promise sizes the KV pool once, at boot, when the profile forward's rows
+    are long gone; the census asks about one live step. Gate the promise on
+    liveness and the pool is sized by the collector's timing -- which is what
+    this did before, reading 0 at every boot while looking like a clean account.
+    """
     kept = [stream(), stream()]
     super_chunk_plan.declare_step_streams(*kept)
-    assert super_chunk_plan.step_stream_peak_bytes() > 0
+    promised = super_chunk_plan.step_stream_peak_bytes()
+    assert promised == 2 * STEP_ROWS * BF16_BYTES_PER_ROW
     del kept
     gc.collect()
-    assert super_chunk_plan.step_stream_peak_bytes() == 0
+    assert super_chunk_plan.step_stream_peak_bytes() == promised, (
+        "the KV budget must not be sized by when the collector runs"
+    )
+    assert super_chunk_plan.step_stream_tensors() == (), (
+        "a stream that outlived its step must still be invisible to the census"
+    )
 
 
 def test_the_contract_pays_both_terms_a_step_holds_at_once(monkeypatch):
