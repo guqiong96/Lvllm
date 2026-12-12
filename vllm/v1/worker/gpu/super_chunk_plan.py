@@ -852,16 +852,26 @@ def _block_bytes(shape, dtype_name: str) -> int:
     return elements * getattr(torch, dtype_name.rsplit(".", 1)[-1]).itemsize
 
 
-def _promised_peak_bytes() -> int:
-    """The byte line a step is allowed to need: the promise the KV budget used.
+_PROMISED_PEAK_BYTES: list[int] = []
 
-    This is the same call `vram_contract.headroom_bytes` makes, so the census and
-    the pool never quote two different promises for one engine.
+
+def set_promised_peak_bytes(value: int) -> None:
+    """Record the byte line the KV budget was made with, once per worker process.
+
+    The worker that sized the headroom owns the number. A forward cannot ask for
+    it: no VllmConfig context is set while a step runs, so a census that asked
+    would end the step it came to explain.
     """
-    from vllm.config import get_current_vllm_config
-    from vllm.utils.vram_contract import declared_peak_bytes
+    _PROMISED_PEAK_BYTES[:] = [int(value)]
 
-    return declared_peak_bytes(get_current_vllm_config())
+
+def _promised_peak_bytes() -> int | None:
+    """The byte line a step is allowed to need, or None if none was recorded.
+
+    ``vram_contract.headroom_bytes`` and this read the same value the worker set,
+    so the census and the pool never quote two promises for one engine.
+    """
+    return _PROMISED_PEAK_BYTES[0] if _PROMISED_PEAK_BYTES else None
 
 
 def census_over_inner(inner: int, promise_bytes: int, cover=()) -> tuple[dict, dict, dict]:
@@ -874,8 +884,9 @@ def census_over_inner(inner: int, promise_bytes: int, cover=()) -> tuple[dict, d
     the invariant is about. ``bigs`` files the blocks costing more than
     ``promise_bytes`` -- the budget question, which a row test cannot see: a
     chunk-state table holds rows/64 entries of a geometric size and OOMs a step
-    whose every row count is legal. ``promise_bytes`` is 0 only where no promise
-    is being quoted, and the report always quotes one.
+    whose every row count is legal. ``promise_bytes`` is None where this process
+    never recorded the promise the KV budget was made with, and then no byte
+    verdict is made -- an unquoted promise must not read as a step that fits.
 
     Nothing is allocated here on purpose, and the scan is excluded from the
     holders: a census that reports its own walk as a per-layer leak measures
@@ -1116,7 +1127,7 @@ def report_banding(rows: int, site: str, cover=()) -> None:
         )
         logger.info(
             "[sc-census] first seen at %s rows=%d inner=%d banded=%s own=%d "
-            "same-storage=%d declared=%d extras=%dMiB%s",
+            "same-storage=%d declared=%d promise=%s extras=%dMiB%s",
             site,
             rows,
             plan.inner,
@@ -1124,6 +1135,7 @@ def report_banding(rows: int, site: str, cover=()) -> None:
             sum(own.values()),
             shared,
             len(step_stream_tensors()),
+            "none" if promise is None else f"{promise >> 20}MiB",
             sum(n * _block_bytes(shape, dt) for (shape, dt), n in own.items()) >> 20,
             " | " + table if table else "",
         )

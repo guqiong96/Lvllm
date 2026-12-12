@@ -11,12 +11,16 @@ isn't, and that the decoder layers of both model families actually call it.
 """
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
 import torch
 
+import vllm
 from vllm.v1.worker.gpu import super_chunk_plan
+
+VLLM_DIR = Path(vllm.__file__).parent
 
 INNER = 1024
 TOTAL = 4096
@@ -53,7 +57,10 @@ def _fresh_reports(monkeypatch):
     monkeypatch.setattr(super_chunk_plan, "_BAND_REPORTED", set())
     monkeypatch.setattr(super_chunk_plan, "_BAND_WIDEST", {})
     monkeypatch.setattr(super_chunk_plan, "_STEP_STREAMS", ())
-    monkeypatch.setattr(super_chunk_plan, "_promised_peak_bytes", lambda: PROMISE)
+    monkeypatch.setattr(super_chunk_plan, "_PROMISED_PEAK_BYTES", [])
+    # The promise arrives the way it does in a worker process, through the setter
+    # the KV budget calls: patching the reader would leave the real path untested.
+    super_chunk_plan.set_promised_peak_bytes(PROMISE)
     monkeypatch.setattr("vllm.utils.lk_moe_env.super_chunk_census_enabled", lambda: True)
     monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: _Ctx(_Plan()))
 
@@ -486,7 +493,7 @@ def test_a_legal_row_count_that_costs_more_than_the_promise_says_so(
     of a large geometric size. It must be named by its cost against the promise
     the KV budget was sized with, or the step dies with the instrument silent.
     """
-    monkeypatch.setattr(super_chunk_plan, "_promised_peak_bytes", lambda: 1 << 20)
+    super_chunk_plan.set_promised_peak_bytes(1 << 20)
     table = _wide(rows=INNER, cols=1024)
     super_chunk_plan.report_banding(TOTAL, SITE, ())
     lines = _census_lines(sc_lines)
@@ -508,19 +515,56 @@ def test_a_costly_table_under_a_roomy_promise_stays_silent(sc_lines):
 def test_the_census_quotes_the_promise_the_pool_was_sized_with():
     """One promise per engine: the census and the pool must not quote two.
 
-    headroom_bytes takes this same number from declared_peak_bytes; a second
-    derivation is how a step gets two budgets and the ledger two explanations.
+    The worker that sized the headroom hands over the number it used, so a second
+    derivation -- how a step gets two budgets and the ledger two explanations --
+    has nowhere to appear.
     """
-    source = ast.parse(
-        Path(super_chunk_plan.__file__).read_text(), filename="super_chunk_plan.py"
-    )
-    body = next(
-        node
-        for node in source.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_promised_peak_bytes"
-    )
-    called = {ast.unparse(c.func).rsplit(".", 1)[-1] for c in ast.walk(body) if isinstance(c, ast.Call)}
-    assert {"declared_peak_bytes", "get_current_vllm_config"} <= called, called
+    worker = (VLLM_DIR / "v1" / "worker" / "gpu_worker.py").read_text()
+    assert re.search(
+        r"self\.declared_peak_bytes\s*=\s*vram_contract\.declared_peak_bytes\(", worker
+    ), worker
+    assert re.search(
+        r"super_chunk_plan\.set_promised_peak_bytes\(self\.declared_peak_bytes\)",
+        worker,
+    ), worker
+
+
+def test_nothing_in_the_instrument_asks_for_the_config_context():
+    """A forward has no VllmConfig context, so asking there ends the step.
+
+    This is the shape the boot of 2026-12-12 died in: a census line that quoted
+    the promise called get_current_vllm_config(), which is set while a model is
+    built and unset while a step runs. It cannot fail offline unless a test calls
+    the instrument without a config, which is what a served step does.
+    """
+    source = Path(super_chunk_plan.__file__).read_text()
+    assert "get_current_vllm_config" not in source, "the instrument asks for a context"
+    runner = (VLLM_DIR / "v1" / "worker" / "gpu" / "model_runner.py").read_text()
+    build = runner.split("def _build_super_chunk_plan")[1].split("\n    def ")[0]
+    assert "get_current_vllm_config" not in build
+
+
+def test_the_census_line_carries_the_promise_it_measured_against(sc_lines):
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert f"promise={PROMISE >> 20}MiB" in lines[0], lines[0]
+
+
+def test_an_unrecorded_promise_is_said_as_none_and_verifies_nothing(sc_lines):
+    """No promise must not read as a step that fits.
+
+    Without the recorded number there is nothing to compare the live bytes to, so
+    the line has to show the gap rather than a verdict of zero.
+    """
+    super_chunk_plan._PROMISED_PEAK_BYTES.clear()
+    table = _wide(rows=INNER, cols=4096)
+    super_chunk_plan.report_banding(TOTAL, SITE, ())
+    lines = _census_lines(sc_lines)
+    assert len(lines) == 1, lines
+    assert "promise=none" in lines[0], lines[0]
+    assert all("rows are legal" not in m for m in lines), lines
+    assert table.numel()
 
 
 def test_a_wider_step_than_any_this_site_said_is_said_again(sc_lines):

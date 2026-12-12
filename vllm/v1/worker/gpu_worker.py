@@ -132,6 +132,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
+from vllm.v1.worker.gpu import super_chunk_plan
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -909,6 +910,9 @@ class Worker(WorkerBase):
         # One profiled step cannot show a buffer whose size a byte budget sets by
         # context length, so headroom is the larger of the step and the promise.
         self.declared_peak_bytes = vram_contract.declared_peak_bytes(self.vllm_config)
+        # The census needs this number inside a forward, where no config context
+        # is set; it reads the value, it does not derive it again.
+        super_chunk_plan.set_promised_peak_bytes(self.declared_peak_bytes)
         self.card_peak_bytes = vram_ledger.step_peak_bytes()
         self.headroom_bytes = vram_contract.headroom_bytes(
             profile_result.transient_peak_headroom,
