@@ -812,12 +812,17 @@ def declare_step_stream_bytes(name: str, cost) -> None:
     once per layer. The name is the owner-qualified one the census prints.
     """
     rows = _step_rows_for_promise()
-    if rows and cost(rows) <= 0:
+    priced = cost(rows)
+    if rows and priced <= 0:
         raise ValueError(
             f"BUG: step stream {name!r} prices to nothing at the {rows} rows a step "
             "can have; a stream that costs nothing has no business in the promise."
         )
-    _STEP_STREAM_COSTS[name] = cost
+    held = _STEP_STREAM_COSTS.get(name)
+    # A draft model's geometry may register after the target's: the promise is
+    # the widest thing any registration saw, so a narrower one cannot delete it.
+    if held is None or priced >= held(rows):
+        _STEP_STREAM_COSTS[name] = cost
 
 
 def declare_step_streams(*values) -> None:

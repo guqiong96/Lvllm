@@ -102,6 +102,26 @@ def test_a_stream_that_prices_to_nothing_is_a_bug_not_a_zero():
     assert super_chunk_plan.step_stream_peak_bytes() == 0
 
 
+def test_a_narrower_redeclaration_cannot_lower_the_promise(monkeypatch):
+    """A draft model registers the same stream name with its own geometry.
+
+    Last-write-wins would let whichever component registered last decide the
+    promise, so the term has to be the widest thing any registration saw.
+    """
+    monkeypatch.setattr(lk_moe_env, "get_super_chunk_size", lambda: 1024)
+    super_chunk_plan.declare_step_stream_bytes(
+        "component.stage", lambda rows: rows * 64
+    )
+    wide = super_chunk_plan.step_stream_peak_bytes()
+    assert wide == 1024 * 64, wide
+    super_chunk_plan.declare_step_stream_bytes("component.stage", lambda rows: rows * 8)
+    assert super_chunk_plan.step_stream_peak_bytes() == wide, "a draft must not shrink"
+    super_chunk_plan.declare_step_stream_bytes(
+        "component.stage", lambda rows: rows * 128
+    )
+    assert super_chunk_plan.step_stream_peak_bytes() > wide, "a wider one must grow it"
+
+
 def test_an_engine_without_a_token_axis_says_its_promise_is_empty(monkeypatch):
     """super_chunk_size == 0 prices every row term at 0, which must not read as a bug.
 
