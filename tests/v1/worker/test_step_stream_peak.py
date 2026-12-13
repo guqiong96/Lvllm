@@ -21,7 +21,7 @@ import gc
 import pytest
 import torch
 
-from vllm.utils import vram_contract
+from vllm.utils import lk_moe_env, vram_contract
 from vllm.v1.worker.gpu import super_chunk_plan
 
 requires_cuda = pytest.mark.skipif(
@@ -87,8 +87,38 @@ def test_a_view_into_a_wider_buffer_costs_nothing_because_it_has_no_rows_of_its_
     parent = stream(4 * BAND_ROWS)
     super_chunk_plan.declare_step_streams(parent[:BAND_ROWS])
     assert super_chunk_plan.step_stream_peak_bytes() == 0
+    assert list(dict(super_chunk_plan.step_stream_terms()))[0].endswith(" view"), (
+        "a printed zero must say it is a view, not look like an unpriced stream"
+    )
     super_chunk_plan.declare_step_streams(parent)
     assert super_chunk_plan.step_stream_peak_bytes() > 0
+
+
+def test_a_stream_that_prices_to_nothing_is_a_bug_not_a_zero():
+    """A named stream costing 0 would make the promise quietly incomplete."""
+    with pytest.raises(ValueError, match="no business in the promise"):
+        super_chunk_plan.declare_step_stream_bytes("component.stage", lambda rows: 0)
+    assert super_chunk_plan._STEP_STREAM_COSTS == {}, "rejection must not register"
+    assert super_chunk_plan.step_stream_peak_bytes() == 0
+
+
+def test_an_engine_without_a_token_axis_says_its_promise_is_empty(monkeypatch):
+    """super_chunk_size == 0 prices every row term at 0, which must not read as a bug.
+
+    Refusing to boot such an engine would be a new silent path in the wrong
+    direction; printing bare zeros instead would be the old one.
+    """
+    monkeypatch.setattr(lk_moe_env, "get_super_chunk_size", lambda: 0)
+    super_chunk_plan.declare_step_stream_bytes(
+        "component.stage", lambda rows: rows * 64
+    )
+    terms = dict(super_chunk_plan.step_stream_terms())
+    assert terms["component.stage no-step"] == 0, terms
+    assert all(value == 0 for value in terms.values()), terms
+    assert all(" no-step" in name for name in terms), terms
+    monkeypatch.setattr(lk_moe_env, "get_super_chunk_size", lambda: 1024)
+    priced = dict(super_chunk_plan.step_stream_terms())
+    assert priced["component.stage"] == 1024 * 64, priced
 
 
 @requires_cuda

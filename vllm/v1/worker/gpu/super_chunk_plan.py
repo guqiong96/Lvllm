@@ -811,6 +811,12 @@ def declare_step_stream_bytes(name: str, cost) -> None:
     the streams belong to a step, not to a layer, and one step runs the component
     once per layer. The name is the owner-qualified one the census prints.
     """
+    rows = _step_rows_for_promise()
+    if rows and cost(rows) <= 0:
+        raise ValueError(
+            f"BUG: step stream {name!r} prices to nothing at the {rows} rows a step "
+            "can have; a stream that costs nothing has no business in the promise."
+        )
     _STEP_STREAM_COSTS[name] = cost
 
 
@@ -869,19 +875,30 @@ def step_stream_tensors() -> tuple:
     return tuple(ref() for ref in _STEP_STREAMS if ref() is not None)
 
 
+def _step_rows_for_promise() -> int:
+    """The rows a step can have, read from the same leaf the scheduler reads."""
+    from vllm.utils.lk_moe_env import get_super_chunk_size
+
+    return int(get_super_chunk_size())
+
+
 def step_stream_terms() -> tuple[tuple[str, int], ...]:
     """The whole-step streams as named bytes, the one list the promise is made of.
 
     A report that recomputed the total would be a second derivation of it, so
-    the total below is this list summed and nothing else adds to it.
+    the total below is this list summed and nothing else adds to it. A zero in
+    the list always names its reason: a view owns no storage, and an engine
+    without a super-chunk has no step width to price at all.
     """
-    from vllm.utils.lk_moe_env import get_super_chunk_size
-
-    step_rows = int(get_super_chunk_size())
+    step_rows = _step_rows_for_promise()
+    no_axis = "" if step_rows else " no-step"
     held = [
-        (f"held:{label}", cost * step_rows) for cost, label in _STEP_STREAM_HELD
+        (f"held:{label}{' view' if not cost else no_axis}", cost * step_rows)
+        for cost, label in _STEP_STREAM_HELD
     ]
-    named = [(name, fn(step_rows)) for name, fn in _STEP_STREAM_COSTS.items()]
+    named = [
+        (f"{name}{no_axis}", fn(step_rows)) for name, fn in _STEP_STREAM_COSTS.items()
+    ]
     return tuple(held) + tuple(named)
 
 
