@@ -62,7 +62,6 @@ logger = init_logger(__name__)
 # ROCr also maps kernel scratch outside the allocator when a kernel first needs
 # it, so ROCm keeps a larger floor.
 KV_CACHE_MARGIN_FLOOR_BYTES = (3 if current_platform.is_rocm() else 1) << 30
-KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
@@ -606,12 +605,14 @@ def measure_kv_cache_bytes(
     torch_reserve_growth_bytes: int = 0,
     non_torch_growth_bytes: int = 0,
     margin_floor_bytes: int = KV_CACHE_MARGIN_FLOOR_BYTES,
-    margin_fraction: float = KV_CACHE_MARGIN_FRACTION,
+    promise: tuple[tuple[str, int], ...] = (),
 ) -> int:
     """Bytes the KV cache may occupy given the memory measured after warmup.
 
     This is the COMMITTED ceiling, and it is printed as `submittable`; the
-    ledger's `kv_mapped` is the MAPPED one and is not derived here.
+    ledger's `kv_mapped` is the MAPPED one and is not derived here. The promise
+    asserts here: a step's bytes come from this room, so a step that does not
+    fit it fails the boot instead of sizing the cache to nothing.
 
     Everything resident except the committed KV prefix is needed by the engine;
     the cache gets the rest of the budget, capped by the device headroom (free
@@ -623,20 +624,41 @@ def measure_kv_cache_bytes(
     non_kv_used = init_free_memory - free_memory - committed_bytes
     headroom = free_memory + committed_bytes
     margin = margin_floor_bytes
-    available = min(requested_memory - non_kv_used, headroom - margin)
-    available -= max(transient_peak_bytes, torch_reserve_growth_bytes)
+    room = min(requested_memory - non_kv_used, headroom - margin)
+    ask = max(transient_peak_bytes, torch_reserve_growth_bytes)
+    available = room - ask
     logger.info(
         "[kv-diag] init_free=%s non_kv=%s headroom=%s margin=%s peak=%s "
-        "reserve_growth=%s submittable=%s GiB",
+        "reserve_growth=%s non_torch=%s submittable=%s GiB",
         format_gib(init_free_memory),
         format_gib(non_kv_used),
         format_gib(headroom),
         format_gib(margin),
         format_gib(transient_peak_bytes),
         format_gib(torch_reserve_growth_bytes),
+        format_gib(non_torch_growth_bytes),
         format_gib(max(available, 0)),
     )
-    return max(available, 0)
+    if available > 0:
+        return available
+    bound = (
+        "the requested budget"
+        if requested_memory - non_kv_used <= headroom - margin
+        else "memory free on the card"
+    )
+    raise ValueError(
+        f"Nothing is left for the KV cache: the boot leaves {format_gib(room)} GiB "
+        f"outside the {format_gib(margin)} GiB margin, bound by {bound}, and one "
+        f"step is charged {format_gib(ask)} GiB (peak="
+        f"{format_gib(transient_peak_bytes)} reserve_growth="
+        f"{format_gib(torch_reserve_growth_bytes)})"
+        + (
+            ", declared as: "
+            + " + ".join(f"{name} {format_gib(v)} GiB" for name, v in promise)
+            if promise
+            else ""
+        )
+    )
 
 
 def measure_kv_cache_blocks(
@@ -646,6 +668,7 @@ def measure_kv_cache_blocks(
     *,
     init_free_memory: int,
     requested_memory: int,
+    declared_terms: tuple[tuple[str, int], ...] = (),
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
 
@@ -668,7 +691,9 @@ def measure_kv_cache_blocks(
         torch_reserve_growth_bytes=kv_cache.torch_reserve_growth_bytes,
         non_torch_growth_bytes=kv_cache.non_torch_growth_bytes,
     )
-    available = measure_kv_cache_bytes(requested_memory=requested_memory, **measured)
+    available = measure_kv_cache_bytes(
+        requested_memory=requested_memory, promise=declared_terms, **measured
+    )
     utilization = vllm_config.cache_config.gpu_memory_utilization
     # Explicit values just under 1.0 are mostly habits from estimate-based
     # sizing, which needed that headroom; this sizing measures it instead. Some

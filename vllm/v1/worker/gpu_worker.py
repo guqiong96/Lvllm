@@ -1407,6 +1407,7 @@ class Worker(WorkerBase):
                     self.device,
                     init_free_memory=self.init_free_memory,
                     requested_memory=int(self.requested_memory),
+                    declared_terms=self.declared_terms,
                 )
             )
 

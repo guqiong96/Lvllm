@@ -174,7 +174,6 @@ def test_measure_kv_cache_bytes():
         free_memory=6 * gib,
         committed_bytes=1 * gib,
         margin_floor_bytes=0,
-        margin_fraction=0.0,
     )
     # Budget-bound: 9 - 3 = 6 GiB for the KV cache.
     assert measure_kv_cache_bytes(requested_memory=9 * gib, **common) == 6 * gib
@@ -194,20 +193,18 @@ def test_measure_kv_cache_bytes():
         == 5 * gib
     )
     # So is a larger growth of torch's reservation over the same steps
-    # (fragmentation), without raising the margin, which scales with the
-    # allocated peak alone.
+    # (fragmentation): the larger of the two is kept free, never their sum.
     assert (
         measure_kv_cache_bytes(
             requested_memory=20 * gib,
             transient_peak_bytes=gib,
             torch_reserve_growth_bytes=2 * gib,
-            **{**common, "margin_fraction": 1.0},
+            **common,
         )
-        == 4 * gib
+        == 5 * gib
     )
-    # The margin is a share of that peak with a floor, taken off the headroom
-    # (floor or fraction, whichever is larger), never off an explicit budget
-    # that already leaves it free.
+    # The margin is a floor: what a step repeats outside torch is charged to
+    # headroom and a one-time mapping is already in non_kv, so a share pays twice.
     assert (
         measure_kv_cache_bytes(
             requested_memory=20 * gib,
@@ -220,9 +217,9 @@ def test_measure_kv_cache_bytes():
         measure_kv_cache_bytes(
             requested_memory=20 * gib,
             transient_peak_bytes=2 * gib,
-            **{**common, "margin_fraction": 0.5},
+            **{**common, "non_torch_growth_bytes": 8 * gib},
         )
-        == 4 * gib
+        == 5 * gib
     )
     assert (
         measure_kv_cache_bytes(
@@ -237,8 +234,38 @@ def test_measure_kv_cache_bytes():
         )
         == gib // 2
     )
-    # The result never goes negative.
-    assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
+    # A step that does not fit the room is a boot failure, not a smaller cache.
+    with pytest.raises(ValueError, match="Nothing is left for the KV cache"):
+        measure_kv_cache_bytes(requested_memory=2 * gib, **common)
+
+
+def test_the_room_that_ran_out_names_what_it_owes():
+    """A starved boot must say which side of its own arithmetic bound it.
+
+    The generic hint blames gpu_memory_utilization; when a step's promise is the
+    binding term, that hint sends the reader to the wrong file.
+    """
+    gib = 1 << 30
+    starved = dict(
+        init_free_memory=10 * gib,
+        free_memory=6 * gib,
+        committed_bytes=1 * gib,
+        requested_memory=5 * gib,
+        transient_peak_bytes=2 * gib,
+        margin_floor_bytes=gib,
+    )
+    terms = (("held:1024x10240 bfloat16", gib), ("indexer_logits", gib))
+    with pytest.raises(ValueError) as wide:
+        measure_kv_cache_bytes(promise=terms, **starved)
+    message = str(wide.value)
+    assert "indexer_logits 1.0 GiB" in message, message
+    assert "held:1024x10240 bfloat16 1.0 GiB" in message, message
+    assert "charged 2.0 GiB" in message, message
+    with pytest.raises(ValueError) as bare:
+        measure_kv_cache_bytes(**starved)
+    assert "declared as:" not in str(bare.value), (
+        "a term the boot never handed in must not appear in the message"
+    )
 
 
 @requires_cuda
@@ -276,6 +303,7 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=gib,
         torch_reserve_growth_bytes=0,
+        non_torch_growth_bytes=0,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
@@ -342,6 +370,7 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=0,
         torch_reserve_growth_bytes=0,
+        non_torch_growth_bytes=0,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
@@ -389,6 +418,7 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     kv_cache = SimpleNamespace(
         reserved_headroom_bytes=7 * gib,
         torch_reserve_growth_bytes=0,
+        non_torch_growth_bytes=0,
         physical_bytes=gib,
         bytes_per_block=gib,
         blocks_within=lambda num_bytes: num_bytes // gib,
@@ -445,11 +475,12 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     # min(96 - 9, 101 - 5.25) - 7 = 80 GiB.
     assert num_blocks == 80
 
-    # The raw figure would have sized it to nothing.
+    # The raw figure would have sized it to nothing: that is a boot failure now.
     monkeypatch.setattr(
         mem_utils.current_platform, "is_integrated_gpu", lambda *args: False
     )
-    assert measure() == 0
+    with pytest.raises(ValueError, match="Nothing is left for the KV cache"):
+        measure()
 
 
 def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):

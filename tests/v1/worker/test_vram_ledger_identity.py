@@ -491,18 +491,19 @@ def test_the_measured_boot_accounts_reproduce_under_the_margin():
         non_torch_growth_bytes=round(5.61 * GIB),
     )
     assert gemma == pytest.approx(round(1.99 * GIB), abs=2 * MIB)
-    # 0731: the budget tail cannot pay its 16384-row peak; the margin is not
-    # what withholds this KV, and the number says so.
-    dsv = measure_kv_cache_bytes(
-        init_free_memory=round(15.02 * GIB),
-        free_memory=round(3.50 * GIB),
-        committed_bytes=round(0.01 * GIB),
-        requested_memory=round(14.74 * GIB),
-        transient_peak_bytes=round(4.64 * GIB),
-        torch_reserve_growth_bytes=0,
-        non_torch_growth_bytes=round(3.43 * GIB),
-    )
-    assert dsv == 0
+    # 0731: the budget tail cannot pay its 16384-row peak. That boot is not a
+    # smaller KV cache any more; the step's charge is named where it fails.
+    with pytest.raises(ValueError, match="Nothing is left for the KV cache") as starved:
+        measure_kv_cache_bytes(
+            init_free_memory=round(15.02 * GIB),
+            free_memory=round(3.50 * GIB),
+            committed_bytes=round(0.01 * GIB),
+            requested_memory=round(14.74 * GIB),
+            transient_peak_bytes=round(4.64 * GIB),
+            torch_reserve_growth_bytes=0,
+            non_torch_growth_bytes=round(3.43 * GIB),
+        )
+    assert "charged 4.64 GiB" in str(starved.value), str(starved.value)
 
 
 def test_the_card_peak_joins_the_headroom_max(monkeypatch):
