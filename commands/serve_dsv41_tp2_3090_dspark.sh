@@ -33,8 +33,8 @@ LK_POOL_NO_STAGE=0 \
 LK_POOL_LOG=0 \
 VLLM_SERVER_DEV_MODE=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
-vllm serve ~/Models/DeepSeek-V4.1-Flash-1017 \
-  --served-model-name DeepSeek-V4.1-Flash-1017 \
+vllm serve ~/Models/DeepSeek-V4.1-Flash-1214 \
+  --served-model-name DeepSeek-V4.1-Flash-1214 \
   --host 0.0.0.0 \
   --port "${PORT:-8070}" \
   --trust-remote-code \
