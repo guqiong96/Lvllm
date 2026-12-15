@@ -437,10 +437,10 @@ class RoutedExperts(PluggableLayer):
         self.has_gate_proj = self.moe_config.is_act_and_mul
         self.tp_size = self.moe_config.moe_parallel_config.tp_size
         self.tp_rank = self.moe_config.tp_rank
-        from vllm.distributed import get_ep_group
-        self.ep_group = get_ep_group()
-        self.ep_size = self.ep_group.world_size
-        self.ep_rank = self.ep_group.rank_in_group
+        # EP geometry comes from the MoE parallel config, the same source the EP
+        # group is built from; asking the group here would need it to exist.
+        self.ep_size = self.moe_config.moe_parallel_config.ep_size
+        self.ep_rank = self.moe_config.moe_parallel_config.ep_rank
         
         self.max_num_seqs = self._get_max_num_seqs(vllm_config)
         
