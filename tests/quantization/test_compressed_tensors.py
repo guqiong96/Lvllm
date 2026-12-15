@@ -1337,8 +1337,12 @@ def test_compressed_tensors_mxfp4_cpu_resident_experts(monkeypatch):
 
 @pytest.mark.parametrize("use_cutlass_mxfp4", [False, True])
 def test_compressed_tensors_mxfp4_forwards_swiglu_params(use_cutlass_mxfp4):
+    from vllm.model_executor.layers.fused_moe.activation import (
+        ApplyMoEActivationConfig,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
+        _resolve_activation_key,
     )
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_mxfp4 import (  # noqa: E501
         CompressedTensorsW4A4Mxfp4MoEMethod,
@@ -1347,18 +1351,24 @@ def test_compressed_tensors_mxfp4_forwards_swiglu_params(use_cutlass_mxfp4):
     method = object.__new__(CompressedTensorsW4A4Mxfp4MoEMethod)
     method.use_cutlass_mxfp4 = use_cutlass_mxfp4
     method.mxfp4_backend = Mxfp4MoeBackend.MARLIN
+    # object.__new__ skips __init__, where the activation key is resolved.
+    method.activation_key = _resolve_activation_key(None)
     method.moe = Mock(swiglu_alpha=1.702, swiglu_beta=1.0, swiglu_limit=7.0)
     layer = Mock(
         w13_weight_scale=torch.ones(1),
         w2_weight_scale=torch.ones(1),
+        swiglu_limit=7.0,
     )
 
     config = method.get_fused_moe_quant_config(layer)
 
     assert config is not None
-    assert config.gemm1_alpha == 1.702
-    assert config.gemm1_beta == 1.0
-    assert config.gemm1_clamp_limit == 7.0
+    # The quant config carries the clamp; alpha and beta resolve in
+    # ApplyMoEActivationConfig, the one place experts read them.
+    apply_cfg = ApplyMoEActivationConfig.from_configs(method.moe, config)
+    assert apply_cfg.alpha == 1.702
+    assert apply_cfg.beta == 1.0
+    assert apply_cfg.clamp_limit == 7.0
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA MXFP4")
