@@ -428,11 +428,10 @@ def compute_prompt_logprobs_with_chunking(
                     f"bad_rows={_bad.any(dim=-1).nonzero().flatten()[:4].tolist()}",
                     flush=True,
                 )
-        requested_num = (
-            prompt_logits.shape[-1]
-            if num_prompt_logprobs == -1
-            else num_prompt_logprobs
-        )
+        vocab_size = prompt_logits.shape[-1]
+        requested_num = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+        # One byte budget, one home: the same TOPK_MAX_BYTES that sizes the
+        # chunk rows, divided by the columns a topk call actually returns.
         rows_per_topk = max(
             1,
             TOPK_MAX_BYTES // ((requested_num + 1) * prompt_logits.element_size()),
@@ -441,9 +440,18 @@ def compute_prompt_logprobs_with_chunking(
             logits = prompt_logits[block_start : block_start + rows_per_topk]
             num_logits = len(logits)
             rows = slice(start_idx + block_start, start_idx + block_start + num_logits)
+            tgt_token_ids = prompt_token_ids[rows]
+            oov_mask = (tgt_token_ids < 0) | (tgt_token_ids >= vocab_size)
+            # Multimodal placeholders may not belong to the output vocabulary.
             result = compute_topk_scores(
-                logits, requested_num, prompt_token_ids[rows], logits_mode=logits_mode
+                logits,
+                requested_num,
+                tgt_token_ids.clamp(0, vocab_size - 1),
+                logits_mode=logits_mode,
             )
+            result.logprob_token_ids[:, 0] = tgt_token_ids
+            result.logprobs[:, 0].masked_fill_(oov_mask, float("-inf"))
+            result.selected_token_ranks.masked_fill_(oov_mask, vocab_size + 1)
             if os.environ.get("VLLM_DEBUG_NAN_OUTPUT"):
                 _lp = result.logprobs
                 _ids = prompt_token_ids[rows]

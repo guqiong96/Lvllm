@@ -558,7 +558,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         self.indexer_rotary_emb = self.rotary_emb
         self.topk_indices_buffer = topk_indices_buffer
-        self.candidate_block_buffer = candidate_block_buffer
 
         # Register with the compilation context before indexer/compressor
         # creation so consumers can resolve their source layers through it.

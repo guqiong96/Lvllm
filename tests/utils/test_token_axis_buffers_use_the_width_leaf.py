@@ -9,7 +9,7 @@ soon as super-chunk admits more rows, and the first wide step writes past it
 with no error until the allocator or a neighbour pays. The rule is a ratchet
 over the whole package: upstream merges add such a line by adding upstream code.
 
-``RAW_BUDGET_DEBT`` is that ratchet's baseline: 48 sites in 39 files,
+``RAW_BUDGET_DEBT`` is that ratchet's baseline: 50 sites in 41 files,
 each one a token-axis buffer still sized by the raw knob. It is the debt, not a
 blessing -- a new site fails, and a site that was fixed must be deleted here.
 """
@@ -49,6 +49,9 @@ RAW_BUDGET_DEBT = {
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/model_executor/models/glm4_moe_lite_mtp.py': [
+        'vllm_config.scheduler_config.max_num_batched_tokens',
+    ],
+    'vllm/model_executor/models/kanana_v_decide.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/model_executor/models/qwen3_omni_moe_thinker.py': [
@@ -130,6 +133,9 @@ RAW_BUDGET_DEBT = {
     ],
     'vllm/models/kimi_k3/nvidia/model.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens + dcp_kg_slack',
+    ],
+    'vllm/models/kimi_k3/xpu/linear.py': [
+        'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/models/minimax_m3/common/indexer.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',

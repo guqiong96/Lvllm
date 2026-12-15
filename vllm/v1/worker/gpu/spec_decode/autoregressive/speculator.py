@@ -169,7 +169,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 mode,
             )
 
-        if self.num_speculative_steps == 1:
+        # Skip decode capture if verification is off or prefill produces the only draft.
+        if self.vllm_config.num_spec_tokens_for_verification <= 1:
             return
 
         assert self.decode_cudagraph_manager is not None
