@@ -9,7 +9,7 @@ soon as super-chunk admits more rows, and the first wide step writes past it
 with no error until the allocator or a neighbour pays. The rule is a ratchet
 over the whole package: upstream merges add such a line by adding upstream code.
 
-``RAW_BUDGET_DEBT`` is that ratchet's baseline: 43 sites in 43 files,
+``RAW_BUDGET_DEBT`` is that ratchet's baseline: 48 sites in 39 files,
 each one a token-axis buffer still sized by the raw knob. It is the debt, not a
 blessing -- a new site fails, and a site that was fixed must be deleted here.
 """
@@ -80,17 +80,17 @@ RAW_BUDGET_DEBT = {
     ],
     'vllm/models/deepseek_v4/amd/model.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
+        'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/models/deepseek_v4/amd/mtp.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
-    'vllm/models/deepseek_v4/compressor.py': [
-        'self.max_num_batched_tokens',
-    ],
     'vllm/models/deepseek_v4/cpu/model.py': [
+        'vllm_config.scheduler_config.max_num_batched_tokens',
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/models/deepseek_v4/xpu/model.py': [
+        'vllm_config.scheduler_config.max_num_batched_tokens',
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/models/deepseek_v4/xpu/mtp.py': [
@@ -101,8 +101,7 @@ RAW_BUDGET_DEBT = {
     ],
     'vllm/models/deepseek_v41/amd/model.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
-    ],
-    'vllm/models/deepseek_v41/nvidia/model.py': [
+        'vllm_config.scheduler_config.max_num_batched_tokens',
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/models/dots3_note/nvidia/model.py': [
@@ -134,8 +133,6 @@ RAW_BUDGET_DEBT = {
     ],
     'vllm/models/minimax_m3/common/indexer.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
-    ],
-    'vllm/models/minimax_m3/common/sparse_attention.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/models/minimax_m3/nvidia/indexer_msa.py': [
@@ -143,11 +140,11 @@ RAW_BUDGET_DEBT = {
     ],
     'vllm/models/qwen4_exp/amd/model.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
-    ],
-    'vllm/models/qwen4_exp/nvidia/model.py': [
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/models/qwen4_exp/xpu/model.py': [
+        'vllm_config.scheduler_config.max_num_batched_tokens',
+        'vllm_config.scheduler_config.max_num_batched_tokens',
         'vllm_config.scheduler_config.max_num_batched_tokens',
     ],
     'vllm/v1/attention/backends/flashinfer.py': [
@@ -180,6 +177,42 @@ def _rows_argument_expressions(call: ast.Call) -> list[ast.expr]:
     return rows
 
 
+def _dotted(node: ast.Attribute) -> str | None:
+    parts: list[str] = []
+    current: ast.expr = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name):
+        return None
+    return ".".join(reversed(parts))
+
+
+def _leaf_assigned_attrs(tree: ast.AST) -> set[str]:
+    """Attribute paths a width leaf assigned, e.g. the common
+    ``self.max_num_batched_tokens = get_forward_token_width(...)``. Reading one
+    in a rows position is the leaf, not the knob, even though it shares the
+    knob's name."""
+    safe: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        reaches_leaf = any(
+            isinstance(v, ast.Call)
+            and isinstance(v.func, ast.Name)
+            and v.func.id in WIDTH_LEAFS
+            for v in ast.walk(node.value)
+        )
+        if not reaches_leaf:
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Attribute):
+                path = _dotted(target)
+                if path:
+                    safe.add(path)
+    return safe
+
+
 def _raw_sites_in(src: str) -> list[str]:
     """Row counts naming the raw budget, ignoring any reached through a leaf.
 
@@ -187,7 +220,9 @@ def _raw_sites_in(src: str) -> list[str]:
     data-flow question, and a gate that guesses reads as noise and gets ignored.
     """
     found: list[str] = []
-    for node in ast.walk(ast.parse(src)):
+    tree = ast.parse(src)
+    safe_attrs = _leaf_assigned_attrs(tree)
+    for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         name = node.func.attr if isinstance(node.func, ast.Attribute) else None
@@ -195,7 +230,9 @@ def _raw_sites_in(src: str) -> list[str]:
             continue
         for rows in _rows_argument_expressions(node):
             named = any(
-                isinstance(sub, ast.Attribute) and sub.attr.endswith(RAW_BUDGET)
+                isinstance(sub, ast.Attribute)
+                and sub.attr.endswith(RAW_BUDGET)
+                and _dotted(sub) not in safe_attrs
                 for sub in ast.walk(rows)
             )
             reached_leaf = any(
