@@ -294,9 +294,13 @@ class MiniMaxM3SparseMetadataBuilder(
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        from vllm.utils.lk_moe_env import get_forward_token_width
+
         # Stable context-length buffer for the prefill metadata.
         self.context_len_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
+            get_forward_token_width(
+                vllm_config.scheduler_config.max_num_batched_tokens
+            ),
             dtype=torch.int32,
             device=device,
         )
@@ -306,8 +310,6 @@ class MiniMaxM3SparseMetadataBuilder(
         # The request itself, not the gate: the buffer is the same whatever the
         # head count, and a builder cannot see which indexer its layers picked.
         self.use_aiter_sparse_pa = _minimax_m3_aiter_sparse_pa_requested()
-        from vllm.utils.lk_moe_env import get_forward_token_width
-
         self._page16_step_rows = get_forward_token_width(
             vllm_config.scheduler_config.max_num_batched_tokens
         )

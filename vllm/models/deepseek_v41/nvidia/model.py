@@ -1014,7 +1014,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         candidate_topk_blocks = getattr(config, "candidate_topk_blocks", 0)
         if candidate_source_layer >= 0 and candidate_topk_blocks > 0:
             self.candidate_block_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                get_forward_token_width(
+                    vllm_config.scheduler_config.max_num_batched_tokens
+                ),
                 candidate_topk_blocks,
                 dtype=torch.int32,
             )

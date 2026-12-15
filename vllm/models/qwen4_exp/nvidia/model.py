@@ -1263,7 +1263,9 @@ class Qwen4ExpForConditionalGeneration(
         if self.use_deepstack:
             self.deepstack_input_embeds = [
                 torch.zeros(
-                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    get_forward_token_width(
+                        vllm_config.scheduler_config.max_num_batched_tokens
+                    ),
                     config.text_config.hidden_size,
                 )
                 for _ in range(self.deepstack_num_level)
