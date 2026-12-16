@@ -618,7 +618,13 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
-        self.graphs[desc].replay()
+        from vllm.utils.lk_moe_env import lk_pool_pump_parked, lk_pool_wait_fences
+
+        # Every full-graph replay parks the pool pump: the speculator's
+        # propose graph replays here too, not only the target graph.
+        with lk_pool_pump_parked():
+            lk_pool_wait_fences(torch.cuda.current_stream().cuda_stream)
+            self.graphs[desc].replay()
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None

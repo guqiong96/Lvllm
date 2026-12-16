@@ -467,8 +467,11 @@ class EncoderCudaGraphManager:
             output_buffer = shared_out[: output.shape[0]]
 
         graph = torch.cuda.CUDAGraph()
+        from vllm.utils.lk_moe_env import lk_pool_pump_parked
+
         with (
             torch.inference_mode(),
+            lk_pool_pump_parked(),
             torch.cuda.graph(graph, pool=self.graph_pool, stream=current_stream()),
         ):
             output = self.model.encoder_cudagraph_forward({**values}, path=path)
@@ -640,7 +643,11 @@ class EncoderCudaGraphManager:
             else:
                 self._get_padding_logic(self.config, key)(buf, src)
 
-        graph_meta.graph.replay()
+        from vllm.utils.lk_moe_env import lk_pool_pump_parked, lk_pool_wait_fences
+
+        with lk_pool_pump_parked():
+            lk_pool_wait_fences(torch.cuda.current_stream().cuda_stream)
+            graph_meta.graph.replay()
 
         self.graph_hits += num_items
         return graph_meta.output_buffer

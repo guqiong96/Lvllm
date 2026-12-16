@@ -367,5 +367,9 @@ class CUDAGraphWrapper:
         # Sync offloader before replay - ensures any external dependencies
         # from pre-capture prefetches are satisfied.
         get_offloader().sync_prev_onload()
-        entry.cudagraph.replay()
+        from vllm.utils.lk_moe_env import lk_pool_pump_parked, lk_pool_wait_fences
+
+        with lk_pool_pump_parked():
+            lk_pool_wait_fences(torch.cuda.current_stream().cuda_stream)
+            entry.cudagraph.replay()
         return entry.output

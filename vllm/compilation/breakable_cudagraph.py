@@ -435,5 +435,9 @@ class BreakableCUDAGraphWrapper:
         # dependencies from pre-capture prefetches are satisfied.
         get_offloader().sync_prev_onload()
         assert entry.capture is not None
-        entry.capture.replay()
+        from vllm.utils.lk_moe_env import lk_pool_pump_parked, lk_pool_wait_fences
+
+        with lk_pool_pump_parked():
+            lk_pool_wait_fences(torch.cuda.current_stream().cuda_stream)
+            entry.capture.replay()
         return entry.output

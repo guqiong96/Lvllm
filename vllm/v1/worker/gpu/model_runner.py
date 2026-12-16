@@ -2652,14 +2652,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            from vllm.utils.lk_moe_env import (
-                lk_pool_pump_parked,
-                lk_pool_wait_fences,
-            )
-
-            with lk_pool_pump_parked():
-                lk_pool_wait_fences(torch.cuda.current_stream().cuda_stream)
-                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
