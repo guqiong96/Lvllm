@@ -28,6 +28,8 @@ from vllm.utils import lk_moe_env
 
 MAIN = "language_model.model.layers.{i}.mlp.experts"
 DRAFT = "mtp.layers.{i}.mlp.experts"
+# dsv4.1-flash dspark: the draft continues the main numbering (main 0..39).
+DSPARK_DRAFT = "model.layers.{i}.ffn.experts"
 
 # qwen38: main 0..47, draft continues at 48.
 DRAFT_ID = 48
@@ -68,17 +70,21 @@ def recipe(monkeypatch):
         list(lk_moe_env._pool_draft_layers),
         dict(lk_moe_env._pool_ids),
         lk_moe_env._spec_draft_moe_layers,
+        dict(lk_moe_env._resolved_model_types),
     )
     lk_moe_env._pool_main_layers.clear()
     lk_moe_env._pool_draft_layers.clear()
     lk_moe_env._pool_ids.clear()
     lk_moe_env._spec_draft_moe_layers = 0
+    lk_moe_env._resolved_model_types.clear()
     yield
     lk_moe_env._pool_main_layers[:] = saved[0]
     lk_moe_env._pool_draft_layers[:] = saved[1]
     lk_moe_env._pool_ids.clear()
     lk_moe_env._pool_ids.update(saved[2])
     lk_moe_env._spec_draft_moe_layers = saved[3]
+    lk_moe_env._resolved_model_types.clear()
+    lk_moe_env._resolved_model_types.update(saved[4])
 
 
 def test_every_field_lvllm_writes_exists_on_the_installed_cfg():
@@ -326,3 +332,35 @@ def test_the_census_covers_every_id_any_layer_can_claim():
     lk_moe_env.regist_lk_pool_member(draft, "mtp")
     claimed = max(lk_moe_env.lk_pool_id(n) for n in lk_moe_env._pool_ids)
     assert lk_moe_env.get_pool_member_layers() > claimed
+
+
+def test_a_dspark_draft_continuing_the_main_numbering_is_a_draft():
+    """dsv4.1-flash names its three draft layers model.layers.40..42, so the
+    name alone reads "main" and the boot booked them as main members.  Mimic
+    the build path: the role is resolved while the head's build tag is live."""
+    from vllm.compilation.backends import set_model_tag
+
+    for i in range(40):
+        lk_moe_env.regist_lk_pool_member(MAIN.format(i=i), "main")
+    with set_model_tag("dspark_head"):
+        built = [
+            lk_moe_env.get_model_type_from_layer_name(DSPARK_DRAFT.format(i=40 + j))
+            for j in range(3)
+        ]
+    for j, model_type in enumerate(built):
+        lk_moe_env.regist_lk_pool_member(DSPARK_DRAFT.format(i=40 + j), model_type)
+    assert built == ["dspark"] * 3
+    assert len(lk_moe_env._pool_main_layers) == 40
+    assert len(lk_moe_env._pool_draft_layers) == 3
+    # The weight path asks after the tag is gone and must get the build answer
+    # back; a fresh name-only read would make is_draft False again.
+    cfg = lk_moe.MOEConfigV2()
+    lk_moe_env.fill_lk_moe_config(cfg, DSPARK_DRAFT.format(i=41))
+    assert cfg.is_draft is True and cfg.pool_cache is True
+    assert cfg.pool_member_layers == 43
+    # Control: the tag confers draft status, not the name shape -- the same
+    # name pattern read without a head build still resolves main.
+    assert (
+        lk_moe_env.get_model_type_from_layer_name(DSPARK_DRAFT.format(i=17))
+        == "main"
+    )

@@ -792,14 +792,37 @@ def reset_lk_moe_gpu_prefill_override() -> None:
     _gpu_prefill_min_tokens_override = None
 
 
+# A speculator head builds its draft inside this tag, and a dspark draft reuses
+# the main numbering (model.layers.40+), so there its name alone reads "main".
+_DRAFT_HEAD_MODEL_TAGS = {
+    "dspark_head": "dspark",
+    "dflash_head": "dspark",
+    "eagle_head": "mtp",
+    "lilicorr_head": "mtp",
+}
+
+# The first resolution happens at build time, where the head tag is live; the
+# weight paths and pool registrations ask later, when only the name is left.
+_resolved_model_types: dict[str, str] = {}
+
+
 def get_model_type_from_layer_name(layer_name: str) -> str:
-    if not layer_name:
+    lid = str(layer_name)
+    known = _resolved_model_types.get(lid)
+    if known is not None:
+        return known
+    if not lid:
         return "main"
-    if layer_name.startswith("stages."):
-        return "dspark"
-    if layer_name.startswith("mtp.") or ".mtp." in layer_name:
-        return "mtp"
-    return "main"
+    if lid.startswith("stages."):
+        model_type = "dspark"
+    elif lid.startswith("mtp.") or ".mtp." in lid:
+        model_type = "mtp"
+    else:
+        from vllm.compilation import backends
+
+        model_type = _DRAFT_HEAD_MODEL_TAGS.get(backends.model_tag, "main")
+    _resolved_model_types[lid] = model_type
+    return model_type
 
 
 def is_lk_moe_mtp_layer(layer_name: str) -> bool:

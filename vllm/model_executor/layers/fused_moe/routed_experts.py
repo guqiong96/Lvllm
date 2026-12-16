@@ -465,12 +465,13 @@ class RoutedExperts(PluggableLayer):
         self.max_num_group_batch_size = self.get_max_num_group_batch_size()
         self.use_gpu_prefill = is_lk_moe_use_gpu_prefill()
         self._gpu_prefill_driver = None
+        # Resolve the role HERE, while a head's build tag is live: a resident
+        # draft registers nothing later, but is still asked its role later.
+        self.model_type = get_model_type_from_layer_name(self.layer_name)
         # Pool membership: claim the census cell before anything asks whether this
         # layer is a member, and before fill_lk_moe_config reads lk_pool_id() back.
         if is_lk_pool_enabled() and not self.is_gpu_resident_layer:
-            regist_lk_pool_member(
-                self.layer_name, get_model_type_from_layer_name(self.layer_name)
-            )
+            regist_lk_pool_member(self.layer_name, self.model_type)
         # Expert-pool decode GPU half (main layers only; draft stays CPU).
         self.is_pool_layer = is_lk_pool_layer(self.layer_name)
         self.pool_decode = is_lk_pool_decode_enabled() and self.is_pool_layer
