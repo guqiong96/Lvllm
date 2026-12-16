@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from vllm.utils import vram_contract, vram_ledger
 
@@ -23,8 +24,14 @@ BASELINE = GIB // 4
 
 RESIDENT = re.compile(
     r"resident=(?P<resident>[\d.]+) = weights=(?P<weights>[\d.]+)"
-    r" \+ torch_other=(?P<other>[\d.]+) \+ external=(?P<external>[\d.]+)"
+    r" \+ torch_other=(?P<other>[\d.]+)"
+    r" \+ allocator_cached=(?P<cached>[\d.]+)"
+    r" \+ external=(?P<external>[\d.]+)"
     r" \+ undeclared=(?P<undeclared>-?[\d.]+)"
+)
+COUNTERS = re.compile(
+    r"allocator retried (?P<retries>\d+) allocations"
+    r" and recovered from (?P<ooms>\d+) out-of-memory"
 )
 SPEND = re.compile(
     r"headroom=(?P<headroom>[\d.]+) \(observed=(?P<observed>[\d.]+)"
@@ -86,6 +93,9 @@ def _boot(
     card_peak=None,
     growth_beyond_weights=0,
     declared_terms=None,
+    cached=0,
+    retries=0,
+    ooms=0,
 ):
     """One boot, with headroom combined the way the worker combines it."""
     promised = GIB if declared is None else declared
@@ -98,6 +108,9 @@ def _boot(
         resident=resident,
         weights=weights,
         external=external,
+        allocator_cached=cached,
+        alloc_retries=retries,
+        ooms=ooms,
         transient_headroom=max(headroom, card, promised),
         observed_headroom=headroom,
         card_peak_bytes=card,
@@ -113,9 +126,12 @@ def _boot(
 
 
 def _shown(out: str) -> dict[str, float]:
-    assert RESIDENT.search(out) and SPEND.search(out) and BUDGET.search(out), out
+    assert (
+        RESIDENT.search(out) and SPEND.search(out) and BUDGET.search(out)
+        and COUNTERS.search(out)
+    ), out
     terms: dict[str, float] = {}
-    for pattern in (RESIDENT, SPEND, BUDGET):
+    for pattern in (RESIDENT, SPEND, BUDGET, COUNTERS):
         terms.update({k: float(v) for k, v in pattern.search(out).groupdict().items()})
     return terms
 
@@ -133,7 +149,11 @@ def test_the_decomposition_sums_to_resident_and_the_budget(ledger_on, capsys):
     )
     shown = _shown(out)
     assert (
-        shown["weights"] + shown["other"] + shown["external"] + shown["undeclared"]
+        shown["weights"]
+        + shown["other"]
+        + shown["cached"]
+        + shown["external"]
+        + shown["undeclared"]
         == pytest.approx(shown["resident"], abs=0.02)
     )
     assert (
@@ -143,7 +163,7 @@ def test_the_decomposition_sums_to_resident_and_the_budget(ledger_on, capsys):
 
 
 def test_a_term_the_engine_never_named_is_reported_not_hidden(ledger_on, walks, capsys):
-    """2 GiB of allocator reservation is held memory, not a bigger KV budget."""
+    """2 GiB the counters explain neither way is held memory, not more KV."""
     out = _boot(
         ledger_on,
         capsys,
@@ -157,6 +177,88 @@ def test_a_term_the_engine_never_named_is_reported_not_hidden(ledger_on, walks, 
     assert _shown(out)["undeclared"] == pytest.approx(2.0, abs=0.01)
     assert "on the card that no term names" in out
     assert walks, "an unknown this big must name its owner"
+
+
+def test_the_allocator_cache_is_its_own_term_not_the_unknown(ledger_on, walks, capsys):
+    """Segments torch holds for reuse are named; the leftover stays empty.
+
+    Charging them to the leftover would call reuse "held memory" on every healthy
+    boot and still leave no line for bytes nothing explains.
+    """
+    out = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=13 * GIB,
+        weights=4 * GIB,
+        external=3 * GIB,
+        headroom=GIB,
+        growth_beyond_weights=3 * GIB,
+        cached=3 * GIB,
+    )
+    shown = _shown(out)
+    assert shown["cached"] == pytest.approx(3.0, abs=0.01)
+    assert shown["undeclared"] == pytest.approx(0.0, abs=0.01)
+    assert "no term names" not in out
+    assert not walks, "reuse is not an unknown; it must not cost a gc walk"
+
+
+def test_a_boot_that_never_retried_says_zero(ledger_on, capsys):
+    out = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=4 * GIB,
+        headroom=GIB,
+    )
+    assert (_shown(out)["retries"], _shown(out)["ooms"]) == (0.0, 0.0)
+
+
+def test_a_fuller_budget_shows_up_as_retries_not_as_a_smaller_cache(
+    ledger_on, capsys
+):
+    """An allocator that had to retry is the budget being full; say the count."""
+    out = _boot(
+        ledger_on,
+        capsys,
+        budget=14 * GIB,
+        resident=8 * GIB,
+        weights=4 * GIB,
+        external=4 * GIB,
+        headroom=GIB,
+        retries=3,
+        ooms=1,
+    )
+    assert (_shown(out)["retries"], _shown(out)["ooms"]) == (3.0, 1.0)
+
+
+def test_the_counters_are_the_window_and_not_the_process_total(capsys):
+    """A diff of two snapshots reports what this boot did, not all-time totals."""
+    from vllm.utils.mem_utils import MemorySnapshot
+
+    device = torch.device("cpu")
+    late = MemorySnapshot(
+        device=device,
+        auto_measure=False,
+        torch_allocated=6 * GIB,
+        torch_memory=9 * GIB,
+        alloc_retries=5,
+        ooms=2,
+    )
+    early = MemorySnapshot(
+        device=device,
+        auto_measure=False,
+        torch_allocated=2 * GIB,
+        torch_memory=2 * GIB,
+        alloc_retries=2,
+        ooms=1,
+    )
+    window = late - early
+    # (9-6) - (2-2): the segments this window took and kept, not what torch holds.
+    assert window.allocator_cached == 3 * GIB
+    assert (window.alloc_retries, window.ooms) == (3, 1)
 
 
 def test_a_small_unknown_does_not_cost_a_heap_walk(ledger_on, walks, capsys):
@@ -306,6 +408,9 @@ def test_headroom_below_the_terms_it_takes_the_larger_of_is_a_bug(ledger_on, cap
             resident=8 * GIB,
             weights=4 * GIB,
             external=3 * GIB + MIB,
+            allocator_cached=0,
+            alloc_retries=0,
+            ooms=0,
             transient_headroom=GIB,
             observed_headroom=GIB,
             card_peak_bytes=GIB,

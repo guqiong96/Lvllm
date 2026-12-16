@@ -81,14 +81,17 @@ def torch_other(live_now: float, live_baseline: float, weights: int) -> int:
     return int(live_now - live_baseline) - weights
 
 
-def undeclared(resident: int, weights: int, other: int, external: int) -> int:
+def undeclared(
+    resident: int, weights: int, other: int, external: int, cached: int
+) -> int:
     """The one unknown this account allows, and it is asserted small.
 
     ``resident`` is what one free-memory window lost, so whatever its terms do
     not name is reservation the engine never asked for -- allocator fragments or
-    pool mappings.  It is reported as its own term and never folded into KV.
+    pool mappings.  It is reported as its own term and never folded into KV; the
+    segments torch keeps for reuse are ``cached``, read, so they cannot land here.
     """
-    return resident - weights - other - external
+    return resident - weights - other - external - cached
 
 
 def boot(
@@ -100,6 +103,9 @@ def boot(
     resident: int,
     weights: int,
     external: int,
+    allocator_cached: int,
+    alloc_retries: int,
+    ooms: int,
     transient_headroom: int,
     observed_headroom: int,
     card_peak_bytes: int,
@@ -122,13 +128,20 @@ def boot(
     if not enabled():
         return
     other = torch_other(live_now, live_baseline, weights)
-    unknown = undeclared(resident, weights, other, external)
+    unknown = undeclared(resident, weights, other, external, allocator_cached)
     paid = resident + transient_headroom + cudagraphs
     print(
         f"[vram] boot r{rank}: total={_gib(total)} util={util:.3f} "
         f"budget={_gib(budget)} | resident={_gib(resident)} = "
         f"weights={_gib(weights)} + torch_other={_gib(other)} + "
+        f"allocator_cached={_gib(allocator_cached)} + "
         f"external={_gib(external)} + undeclared={_gib(unknown)}",
+        flush=True,
+    )
+    print(
+        f"[vram] boot r{rank}: allocator retried {alloc_retries} allocations and "
+        f"recovered from {ooms} out-of-memory; either above zero is a budget that "
+        f"is full, not a leak",
         flush=True,
     )
     print(

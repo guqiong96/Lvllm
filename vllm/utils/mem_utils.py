@@ -136,6 +136,9 @@ class MemorySnapshot:
     cuda_memory: int = 0
     torch_memory: int = 0
     non_torch_memory: int = 0
+    # Cumulative allocator counters, so only a diff of them describes one window.
+    alloc_retries: int = 0
+    ooms: int = 0
     timestamp: float = 0.0
 
     device: torch.types.Device = None
@@ -163,6 +166,8 @@ class MemorySnapshot:
         stats = torch.accelerator.memory_stats(device)
         self.torch_peak = stats.get("allocated_bytes.all.peak", 0)
         self.torch_allocated = stats.get("allocated_bytes.all.current", 0)
+        self.alloc_retries = stats.get("num_alloc_retries", 0)
+        self.ooms = stats.get("num_ooms", 0)
 
         self.free_memory, self.total_memory = device_memory_info(device)
 
@@ -175,6 +180,15 @@ class MemorySnapshot:
 
         self.non_torch_memory = self.cuda_memory - self.torch_memory
         self.timestamp = time.time()
+
+    @property
+    def allocator_cached(self) -> int:
+        """Segments torch took from CUDA and holds for reuse: reserved minus live.
+
+        Read, not subtracted from the card's window, or a cache segment would be
+        charged to whatever the account still had left over.
+        """
+        return self.torch_memory - self.torch_allocated
 
     def __sub__(self, other: "MemorySnapshot") -> "MemorySnapshot":
         if self.device_ != other.device_:
@@ -191,6 +205,8 @@ class MemorySnapshot:
             cuda_memory=self.cuda_memory - other.cuda_memory,
             torch_memory=self.torch_memory - other.torch_memory,
             non_torch_memory=self.non_torch_memory - other.non_torch_memory,
+            alloc_retries=self.alloc_retries - other.alloc_retries,
+            ooms=self.ooms - other.ooms,
             timestamp=self.timestamp - other.timestamp,
             device=self.device_,
             auto_measure=False,
@@ -219,6 +235,9 @@ class MemoryProfilingResult:
     non_kv_cache_memory: int = 0
     torch_peak_increase: int = 0
     non_torch_increase: int = 0
+    allocator_cached_increase: int = 0
+    alloc_retries: int = 0
+    ooms: int = 0
     total_consumed: int = 0
     transient_peak_headroom: int = 0
     weights_memory: int = 0
@@ -365,6 +384,9 @@ def memory_profiling(
     diff_from_create = result.after_profile - result.before_create
     result.torch_peak_increase = diff_profile.torch_peak
     result.non_torch_increase = diff_from_create.non_torch_memory
+    result.allocator_cached_increase = diff_from_create.allocator_cached
+    result.alloc_retries = diff_from_create.alloc_retries
+    result.ooms = diff_from_create.ooms
     result.profile_time = diff_profile.timestamp
 
     # Measure total consumption via mem_get_info() instead of
