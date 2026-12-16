@@ -2448,6 +2448,19 @@ class RoutedExperts(PluggableLayer):
                     requires_grad=False
                 ).contiguous()
                  
+    @staticmethod
+    def _pool_shared_grow(name, shape, dev, fill=0.0, dtype=torch.float32):
+        """Grow (never shrink) one shared buffer: every pooled layer reads it
+        back with ITS OWN geometry, so every dimension is checked and only
+        raised."""
+        cur = getattr(RoutedExperts, name, None)
+        if cur is not None and all(c >= n for c, n in zip(cur.shape, shape)):
+            return
+        new = torch.zeros(shape, dtype=dtype, device=dev)
+        if fill:
+            new.fill_(fill)
+        setattr(RoutedExperts, name, new)
+
     def _init_pool_decode(self):
         info = self.lk_moe.pool_layer_info()
         gds = self.lk_moe.pool_gds()
@@ -2484,40 +2497,32 @@ class RoutedExperts(PluggableLayer):
         KS = total_iters // NGK
         # The host half stages a row in these chunks only if it is told them.
         lk_moe.set_row_contract(*lk_row_contract(NGK, KS))
-        # Sized ONCE from the concurrency limit: every decode batch is covered
-        # by construction, no runtime growth path.
+        # Sized from the concurrency limit, and shared by every pooled layer:
+        # a later layer may raise any dimension, nobody may lower one.
         cap = max(1, self.max_running_requests)
         rpt0 = self.speculative_num_draft_tokens
         mult = rpt0 if (get_verify_resident() and rpt0 > 1) else 1
         RoutedExperts._pool_verify_rows_mult = max(
             RoutedExperts._pool_verify_rows_mult, mult)
         rows = cap * k * RoutedExperts._pool_verify_rows_mult
+        gout_rows = cap * RoutedExperts._pool_verify_rows_mult
         dev = torch.cuda.current_device()
-        if not hasattr(RoutedExperts, "pool_hbuf"):
+        if not hasattr(RoutedExperts, "pool_stream"):
             RoutedExperts._pool_k = k
             RoutedExperts._pool_decode_cap = cap
-            RoutedExperts.pool_hbuf = torch.zeros(
-                (rows, 2 * I), dtype=torch.float32, device=dev)
-            RoutedExperts.pool_gout = torch.zeros(
-                (cap * RoutedExperts._pool_verify_rows_mult, H),
-                dtype=torch.float32, device=dev)
-            if lk_lane_join():
-                RoutedExperts.pool_gout_lane = torch.zeros(
-                    (cap * RoutedExperts._pool_verify_rows_mult, H),
-                    dtype=torch.float64, device=dev)
-            RoutedExperts.pool_slot_tab = torch.full(
-                (rows,), -1, dtype=torch.int32, device=dev)
-            RoutedExperts.pool_gathered_ids = torch.zeros(
-                (rows,), dtype=torch.int32, device=dev)
-            RoutedExperts.pool_gathered_weights = torch.zeros(
-                (rows,), dtype=torch.float32, device=dev)
             RoutedExperts.pool_stream = torch.cuda.Stream()
-        if (not hasattr(RoutedExperts, "pool_hpart")
-                or RoutedExperts.pool_hpart.shape != (NGK, rows, 2 * I)):
-            RoutedExperts.pool_hpart = torch.zeros(
-                (NGK, rows, 2 * I), dtype=torch.float32, device=dev)
-            RoutedExperts.pool_gout_part = torch.zeros(
-                (rows, H), dtype=torch.float32, device=dev)
+        RoutedExperts._pool_shared_grow("pool_hbuf", (rows, 2 * I), dev)
+        RoutedExperts._pool_shared_grow("pool_gout", (gout_rows, H), dev)
+        if lk_lane_join():
+            RoutedExperts._pool_shared_grow("pool_gout_lane", (gout_rows, H),
+                                            dev, dtype=torch.float64)
+        RoutedExperts._pool_shared_grow("pool_hpart", (NGK, rows, 2 * I), dev)
+        RoutedExperts._pool_shared_grow("pool_gout_part", (rows, H), dev)
+        RoutedExperts._pool_shared_grow("pool_slot_tab", (rows,), dev,
+                                        fill=-1, dtype=torch.int32)
+        RoutedExperts._pool_shared_grow("pool_gathered_ids", (rows,), dev,
+                                        dtype=torch.int32)
+        RoutedExperts._pool_shared_grow("pool_gathered_weights", (rows,), dev)
         self._pool_layer_info = dict(
             layer=info["layer"],
             snapshot_addr=info["snapshot_addr"],

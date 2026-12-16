@@ -101,23 +101,28 @@ def test_the_decode_joins_the_lanes_instead_of_adding_rounded_halves():
 
 def test_the_join_is_launched_with_both_lanes_of_the_right_width():
     """Both lanes are fp64 and live where the fp32 rows they belong to live."""
-    for fn, lane, sibling in (("_initialize_cuda_graph_buffers",
-                               "output_gpu_lane", "output_gpu"),
-                              ("_init_pool_decode", "pool_gout_lane",
-                               "pool_gout")):
-        body = _body(fn)
-        text = ast.unparse(body)
-        lane_allocs = _assignments(body, lane)
-        assert lane_allocs, f"{fn} never allocates {lane}"
-        assert "torch.float64" in lane_allocs[0], f"{lane} is not the fp64 lane"
-        assert _assignments(body, sibling), (
-            f"{fn} allocates {lane} but not the {sibling} it belongs to")
-        # The lane follows its rows: same leading dimensions in the shape.
-        lane_shape = lane_allocs[0].split("torch.zeros", 1)[1].split(")")[0]
-        sibling_shape = _assignments(body, sibling)[0].split(
-            "torch.zeros", 1)[1].split(")")[0]
-        assert lane_shape == sibling_shape, (lane_shape, sibling_shape)
-        assert f"RoutedExperts.{lane}" in text
+    body = _body("_initialize_cuda_graph_buffers")
+    lane_allocs = _assignments(body, "output_gpu_lane")
+    assert lane_allocs, "_initialize_cuda_graph_buffers never allocates it"
+    assert "torch.float64" in lane_allocs[0], "output_gpu_lane is not the fp64"
+    assert _assignments(body, "output_gpu")
+    lane_shape = lane_allocs[0].split("torch.zeros", 1)[1].split(")")[0]
+    sibling_shape = _assignments(body, "output_gpu")[0].split(
+        "torch.zeros", 1)[1].split(")")[0]
+    assert lane_shape == sibling_shape, (lane_shape, sibling_shape)
+    # The device lane is a shared buffer now: it follows pool_gout's shape
+    # through the grow rule, and only pool_gout's row count.
+    pool = _body("_init_pool_decode")
+    grows = {c.args[0].value: c
+             for c in ast.walk(pool)
+             if isinstance(c, ast.Call) and c.args
+             and isinstance(c.args[0], ast.Constant)
+             and isinstance(c.args[0].value, str)}
+    assert {"pool_gout", "pool_gout_lane"} <= set(grows)
+    gout, lane = grows["pool_gout"], grows["pool_gout_lane"]
+    assert ast.unparse(gout.args[1]) == ast.unparse(lane.args[1])
+    lane_dtype = [k for k in lane.keywords if k.arg == "dtype"]
+    assert lane_dtype and "float64" in ast.unparse(lane_dtype[0].value)
 
 
 def test_the_host_half_is_told_where_to_put_its_residual():
