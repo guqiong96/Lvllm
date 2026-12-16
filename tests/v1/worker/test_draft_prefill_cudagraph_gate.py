@@ -1,37 +1,51 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The draft's prefill CUDA graph must follow the configured prefill mode.
+"""Only the lk_moe GPU-prefill tier stays out of graph capture.
 
-Every 5060 Ti recipe ships ``cudagraph_mode = FULL_DECODE_ONLY`` = ``(FULL,
-NONE)``: decode graphs on, prefill graphs off. The speculator captured its
-prefill/extend graph unconditionally anyway, and in that capture the lk_moe
-GPU-prefill tier refuses to run (``should_use_gpu_prefill`` returns False while
-capturing), so the wide prefill fell back to the CPU expert tier *inside* the
-capture: host<->device traffic and synchronises while the peer rank was already
-at the custom-all-reduce capture collective. Measured 2026-11-11 on 2x5060 Ti:
-one card at 100%, the other at 0%, both ranks stuck for 13 minutes.
+The drafter's own passes take graphs the way the configured decode mode asks; a
+frozen GPU-prefill chunk, which registers host-side staging work, must not open
+inside a capture. Measured 2026-11-11 on 2x5060 Ti: a wide prefill captured that
+way left one card at 100% and the other at 0% for 13 minutes.
 """
 
-from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
-    captures_draft_prefill,
-)
+from contextlib import contextmanager
+
+import pytest
+import torch
+
+from vllm.utils import lk_moe_env
 
 
-def test_decode_only_does_not_capture_a_prefill_graph():
-    # (FULL, NONE): decode graphs only. This is what every recipe ships.
-    assert not captures_draft_prefill(CUDAGraphMode.FULL_DECODE_ONLY)
-    assert not captures_draft_prefill(CUDAGraphMode.NONE)
+@pytest.fixture
+def gpu_prefill_tier(monkeypatch):
+    """Pretend the GPU-prefill tier is on, and record every window it opened."""
+    opened = []
+
+    @contextmanager
+    def frozen_chunk(stream=None):
+        opened.append(torch.cuda.is_current_stream_capturing())
+        yield
+
+    monkeypatch.setattr(
+        lk_moe_env, "get_lk_moe_config", lambda: type("C", (), {"gpu_prefill_enabled": True})
+    )
+    import lk_moe.prefill_cutlass as cutlass
+
+    monkeypatch.setattr(cutlass, "frozen_chunk", frozen_chunk)
+    return opened
 
 
-def test_piecewise_still_counts_as_a_prefill_graph():
-    # Control: PIECEWISE captures prefill pieces, so the draft graph must stay.
-    # Without this, the gate would just be "never capture".
-    assert captures_draft_prefill(CUDAGraphMode.PIECEWISE)
+def test_a_frozen_chunk_opens_for_a_prefill_forward(gpu_prefill_tier):
+    with lk_moe_env.lk_prefill_frozen_chunk():
+        pass
+
+    assert gpu_prefill_tier == [False]
 
 
-def test_full_and_piecewise_modes_still_capture():
-    # Control: the gate must not disable the capture where the mode asks for a
-    # prefill graph, otherwise this would just be "capture nothing".
-    assert captures_draft_prefill(CUDAGraphMode.FULL)
-    assert captures_draft_prefill(CUDAGraphMode.FULL_AND_PIECEWISE)
+def test_a_frozen_chunk_stays_out_of_a_graph_capture(gpu_prefill_tier, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert torch.cuda.is_current_stream_capturing()
+    with lk_moe_env.lk_prefill_frozen_chunk():
+        pass
+
+    assert gpu_prefill_tier == []

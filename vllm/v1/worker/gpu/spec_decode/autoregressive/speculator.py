@@ -21,25 +21,6 @@ from vllm.v1.worker.utils import AttentionGroup
 logger = init_logger(__name__)
 
 
-def captures_draft_prefill(cudagraph_mode: CUDAGraphMode) -> bool:
-    """Whether the draft's prefill/extend pass gets its own CUDA graph.
-
-    Prefill graphs are off in every recipe we ship (see
-    ``memory/shared/prefill_cuda_graph.md`` in the memory system), and capturing
-    one is worse than useless here: the lk_moe GPU-prefill tier refuses to run
-    inside a capture (``routed_experts.should_use_gpu_prefill`` returns False),
-    so every MoE layer of the wide prefill falls back to the CPU tier *inside*
-    the capture -- queueing host<->device traffic and synchronising while the
-    peer rank has already arrived at the custom-all-reduce capture collective.
-    Measured 2026-11-11 on 2x5060 Ti: one card at 100%, the other at 0%, both
-    ranks stuck for 13 minutes in a warmup-time capture.
-
-    The draft's prefill graph is governed by the mixed/prefill mode, not the
-    decode mode: ``FULL_DECODE_ONLY`` is ``(FULL, NONE)``.
-    """
-    return cudagraph_mode.mixed_mode() != CUDAGraphMode.NONE
-
-
 class AutoRegressiveSpeculator(DraftModelSpeculator):
     """Shared CUDA graph and decode loop for autoregressive speculators."""
 
@@ -143,31 +124,22 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self.current_draft_step.zero_()
 
         assert self.prefill_cudagraph_manager is not None
-        mode = self.vllm_config.compilation_config.cudagraph_mode
-        if captures_draft_prefill(mode):
-            if self.prefill_cudagraph_manager.use_breakable_cg:
-                self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
+        if self.prefill_cudagraph_manager.use_breakable_cg:
+            self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
-            input_buffers, attn_groups = self._prefill_capture_inputs()
-            self.on_prefill_begin(self.max_num_reqs)
-            self.prefill_cudagraph_manager.capture(
-                self._prefill,
-                self.model_state,
-                input_buffers,
-                self.block_tables,
-                attn_groups,
-                self.kv_cache_config,
-                progress_bar_desc="Capturing prefill CUDA graphs",
-                slot_mappings_buffer=self._prefill_capture_slot_mappings(),
-            )
-            self.on_prefill_end(self.max_num_reqs)
-        else:
-            logger.info_once(
-                "Draft prefill CUDA graph skipped: cudagraph_mode=%s runs "
-                "prefill eagerly (lk_moe's GPU tier cannot run inside a "
-                "capture).",
-                mode,
-            )
+        input_buffers, attn_groups = self._prefill_capture_inputs()
+        self.on_prefill_begin(self.max_num_reqs)
+        self.prefill_cudagraph_manager.capture(
+            self._prefill,
+            self.model_state,
+            input_buffers,
+            self.block_tables,
+            attn_groups,
+            self.kv_cache_config,
+            progress_bar_desc="Capturing prefill CUDA graphs",
+            slot_mappings_buffer=self._prefill_capture_slot_mappings(),
+        )
+        self.on_prefill_end(self.max_num_reqs)
 
         # Skip decode capture if verification is off or prefill produces the only draft.
         if self.vllm_config.num_spec_tokens_for_verification <= 1:

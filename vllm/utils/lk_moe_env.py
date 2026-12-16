@@ -22,6 +22,8 @@ import dataclasses
 import logging
 import os
 import warnings
+
+import torch
 from contextlib import contextmanager
 from typing import Any
 
@@ -510,7 +512,11 @@ def lk_prefill_frozen_chunk(stream=None):
     the whole forward so every layer of the chunk sees the same window.
     No-op when the GPU-prefill tier is off.
     """
-    if not get_lk_moe_config().gpu_prefill_enabled:
+    if not get_lk_moe_config().gpu_prefill_enabled or (
+        torch.cuda.is_current_stream_capturing()
+    ):
+        # A frozen chunk registers host-side staging work: inside a capture that
+        # invalidates it, and the tier is off during a replay anyway.
         yield
         return
     from lk_moe.prefill_cutlass import frozen_chunk

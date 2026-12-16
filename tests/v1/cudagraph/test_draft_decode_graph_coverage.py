@@ -250,6 +250,86 @@ def test_a_drafter_gets_a_graph_only_for_the_query_lengths_it_declares(
     assert dispatch(undeclared, undeclared).cg_mode == CUDAGraphMode.NONE
 
 
+def _draft_prefill_manager(
+    monkeypatch, cudagraph_mode: CUDAGraphMode, num_speculative_tokens: int = 3
+) -> CudaGraphManager:
+    """The manager of the draft's first step, built the way the target-dependent
+    drafter builds it: at the target's own decode query length."""
+    _prepare_offline_cudagraphs(monkeypatch)
+    vllm_config = _create_decode_vllm_config(
+        _REQUEST_SIZES,
+        num_speculative_tokens=num_speculative_tokens,
+        max_num_seqs=_MAX_NUM_SEQS,
+        decode_sizes=_REQUEST_SIZES,
+    )
+    return SpeculatorCudaGraphManager(
+        vllm_config,
+        torch.device("cpu"),
+        cudagraph_mode,
+        VllmConfig.get_decode_cudagraph_query_lens(
+            vllm_config, vllm_config.uniform_decode_query_len
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "expects_prefill_graphs"),
+    [
+        (CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, True),
+    ],
+)
+def test_turning_prefill_graphs_off_leaves_only_decode_shapes(
+    monkeypatch, cudagraph_mode, expects_prefill_graphs
+):
+    """With prefill graphs off the draft's first-step manager holds nothing but
+    decode shapes, so capturing what it holds cannot capture a wide prefill;
+    with prefill graphs on it does hold them, which is the case the gate guards."""
+    manager = _draft_prefill_manager(monkeypatch, cudagraph_mode)
+
+    assert bool(CUDAGraphMode.PIECEWISE in manager._capture_descs) is (
+        expects_prefill_graphs
+    )
+    if not expects_prefill_graphs:
+        assert manager.needs_capture()
+        assert all(
+            desc.uniform_token_count == 4
+            for desc in manager._capture_descs[CUDAGraphMode.FULL]
+        )
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "expected"),
+    [
+        (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL),
+        (CUDAGraphMode.NONE, CUDAGraphMode.NONE),
+    ],
+)
+def test_the_first_draft_step_shape_is_a_declared_decode_shape(
+    monkeypatch, cudagraph_mode, expected
+):
+    """The draft's first step carries the verified tokens, one query per draft
+    position: the shape its manager declares, so only the gate keeps it off the
+    graphs."""
+    manager = _draft_prefill_manager(monkeypatch, cudagraph_mode)
+    manager._graphs_captured = True
+    query_len = manager.decode_query_len
+
+    desc, _ = dispatch_cg_and_sync_dp(
+        manager,
+        1,
+        query_len,
+        uniform_token_count=query_len,
+        max_query_len=query_len,
+        dp_size=1,
+        dp_rank=0,
+        parallel_config=manager.vllm_config.parallel_config,
+    )
+
+    assert desc.cg_mode == expected
+
+
 def test_a_graph_too_small_for_the_batch_is_not_a_candidate(monkeypatch):
     """The shape match above cannot pass on a graph the batch does not fit."""
     _prepare_offline_cudagraphs(monkeypatch)
