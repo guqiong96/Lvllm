@@ -1119,10 +1119,15 @@ def _log_kv_group_breakdown(
 ) -> None:
     """One line per group, in the numbers the planner sizes the pool with."""
     for group, need in _kv_group_needs(vllm_config, kv_cache_groups, bytes_per_block):
+        # The group's own spec dict is the only listing; a "distinct_specs"
+        # helper no longer exists on the group.
+        names = "/".join(
+            dict.fromkeys(type(spec).__name__ for spec in group.kv_cache_specs.values())
+        )
         logger.info(
             "[kv-spec] %s layers=%d block_size=%d page=%.2fMiB"
             " blocks/req=%d need=%.3fGiB",
-            "/".join(type(spec).__name__ for spec in group.distinct_specs),
+            names,
             len(group.kv_cache_specs),
             group.block_size,
             group.page_size_bytes / 2**20,

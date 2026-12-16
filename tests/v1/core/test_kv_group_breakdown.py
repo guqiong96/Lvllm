@@ -51,6 +51,42 @@ def test_group_needs_add_up_to_the_pool_the_planner_sizes():
     assert sum(needs) == total > 0
 
 
+def test_the_breakdown_line_is_built_from_the_group_it_ships(caplog):
+    """No test ran this line once, so a removed helper killed the boot instead.
+
+    The label must come out of the group's own spec listing.
+    """
+    import logging
+
+    from vllm.v1.core.kv_cache_planning import _log_kv_group_breakdown
+
+    config = _config()
+    groups = _groups()
+    assert not hasattr(groups[0], "distinct_specs")
+    with caplog.at_level(logging.INFO):
+        _log_kv_group_breakdown(config, groups, _bytes_per_block(config, groups))
+    lines = [r.message for r in caplog.records if "[kv-spec]" in r.message]
+    assert len(lines) == len(groups), lines
+    named = {type(spec).__name__ for g in groups for spec in g.kv_cache_specs.values()}
+    assert {line.split("[kv-spec]")[1].split()[0] for line in lines} == named
+
+
+def test_two_layers_of_one_spec_are_named_once(caplog):
+    """A group label lists spec kinds, not one entry per layer."""
+    import logging
+
+    from vllm.v1.core.kv_cache_planning import _log_kv_group_breakdown
+
+    config = _config()
+    group = new_kv_cache_group(["a.0", "a.1"], new_kv_cache_spec())
+    with caplog.at_level(logging.INFO):
+        _log_kv_group_breakdown(config, [group], _bytes_per_block(config, [group]))
+    line = [r.message for r in caplog.records if "[kv-spec]" in r.message][0]
+    label = line.split("[kv-spec]")[1].split()[0]
+    assert "//" not in label and "/" not in label, line
+    assert f"layers={len(group.kv_cache_specs)}" in line, line
+
+
 def test_host_resident_group_owns_none_of_the_device_pool():
     config = _config()
     device, host = _groups()
