@@ -252,6 +252,9 @@ def lk_row_contract(ngk: int, ks: int) -> tuple[int, int]:
 _LK_POOL_DET_SPLIT = bool(
     is_lk_moe_feature_enabled() and is_lk_pool_det_split_enabled()
 )
+_LK_POOL_PUBLISH_AGE = bool(
+    is_lk_moe_feature_enabled() and is_lk_pool_publish_age_enabled()
+)
 _LK_POOL_SPLIT_PROBE = bool(
     is_lk_moe_feature_enabled() and lk_pool_split_probe_enabled()
 )
@@ -2585,13 +2588,14 @@ class RoutedExperts(PluggableLayer):
             rows_per_token = 1
         else:
             gathered_ids, gathered_weights = topk_ids, topk_weights
-        side_stream.wait_stream(torch.cuda.current_stream())
-        if _LK_POOL_DET_SPLIT:
-            try:
-                lk_moe.pool_wait_fence(
-                    geo["layer"], side_stream.cuda_stream)
-            except Exception:
-                pass
+        if side_stream is not torch.cuda.current_stream():
+            side_stream.wait_stream(torch.cuda.current_stream())
+        if (_LK_POOL_DET_SPLIT or _LK_POOL_PUBLISH_AGE) and not (
+            torch.cuda.is_current_stream_capturing()
+        ):
+            # A fence skipped silently voids the determinism the knob exists for, so
+            # a failing wait kills the step; capture alone skips it (invalidates it).
+            lk_moe.pool_wait_fence(geo["layer"], side_stream.cuda_stream)
         with torch.cuda.stream(side_stream):
             if rows_per_token > 1:
                 gather_rows[(triton.cdiv(n_slots, 128),)](
