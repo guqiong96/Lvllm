@@ -247,6 +247,22 @@ def lk_row_contract(ngk: int, ks: int) -> tuple[int, int]:
     return (ngk, ks) if _LK_POOL_ROW_CONTRACT else (0, 0)
 
 
+def lk_decode_rows_per_req(vllm_config, model_type: str) -> int:
+    """Rows one decode step carries per request, for THIS layer's role.
+
+    A dspark/dflash draft step runs its QUERIES as rows (num_query_tokens),
+    not the target's 1+n verify width; the verify width never divides the
+    draft's bs, so every draft batch looked like bs real tokens and the pool
+    refused a step lk_moe's own qlen == real * rpt rule would have covered.
+    """
+    spec = vllm_config.speculative_config
+    if spec is None or int(spec.num_speculative_tokens or 0) <= 0:
+        return 1
+    if model_type == "dspark":
+        return int(spec.speculator_config.num_query_tokens)
+    return 1 + int(spec.num_speculative_tokens)
+
+
 # Pool-decode determinism: publish the claimed batch, and the GPU half
 # stream-waits on that batch's copy fence before reading slots.
 _LK_POOL_DET_SPLIT = bool(
@@ -472,18 +488,16 @@ class RoutedExperts(PluggableLayer):
         # layer is a member, and before fill_lk_moe_config reads lk_pool_id() back.
         if is_lk_pool_enabled() and not self.is_gpu_resident_layer:
             regist_lk_pool_member(self.layer_name, self.model_type)
-        # Expert-pool decode GPU half (main layers only; draft stays CPU).
+        # Expert-pool decode GPU half: a draft is a member like a main layer,
+        # told apart by cfg.is_draft, not by exclusion.
         self.is_pool_layer = is_lk_pool_layer(self.layer_name)
         self.pool_decode = is_lk_pool_decode_enabled() and self.is_pool_layer
         self._pool_layer_info = None
         self.max_running_requests = max(
             1, vllm_config.scheduler_config.max_num_seqs
         )
-        _spec = vllm_config.speculative_config
-        self.speculative_num_draft_tokens = (
-            1 + int(_spec.num_speculative_tokens)
-            if _spec is not None and int(_spec.num_speculative_tokens or 0) > 0
-            else 1
+        self.speculative_num_draft_tokens = lk_decode_rows_per_req(
+            vllm_config, self.model_type
         )
          
         moe_activation = self.moe_config.activation
