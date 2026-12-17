@@ -1,5 +1,28 @@
 # Release Notes
 
+## lvllm-v2.6.0 (from 2.5.2)
+
+Needs lk_moe 2.9.4 -- the two ship as a pair.
+
+```
+pip install https://github.com/guqiong96/Lvllm/releases/download/lvllm-v2.6.0/lvllm-2.6.0-cp312-cp312-manylinux_2_34_x86_64.whl
+```
+
+Follows upstream vLLM main at c0baa60a1d, 2026-12-15.
+
+DeepSeek-V4.1-Flash-1214 on 2x RTX 3090 now serves prompts up to 250K tokens without
+running out of memory or stalling, and repeating a cached prompt returns immediately.
+Speculative decode on the same pair no longer stalls, and matches the lsglang reference.
+
+Adds a GPU expert cache: set `LK_POOL_SLOTS` to keep frequently used experts in spare VRAM
+and serve them from the GPU during decode and prefill (`0` leaves it off). Draft layers share
+the same cache, and `LK_POOL_LOG=1` reports the hit rate.
+
+CPU-offloaded Engram tables use transparent huge pages by default, with no extra
+configuration needed; an explicit `use_thp` setting still takes precedence.
+
+Noisy per-layer diagnostics are now silent unless `LK_SUPER_CHUNK_CENSUS=1`.
+
 ## lvllm-v2.5.2 (2026-09-21)
 
 **Base:** lvllm-v2.5.1 · **Release Type:** patch (Ada support + FP8_PB_WO weights)
