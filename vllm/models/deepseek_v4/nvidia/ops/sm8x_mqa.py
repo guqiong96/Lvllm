@@ -397,7 +397,7 @@ def fp8_paged_mqa_logits_sm8x(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_q", "seq_len_kv", "stride_lm"])
 def _fp8_mqa_logits_prefill_kernel(
     q_ptr,
     k_ptr,
@@ -406,8 +406,8 @@ def _fp8_mqa_logits_prefill_kernel(
     cu_seqlen_ks_ptr,
     cu_seqlen_ke_ptr,
     logits_ptr,
-    num_q: tl.constexpr,
-    seq_len_kv: tl.constexpr,
+    num_q,
+    seq_len_kv,
     num_heads: tl.constexpr,
     head_dim: tl.constexpr,
     stride_qm: tl.constexpr,
@@ -417,7 +417,7 @@ def _fp8_mqa_logits_prefill_kernel(
     stride_kd: tl.constexpr,
     stride_wm: tl.constexpr,
     stride_wh: tl.constexpr,
-    stride_lm: tl.constexpr,
+    stride_lm,
     stride_ln: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,

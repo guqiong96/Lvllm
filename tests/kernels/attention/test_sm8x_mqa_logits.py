@@ -109,3 +109,29 @@ def test_dispatch_uses_triton_for_fp8_and_falls_back_otherwise(monkeypatch):
     kv_bf16 = (kv[0].float().to(torch.bfloat16), kv[1])
     sm8x_mqa.fp8_mqa_logits_sm8x(q, kv_bf16, w, ks, ke)
     assert calls == ["triton"]
+
+
+@requires_fp8
+def test_prefill_shapes_share_one_compiled_kernel():
+    """Only the model geometry (not num_q/seq_len_kv) keys the compilation."""
+    from vllm.models.deepseek_v4.nvidia.ops import sm8x_mqa
+
+    kernel = sm8x_mqa._fp8_mqa_logits_prefill_kernel
+    q, kv, w, ks, ke = _make(97, 313)
+    sm8x_mqa.fp8_mqa_logits_sm8x_triton(q, kv, w, ks, ke)
+    before = len(kernel.device_caches[0][0])
+    q, kv, w, ks, ke = _make(129, 301)
+    sm8x_mqa.fp8_mqa_logits_sm8x_triton(q, kv, w, ks, ke)
+    assert len(kernel.device_caches[0][0]) == before
+
+    # Control: changing the model head_dim is a new kernel and must add one.
+    dev = "cuda"
+    M, N, H, D = 33, 29, 64, 64
+    q = torch.randn(M, H, D, device=dev).clamp(-4, 4).to(torch.float8_e4m3fn)
+    k = torch.randn(N, D, device=dev).clamp(-4, 4).to(torch.float8_e4m3fn)
+    scale = torch.rand(N, 1, device=dev) + 0.5
+    ks = torch.zeros(M, device=dev, dtype=torch.int32)
+    ke = torch.arange(1, M + 1, device=dev, dtype=torch.int32).clamp(max=N)
+    w = torch.rand(M, H, device=dev) + 0.1
+    sm8x_mqa.fp8_mqa_logits_sm8x_triton(q, (k, scale), w, ks, ke)
+    assert len(kernel.device_caches[0][0]) == before + 1
