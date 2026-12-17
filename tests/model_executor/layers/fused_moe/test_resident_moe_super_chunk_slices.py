@@ -29,6 +29,11 @@ INNER = 4
 ROWS = 3 * INNER + 3  # 15: three full slices and a remainder
 
 
+@pytest.fixture(autouse=True)
+def _census_on(monkeypatch):
+    monkeypatch.setattr("vllm.utils.lk_moe_env.super_chunk_census_enabled", lambda: True)
+
+
 class Fake:
     """Only the attributes the helper reads."""
 

@@ -74,6 +74,19 @@ def test_a_bad_switch_is_an_error_not_a_quiet_default(monkeypatch):
         band_bounds(plan(), ROWS, SITE)
 
 
+def test_band_lines_need_the_census_switch(recorder, monkeypatch):
+    from vllm.v1.worker.gpu import super_chunk_plan
+
+    monkeypatch.setattr(super_chunk_plan, "_BAND_REPORTED", set())
+    monkeypatch.setattr(super_chunk_plan, "_BAND_WIDEST", {})
+    monkeypatch.delenv("LK_SUPER_CHUNK_CENSUS", raising=False)
+    assert band_bounds(plan(), ROWS, SITE) == [(0, 4), (4, 8), (8, 10)]
+    assert recorder.lines == []
+    monkeypatch.setenv("LK_SUPER_CHUNK_CENSUS", "1")
+    assert band_bounds(plan(), ROWS, SITE) == [(0, 4), (4, 8), (8, 10)]
+    assert any("[sc-band]" in line for line in recorder.lines)
+
+
 @requires_cuda
 def test_a_block_wider_than_inner_is_counted():
     wide = [torch.zeros(ROWS, 8, dtype=torch.bfloat16, device="cuda") for _ in (0, 1)]

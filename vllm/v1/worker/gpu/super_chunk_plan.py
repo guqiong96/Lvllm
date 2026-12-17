@@ -1248,7 +1248,7 @@ def report_banding(rows: int, site: str, cover=()) -> None:
 
 
 def _report_band(site: str, verdict: str, rows: int = 0) -> None:
-    """Say how one stage is banded, without spending the sentence on a small step.
+    """Say how one stage is banded, behind the census switch.
 
     A once-per-site line is used up by the first warmup shape, after which the
     step that needed proving and the step that skipped banding are both silent.
@@ -1256,6 +1256,10 @@ def _report_band(site: str, verdict: str, rows: int = 0) -> None:
     step is wider than any this site has spoken about: that is the step whose
     footprint nothing was measured with.
     """
+    from vllm.utils.lk_moe_env import super_chunk_census_enabled
+
+    if not super_chunk_census_enabled():
+        return
     key = (site, verdict)
     if key in _BAND_REPORTED and int(rows) <= _BAND_WIDEST.get(site, 0):
         return
