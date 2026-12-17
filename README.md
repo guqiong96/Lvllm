@@ -19,6 +19,8 @@ plus **SM80/86/89 adaptation** and **SM120 tuning/fixes** for popular new models
 | [DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | ✅ new | ✅ new | ✅ new | ✅ native | ✅ native | ✅ native | ✅ dspark |
 | [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | ✅ new | ✅ new | ✅ new | ✅ native | ✅ native | ✅ new | ✅ MTP |
 | [GLM-5.3-Flash](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | ✅ new | ✅ new | ✅ new | ✅ native | ✅ native | ✅ fixed | ✅ MTP |
+| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | | ✅ | | | | ✅ | ✅ MTP |
+| [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | | ✅ | | | | ✅ | ✅ MTP |
 
 `native` = upstream vLLM · `new` = support added by this Lvllm release · `fixed` = upstream path
 corrected by this Lvllm release. Full per-model hardware tables, benchmarks and CLI:
@@ -60,6 +62,7 @@ Benchmark cells are intentionally left blank and will be filled in a later updat
 | [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | | | |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | | | |
 | [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | | | |
+| [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | | | |
 | [Gemma-4-26B-A4B-NVFP4](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | | | |
 
 ### 2× RTX 5060 Ti (SM120, TP2)
@@ -70,6 +73,7 @@ Benchmark cells are intentionally left blank and will be filled in a later updat
 | [DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | 5060 Ti x2 | | | | | | [DSPARK](commands/serve_0731_dspark_tp2_5060ti.sh) |
 | [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | 5060 Ti x2 | | | | | | [plain](commands/serve_qwen38_tp2_5060ti.sh) |
 | [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 5060 Ti x2 | | | | | | [FP8](commands/serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) · [NVMe](commands/serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
+| [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 5060 Ti x2 | | | | | | [NVFP4](commands/serve_qwen4_35b_a3b_nvfp4_tp2_5060ti.sh) · [NVMe](commands/serve_qwen4_35b_a3b_nvfp4_tp2_5060ti_nvme.sh) |
 | [Gemma-4-26B-A4B-NVFP4](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | 5060 Ti x2 | | | | | | [plain](commands/serve_gemma4_tp2_5060ti.sh) |
 
 ### 2× RTX 3090 (SM86, TP2)
@@ -81,6 +85,7 @@ Benchmark cells are intentionally left blank and will be filled in a later updat
 | [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | 3090 x2 | | | | | | [NEXTN](commands/serve_qwen38_mtp_tp2_3090.sh) |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 | | | | | | [plain](commands/serve_glm53_tp2_3090.sh) |
 | [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 3090 x2 | | | | | | [FP8](commands/serve_qwen4_35b_a3b_fp8_tp2_3090.sh) |
+| [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 3090 x2 | | | | | | [NVFP4](commands/serve_qwen4_35b_a3b_nvfp4_tp2_3090.sh) |
 
 ### Reference hardware
 
@@ -119,7 +124,7 @@ commands/
   serve_0731_*.sh         # DeepSeek-V4-Flash-0731
   serve_qwen38_*.sh       # Qwen3.8-Flash-Next
   serve_glm53_*.sh        # GLM-5.3-Flash
-  serve_qwen4_*.sh        # Qwen4-35B-A3B
+  serve_qwen4_*.sh        # Qwen4-35B-A3B (FP8 / NVFP4)
   serve_gemma4_*.sh       # Gemma-4-26B-A4B
 ```
 
