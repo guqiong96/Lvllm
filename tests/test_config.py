@@ -2837,6 +2837,18 @@ def test_engram_cpu_offload_default():
     assert EngramConfig().cpu_offload is True
 
 
+def test_engram_thp_defaults_to_on_for_private_host_tables():
+    assert EngramConfig().use_thp is True
+    assert EngramConfig(cpu_offload=False).use_thp is False
+    assert EngramConfig(dp_shared_memory=True).use_thp is False
+    assert EngramConfig(cpu_offload=True, dp_shared_memory=False).use_thp is True
+    assert EngramConfig(peer_group_size=2, peer_group_store="/p").use_thp is False
+    with pytest.raises(
+        ValueError, match="use_thp requires cpu_offload=True and dp_shared_memory=False"
+    ):
+        EngramConfig(cpu_offload=False, use_thp=True)
+
+
 def test_engram_config_defaults_to_none():
     config = VllmConfig()
     assert config.engram_config is None

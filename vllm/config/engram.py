@@ -4,6 +4,7 @@
 from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import Field, model_validator
+from pydantic_core import ArgsKwargs
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 
@@ -67,11 +68,12 @@ class EngramConfig:
     allow it; Flash uses private replicas. Falls back to per-replica tables when
     DP replicas are not co-located on one node or the host cannot hold them."""
 
-    use_thp: bool = False
+    use_thp: bool = True
     """Back private CPU-offloaded tables with transparent huge pages (best
     effort, falls back to ordinary pinned pages). Prefaulting the tables at
-    startup takes longer. Requires cpu_offload without dp_shared_memory.
-    Always on for private tables on ROCm."""
+    startup takes longer. Requires cpu_offload without dp_shared_memory;
+    defaults to on for that placement. Explicit False keeps ordinary pinned
+    pages. Always on for private tables on ROCm."""
 
     peer_group_size: int = 0
     """Split each table's rows over this many GPUs of several engines (the sum
@@ -111,6 +113,23 @@ class EngramConfig:
     """File through which a peer group's engines meet once at startup. Required
     with `peer_group_size`: the same path for every engine, reachable by all of
     them and fresh per launch (e.g. under a per-job directory)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_thp_for_private_host_tables(cls, data: object) -> object:
+        if isinstance(data, ArgsKwargs):
+            kwargs = data.kwargs or {}
+            if data.args or "use_thp" in kwargs:
+                return data
+            data = dict(kwargs)
+        if isinstance(data, dict) and "use_thp" not in data:
+            data = {
+                **data,
+                "use_thp": bool(data.get("cpu_offload", True))
+                and not data.get("dp_shared_memory")
+                and not data.get("peer_group_size"),
+            }
+        return data
 
     @model_validator(mode="after")
     def _validate_shared_memory(self) -> Self:
