@@ -13,18 +13,16 @@ plus **SM80/86/89 adaptation** and **SM120 tuning/fixes** for popular new models
 
 ## Model support
 
-| Model | SM80 | SM86 | SM89 | SM90 | SM100 | SM120 | spec-decode |
-|-------|------|------|------|------|-------|-------|-------------|
-| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | ✅ new | ✅ new | ✅ new | ✅ native | ✅ native | ✅ fixed | ✅ dspark |
-| [DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | ✅ new | ✅ new | ✅ new | ✅ native | ✅ native | ✅ native | ✅ dspark |
-| [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | ✅ new | ✅ new | ✅ new | ✅ native | ✅ native | ✅ new | ✅ MTP |
-| [GLM-5.3-Flash](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | ✅ new | ✅ new | ✅ new | ✅ native | ✅ native | ✅ fixed | ✅ MTP |
-| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | | ✅ | | | | ✅ | ✅ MTP |
-| [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | | ✅ | | | | ✅ | ✅ MTP |
+| Model | SM80 | SM86 | SM89 | SM120 | spec-decode |
+|-------|------|------|------|-------|-------------|
+| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | ✅ | ✅ | ✅ | ✅ | ✅ dspark |
+| [DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | ✅ | ✅ | ✅ | ✅ | ✅ dspark |
+| [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | ✅ | ✅ | ✅ | ✅ | ✅ MTP |
+| [GLM-5.3-Flash](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | ✅ | ✅ | ✅ | ✅ | ✅ MTP |
+| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | ✅ | ✅ | ✅ | ✅ | ✅ MTP |
+| [Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | ✅ | ✅ | ✅ | ✅ | ✅ MTP |
 
-`native` = upstream vLLM · `new` = support added by this Lvllm release · `fixed` = upstream path
-corrected by this Lvllm release. Full per-model hardware tables, benchmarks and CLI:
-**[`RELEASE_NOTES.md`](./RELEASE_NOTES.md)**.
+Full per-model hardware tables, benchmarks and CLI: **[`RELEASE_NOTES.md`](./RELEASE_NOTES.md)**.
 
 ### Previously verified (lk_moe hybrid) models
 
@@ -230,17 +228,6 @@ git clone https://github.com/guqiong96/Lvllm.git && cd Lvllm
 for d in /opt/rh/gcc-toolset-{14,13}/enable; do [ -f "$d" ] && source "$d" && break; done   # RHEL/Rocky
 VLLM_VERSION_OVERRIDE="2.6.0" CMAKE_BUILD_TYPE=Release pip install -e . --no-build-isolation
 ```
-
----
-
-## Patches
-
-- **In this repo**: only the lk_moe integration — [`patches/01_lk_moe__71888f507a.patch`](./patches/01_lk_moe__71888f507a.patch),
-  a single diff of the current tree over upstream base `71888f507a`.
-  ```bash
-  git checkout 71888f507a && git apply patches/01_lk_moe__71888f507a.patch
-  ```
-- The per-model / PR patches are **not** shipped here; they live in `~/Downloads/opencode/patches/`.
 
 ---
 
