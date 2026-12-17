@@ -25,10 +25,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.mhc.tilelang import (
-    mhc_post_tilelang,
-    mhc_pre_delayed_tilelang,
-)
+from vllm.model_executor.kernels.mhc.tilelang import mhc_pre_delayed_tilelang
 from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
@@ -130,6 +127,7 @@ from .ops.mhc import (
     mhc_boundary_weight,
     mhc_pre_delayed_ampere,
     mhc_pre_delayed_overlap,
+    mhc_post_banded,
     mhc_shifted_post_pre,
     prepare_ampere_mhc,
     supports_ampere_all_reduce,
@@ -774,7 +772,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             assert isinstance(x, torch.Tensor)
             if self.fuse_mhc_all_reduce:
                 x = boundary_all_reduce(x)
-            previous_post = mhc_post_tilelang(x, residual, post_mix, res_mix)
+            previous_post = mhc_post_banded(x, residual, post_mix, res_mix)
             if capture_previous_aux:
                 previous_aux = previous_post.mean(dim=1)
             residual = self.engram(
@@ -902,6 +900,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             norm_eps=self.attn_norm.variance_epsilon,
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
+            preserve_residual=True,
         )
         self.attn.forward_kv(positions, x)
 
@@ -1619,7 +1618,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # The last layer has no successor to fold its post into.
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)
-        hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
+        hidden_states = mhc_post_banded(hidden_states, residual, post_mix, res_mix)
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = hidden_states.mean(dim=1)
             if self.use_sequence_parallel:

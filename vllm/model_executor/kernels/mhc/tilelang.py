@@ -250,7 +250,7 @@ def _mhc_pre_delayed_tilelang_fake(
     )
 
 
-def mhc_fused_post_pre_delayed_tilelang(
+def _mhc_fused_post_pre_delayed_tilelang_impl(
     x: torch.Tensor,
     residual: torch.Tensor,
     post_layer_mix: torch.Tensor,
@@ -267,6 +267,7 @@ def mhc_fused_post_pre_delayed_tilelang(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     capture_aux: bool = False,
+    reuse_residual: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -380,7 +381,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             mix_size,
         )
     else:
-        residual_cur = torch.empty_like(residual)
+        residual_cur = residual if reuse_residual else torch.empty_like(residual)
         _MHC_POST_TILELANG_KERNEL(
             comb_res_mix,
             residual,
@@ -479,6 +480,93 @@ def mhc_fused_post_pre_delayed_tilelang(
         write_aux=capture_aux,
     )
     return outputs
+
+
+def mhc_fused_post_pre_delayed_tilelang(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    capture_aux: bool = False,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """See `_mhc_fused_post_pre_delayed_tilelang_impl`. Never writes to its inputs."""
+    return _mhc_fused_post_pre_delayed_tilelang_impl(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix=pre_mix,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        capture_aux=capture_aux,
+    )
+
+
+def mhc_fused_post_pre_delayed_tilelang_reuse_residual(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    norm_eps: float = 1e-6,
+    capture_aux: bool = False,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    """Like `mhc_fused_post_pre_delayed_tilelang` but may overwrite `residual`.
+
+    Not a registered custom op. Only for eager callers that own `residual`
+    and do not read it after this call.
+    """
+    return _mhc_fused_post_pre_delayed_tilelang_impl(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix=pre_mix,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+        capture_aux=capture_aux,
+        reuse_residual=True,
+    )
 
 
 def _mhc_fused_post_pre_delayed_tilelang_fake(
@@ -774,17 +862,27 @@ def mhc_pre_broadcast_tilelang(
     )
 
 
-def mhc_post_tilelang(
+def _mhc_post_tilelang_impl(
     x: torch.Tensor,
     residual: torch.Tensor,
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
+    residual_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     from vllm.model_executor.kernels.mhc.tilelang_kernels import (
         _MHC_POST_TILELANG_KERNEL,
     )
 
-    out = torch.empty_like(residual)
+    if residual_out is None:
+        out = torch.empty_like(residual)
+    else:
+        assert residual_out.shape == residual.shape, (
+            f"residual_out has shape {tuple(residual_out.shape)}, expected "
+            f"{tuple(residual.shape)}"
+        )
+        out = residual_out if residual_out.is_contiguous() else torch.empty_like(
+            residual
+        )
     _MHC_POST_TILELANG_KERNEL(
         comb_res_mix,
         residual,
@@ -795,6 +893,32 @@ def mhc_post_tilelang(
         residual.shape[-1],
     )
     return out
+
+
+def mhc_post_tilelang(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> torch.Tensor:
+    """See `_mhc_post_tilelang_impl`. Never writes to its inputs."""
+    return _mhc_post_tilelang_impl(x, residual, post_layer_mix, comb_res_mix)
+
+
+def mhc_post_tilelang_reuse_residual(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> torch.Tensor:
+    """Like `mhc_post_tilelang` but writes over `residual` when contiguous.
+
+    Not a registered custom op. Only for eager callers that own `residual`
+    and do not read it after this call.
+    """
+    return _mhc_post_tilelang_impl(
+        x, residual, post_layer_mix, comb_res_mix, residual_out=residual
+    )
 
 
 def _mhc_fused_post_pre_tilelang_impl(

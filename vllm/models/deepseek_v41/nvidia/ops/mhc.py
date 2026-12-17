@@ -9,10 +9,16 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
+from vllm.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_fused_post_pre_delayed_tilelang,
+    mhc_fused_post_pre_delayed_tilelang_reuse_residual,
     mhc_post_tilelang,
+    mhc_post_tilelang_reuse_residual,
     mhc_pre_delayed_tilelang,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import (
@@ -550,6 +556,123 @@ def _mhc_shifted_post_pre_boundary():
     return mhc_shifted_post_pre_boundary
 
 
+def _super_chunk_bands(num_tokens: int) -> list[tuple[int, int]] | None:
+    if not is_forward_context_available():
+        return None
+    from vllm.v1.worker.gpu.super_chunk_plan import token_axis_bands
+
+    bands = token_axis_bands(get_forward_context(), num_tokens)
+    if bands is None or bands[-1][1] != num_tokens:
+        return None
+    return bands
+
+
+def mhc_post_banded(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+) -> torch.Tensor:
+    """Post-mix into `residual` band by band while a super-chunk plan is active.
+
+    `residual` is dead after this call at every caller; without a plan the
+    custom op keeps its out-of-place contract for decode graphs.
+    """
+    bands = _super_chunk_bands(residual.shape[0])
+    if bands is None:
+        return mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
+    for lo, hi in bands:
+        tok = slice(lo, hi)
+        view = residual[tok]
+        updated = mhc_post_tilelang_reuse_residual(
+            x[tok], view, post_layer_mix[tok], comb_res_mix[tok]
+        )
+        if updated.data_ptr() != view.data_ptr():
+            view.copy_(updated)
+    return residual
+
+
+def _mhc_shifted_post_pre_delayed_banded(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    pre_mix: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    capture_aux: bool,
+    bands: list[tuple[int, int]],
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+]:
+    num_tokens, hc_mult, hidden_size = residual.shape
+    post_mix_out = torch.empty(
+        num_tokens, hc_mult, dtype=torch.float32, device=residual.device
+    )
+    res_mix_out = torch.empty(
+        num_tokens, hc_mult, hc_mult, dtype=torch.float32, device=residual.device
+    )
+    layer_input = torch.empty(
+        num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
+    )
+    pre_mix_out = torch.empty(
+        num_tokens, hc_mult, dtype=torch.float32, device=residual.device
+    )
+    aux = torch.empty(
+        num_tokens if capture_aux else 0,
+        hidden_size,
+        dtype=torch.bfloat16,
+        device=residual.device,
+    )
+    for lo, hi in bands:
+        tok = slice(lo, hi)
+        view = residual[tok]
+        res_cur, post_mix, res_mix, band_input, next_pre, band_aux = (
+            mhc_fused_post_pre_delayed_tilelang_reuse_residual(
+                x[tok],
+                view,
+                post_layer_mix[tok],
+                comb_res_mix[tok],
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                pre_mix=None if pre_mix is None else pre_mix[tok],
+                norm_weight=norm_weight,
+                norm_eps=norm_eps,
+                capture_aux=capture_aux,
+            )
+        )
+        if res_cur.data_ptr() != view.data_ptr():
+            view.copy_(res_cur)
+        post_mix_out[tok].copy_(post_mix.squeeze(-1))
+        res_mix_out[tok].copy_(res_mix)
+        layer_input[tok].copy_(band_input)
+        pre_mix_out[tok].copy_(next_pre)
+        if capture_aux:
+            aux[tok].copy_(band_aux)
+    return (
+        residual,
+        post_mix_out.unsqueeze(-1),
+        res_mix_out,
+        layer_input,
+        pre_mix_out,
+        aux,
+    )
+
+
 def mhc_shifted_post_pre(
     x: torch.Tensor | MoEOutput,
     residual: torch.Tensor,
@@ -571,6 +694,7 @@ def mhc_shifted_post_pre(
     stream: torch.cuda.Stream | None = None,
     reduce_results: bool = False,
     boundary_weight: torch.Tensor | None = None,
+    preserve_residual: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -581,6 +705,8 @@ def mhc_shifted_post_pre(
 
     A MoE output left unfinalized is finalized inside the fused all-reduce.
     When stream is supplied, join it before consuming the returned coefficients.
+    `preserve_residual` keeps the input residual readable for callers that replay
+    rows after this boundary (`write_kv`).
     """
     if (
         _ampere_mhc(residual, norm_weight)
@@ -803,7 +929,11 @@ def mhc_shifted_post_pre(
         # SM80 prefill: the stock post kernel, then the split-k projection
         # and the stock epilogue.
         assert norm_weight is not None
-        residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
+        residual = (
+            mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
+            if preserve_residual
+            else mhc_post_banded(x, residual, post_layer_mix, comb_res_mix)
+        )
         return residual, *_mhc_pre_split(
             residual,
             fn,
@@ -849,6 +979,27 @@ def mhc_shifted_post_pre(
             outputs = mhc_shifted_post_pre_deep_gemm(*args)
         return *outputs, x.new_empty(0, x.shape[1])
 
+    bands = _super_chunk_bands(residual.shape[0])
+    if bands is not None and not preserve_residual:
+        return _mhc_shifted_post_pre_delayed_banded(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            pre_mix,
+            norm_weight,
+            norm_eps,
+            capture_aux,
+            bands,
+        )
     return mhc_fused_post_pre_delayed_tilelang(
         x,
         residual,
