@@ -33,6 +33,7 @@ from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
     get_mamba_groups,
     preprocess_mamba_align_fused_kernel,
+    state_verify_live,
     validate_mamba_state_copy_funcs,
 )
 from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
@@ -290,13 +291,14 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
-        for i in range(num_reqs):
-            slot = int(input_batch.idx_mapping[i])
-            ctx.verify_state_copy(
-                slot,
-                int(self._mamba_src_col_gpu[slot]),
-                int(self._mamba_state_idx_gpu[slot]),
-            )
+        if state_verify_live():
+            for i in range(num_reqs):
+                slot = int(input_batch.idx_mapping[i])
+                ctx.verify_state_copy(
+                    slot,
+                    int(self._mamba_src_col_gpu[slot]),
+                    int(self._mamba_state_idx_gpu[slot]),
+                )
         if replayssm is not None:
             # After the pre-copy, which also reads the null block for a missing
             # source: resetting fresh slots last wins.

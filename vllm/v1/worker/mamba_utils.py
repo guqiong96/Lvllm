@@ -17,6 +17,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.lk_moe_env import lk_diag_dump_budget
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -33,7 +34,15 @@ from vllm.v1.worker.replayssm_utils import (
 
 logger = init_logger(__name__)
 
-_STATE_VERIFY_LEFT = 24
+# The probe's reads are host syncs, so a run that did not ask for diagnostics
+# must not make them: LK_DIAG_DUMPS decides the whole budget once, here.
+_STATE_VERIFY_LEFT = lk_diag_dump_budget(24)
+
+
+def state_verify_live() -> bool:
+    """Whether the [state-copy] probe still has reads left, for its caller."""
+    return _STATE_VERIFY_LEFT > 0
+
 
 # 16 saturates HBM on H100/GB200 across the reqs=8..128 range in
 # microbenchmarks

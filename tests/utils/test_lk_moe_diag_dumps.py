@@ -21,6 +21,9 @@ DUMPS = {
     "vllm.v1.core.sched.scheduler": {"_HIT_LOG_LEFT": 20, "_SPLIT_LOG_LEFT": 60},
     "vllm.v1.worker.utils": {"_SC_PLAN_DUMP_LEFT": 60},
     "vllm.v1.attention.backends.gdn_attn": {"_GDN_STATE_DUMP_LEFT": 60},
+    # The [state-copy] probe reads device memory per request, so its budget is
+    # a switch question like every other dump's, not a constant.
+    "vllm.v1.worker.mamba_utils": {"_STATE_VERIFY_LEFT": 24},
     "vllm.v1.worker.gpu.model_states.mamba_hybrid": {"_MAMBA_ALIGN_DUMP_LEFT": 60},
     "vllm.model_executor.layers.mamba.checkpoint": {
         "_CKPT_DUMP_LEFT": 40,
