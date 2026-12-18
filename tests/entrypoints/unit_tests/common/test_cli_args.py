@@ -608,3 +608,18 @@ def test_lora_target_modules_default_none(serve_parser):
     """Test that lora-target-modules defaults to None."""
     args = serve_parser.parse_args(args=[])
     assert args.lora_target_modules is None
+
+
+def test_tool_parser_alone_enables_auto_tool_choice(vllm_parser):
+    """A named parser is not kept inert behind --enable-auto-tool-choice."""
+    args = vllm_parser.parse_args(["serve", "--tool-call-parser", "qwen3_xml"])
+    assert args.enable_auto_tool_choice is False
+    validate_parsed_serve_args(args)
+    assert args.enable_auto_tool_choice is True
+
+
+def test_auto_tool_choice_without_a_parser_is_still_an_error(vllm_parser):
+    """The reverse direction is a launch error, not a quiet default."""
+    args = vllm_parser.parse_args(["serve", "--enable-auto-tool-choice"])
+    with pytest.raises(TypeError, match="requires --tool-call-parser"):
+        validate_parsed_serve_args(args)

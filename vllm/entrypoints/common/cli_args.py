@@ -584,6 +584,13 @@ def validate_parsed_serve_args(args: argparse.Namespace):
     # Enable auto tool needs a tool call parser to be valid
     if args.enable_auto_tool_choice and not args.tool_call_parser:
         raise TypeError("Error: --enable-auto-tool-choice requires --tool-call-parser")
+    # Naming the parser is the request to use it: without it no parser is ever
+    # built, so a named one must not sit inert behind a second flag.
+    if args.tool_call_parser and not args.enable_auto_tool_choice:
+        args.enable_auto_tool_choice = True
+        logger.info_once(
+            "--tool-call-parser %s enables auto tool choice.", args.tool_call_parser
+        )
     if args.enable_log_outputs and not args.enable_log_requests:
         raise TypeError("Error: --enable-log-outputs requires --enable-log-requests")
     if getattr(args, "mm_tensor_refs_config", None) is not None and not (
